@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>38 · Week 7 · Bonus 2 — Self-Fixing Code: the Unit-Test Feedback Loop</title>
+<meta name="description" content="Let a model write a function, judge it with hidden unit tests, and feed the exact failures back until every test passes or an attempt limit stops it.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261117">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261117" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">Agentic AI Engineering · Course Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 38/44</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 38 of 44 · Week 7 · Bonus</div>
+  <h1>Week 7 · Bonus 2 — Self-Fixing Code: the Unit-Test Feedback Loop</h1>
+  <p class="lead">Let a model write a function, judge it with hidden unit tests, and feed the exact failures back until every test passes or an attempt limit stops it.</p>
+  <span class="video-link extra">Bonus week · not in Ed Donner&#x27;s course · original code, verified against local Ollama</span>
+</section>
+<div class="callout">
+<strong>About this bonus week.</strong> Week 7 fills the gaps between Ed Donner&#x27;s course and other agentic-AI
+curricula, such as Udacity&#x27;s Agentic AI Nanodegree. It is built in plain Python with the <code>openai</code> SDK
+(plus a TypeScript twin of every script), with no framework hiding the mechanism, so you can see exactly how each idea works.
+Every script runs free against a local model.
+</div>
+
+<p>Ask a model to write a function and it will hand you something that <em>looks</em> right. Whether it <em>is</em>
+right is a different question. This page builds a <a class="term" href="glossary.html#feedback-loop">feedback loop</a>
+that answers it with code: the model writes a function, a suite of <a class="term" href="glossary.html#unit-test">unit tests</a>
+runs it, and if anything fails, the exact test report goes back to the model as its next instruction. Repeat until the
+tests pass, or until an attempt limit says stop. It is the same idea as Week 1&#x27;s evaluator-optimiser, with a judge
+that cannot be sweet-talked.</p>
+
+<details class="primer">
+<summary>The shared helper every Week 7 script imports: <code>llm.py</code> / <code>llm.ts</code></summary>
+<p>Each script starts with <code>from llm import ...</code> (Python) or <code>import ... from "./llm.js"</code> (TypeScript). This small module creates one OpenAI client pointed at a local <a class="term" href="glossary.html#ollama">Ollama</a> server by default, and offers four helpers: <code>chat</code> (send messages, get text), <code>ask</code> (one prompt plus an optional system prompt), <code>ask_json</code> (JSON mode, parsed) and <code>embed</code> (vectors). Put <code>OPENAI_BASE_URL</code>, <code>OPENAI_API_KEY</code> and <code>MODEL</code> in a <code>.env</code> file to switch to OpenAI or any <a class="term" href="glossary.html#openai-compatible">OpenAI-compatible</a> provider. The Python version imports <code>_ssl_localhost_patch.py</code> only for plain-HTTP localhost URLs: a workaround for an OpenSSL crash in some Windows Python builds (shown in the third tab; delete it on a normal machine).</p>
+<div class="code-tabs"><pre data-file="week7-py/src/llm.py" data-lang="py"><code>"""One shared OpenAI client for every Week 7 script.
+
+By default it talks to a local Ollama server (no paid key). Set OPENAI_BASE_URL,
+OPENAI_API_KEY and MODEL in a .env file to use OpenAI or any compatible provider.
+"""
+import json
+import os
+
+from dotenv import load_dotenv
+load_dotenv(override=True)
+
+BASE_URL = os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+if BASE_URL.startswith(("http://localhost", "http://127.0.0.1")):
+    import _ssl_localhost_patch  # noqa: F401  (Windows OpenSSL quirk, see that file)
+
+from openai import OpenAI  # imported after the patch on purpose
+API_KEY = os.getenv("OPENAI_API_KEY", "ollama")  # Ollama ignores the key
+MODEL = os.getenv("MODEL", "llama3.2")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+
+client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
+
+
+def chat(messages, temperature=0.0, **kwargs) -&gt; str:
+    """Send a list of messages, return the reply text."""
+    response = client.chat.completions.create(
+        model=MODEL, messages=messages, temperature=temperature, **kwargs
+    )
+    return response.choices[0].message.content or ""
+
+
+def ask(prompt: str, system: str | None = None, **kwargs) -&gt; str:
+    """One-shot helper: optional system prompt + one user prompt."""
+    messages = [{"role": "system", "content": system}] if system else []
+    messages.append({"role": "user", "content": prompt})
+    return chat(messages, **kwargs)
+
+
+def ask_json(prompt: str, system: str | None = None) -&gt; dict:
+    """Ask for a JSON object (JSON mode) and parse it."""
+    text = ask(prompt, system, response_format={"type": "json_object"})
+    return json.loads(text)
+
+
+def embed(texts: list[str]) -&gt; list[list[float]]:
+    """Turn texts into embedding vectors (nomic-embed-text on Ollama)."""
+    response = client.embeddings.create(model=EMBED_MODEL, input=texts)
+    return [item.embedding for item in response.data]</code></pre><pre data-file="week7-ts/src/llm.ts" data-lang="ts"><code>// One shared OpenAI client for every Week 7 script.
+// Defaults to a local Ollama server (no paid key). Put OPENAI_BASE_URL,
+// OPENAI_API_KEY and MODEL in a .env file to use another provider.
+import "dotenv/config";
+import OpenAI from "openai";
+
+export const MODEL = process.env.MODEL ?? "llama3.2";
+export const EMBED_MODEL = process.env.EMBED_MODEL ?? "nomic-embed-text";
+
+export const client = new OpenAI({
+  baseURL: process.env.OPENAI_BASE_URL ?? "http://localhost:11434/v1",
+  apiKey: process.env.OPENAI_API_KEY ?? "ollama", // Ollama ignores the key
+});
+
+export type Msg = OpenAI.Chat.ChatCompletionMessageParam;
+type Extra = Partial&lt;OpenAI.Chat.ChatCompletionCreateParamsNonStreaming&gt;;
+
+export async function chat(messages: Msg[], extra: Extra = {}): Promise&lt;string&gt; {
+  const response = await client.chat.completions.create({ model: MODEL, messages, temperature: 0, ...extra });
+  return response.choices[0].message.content ?? "";
+}
+
+export async function ask(prompt: string, system?: string, extra: Extra = {}): Promise&lt;string&gt; {
+  const messages: Msg[] = system ? [{ role: "system", content: system }] : [];
+  messages.push({ role: "user", content: prompt });
+  return chat(messages, extra);
+}
+
+export async function askJson&lt;T = Record&lt;string, unknown&gt;&gt;(prompt: string, system?: string): Promise&lt;T&gt; {
+  const text = await ask(prompt, system, { response_format: { type: "json_object" } });
+  return JSON.parse(text) as T;
+}
+
+export async function embed(texts: string[]): Promise&lt;number[][]&gt; {
+  const response = await client.embeddings.create({ model: EMBED_MODEL, input: texts });
+  return response.data.map((d) =&gt; d.embedding);
+}
+
+export function cosine(a: number[], b: number[]): number {
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i &lt; a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}</code></pre></div>
+<div class="code-tabs"><pre data-file="week7-py/src/_ssl_localhost_patch.py" data-lang="py"><code>"""Windows/uv workaround used only when the model server is plain-HTTP localhost.
+
+Some uv-managed CPython builds on Windows abort with
+"OPENSSL_Uplink ... no OPENSSL_Applink" the moment anything loads CA
+certificates (httpx does this when the OpenAI client is created). Ollama on
+http://localhost never uses TLS, so we switch certificate loading off.
+llm.py imports this module ONLY for http://localhost URLs; with a real https
+provider nothing is patched. On a normal machine you can delete this file.
+"""
+import ssl
+
+
+def _noop(*args, **kwargs):
+    return None
+
+
+ssl.SSLContext.load_default_certs = _noop
+ssl.SSLContext.load_verify_locations = _noop
+ssl.SSLContext.set_default_verify_paths = _noop
+
+
+def _plain_context(*args, **kwargs):
+    # A bare client context. It is never used for a real handshake here,
+    # because every request goes to plain-HTTP localhost.
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+ssl.create_default_context = _plain_context
+ssl._create_default_https_context = _plain_context</code></pre></div>
+</details>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="The generate, test, feed back loop">
+  <text x="380" y="22" class="title" text-anchor="middle">Generate &#8594; test &#8594; feed the failures back</text>
+  <rect x="40" y="100" width="150" height="54" rx="8" class="box-solid"/>
+  <text x="115" y="124" text-anchor="middle" class="on-solid">LLM writes</text>
+  <text x="115" y="142" text-anchor="middle" class="on-solid">the code</text>
+  <rect x="300" y="100" width="160" height="54" rx="8" class="box-info"/>
+  <text x="380" y="124" text-anchor="middle">unit tests run</text>
+  <text x="380" y="142" text-anchor="middle" class="small">(the judge)</text>
+  <rect x="570" y="40" width="150" height="50" rx="8" class="box-ok"/>
+  <text x="645" y="70" text-anchor="middle">all pass: done</text>
+  <rect x="570" y="166" width="150" height="50" rx="8" class="box-bad"/>
+  <text x="645" y="188" text-anchor="middle">failures</text>
+  <text x="645" y="204" text-anchor="middle" class="small">test report</text>
+  <path class="arrow" d="M 190,127 H 298"/>
+  <path class="arrow-ok" d="M 460,115 L 568,70"/>
+  <path class="arrow-bad" d="M 460,140 L 568,188"/>
+  <path class="arrow" d="M 570,210 Q 300,250 120,156"/>
+  <text x="330" y="236" text-anchor="middle" class="small">report goes back to the LLM as the next message (up to max_attempts)</text>
+</svg>
+<figcaption>The loop in one picture. <strong>The tests, not the model, decide when the work is done.</strong></figcaption>
+</figure>
+
+<h2>The task and the hidden tests</h2>
+<details class="primer">
+<summary>New to this? What a unit test is</summary>
+<p>A unit test is a tiny program that calls your function with a known input and checks the output, for example
+"<code>parse_duration("2m")</code> must equal 120". A test suite is a set of them. Python ships with
+<code>unittest</code>; Node ships with <code>node:test</code>. When you run the suite you get a report that says which
+tests passed, which failed, and why. That report is exactly the feedback a model needs.</p>
+</details>
+<p>The task is a small but fiddly function: turn strings like <code>"1h 5m 10s"</code> into seconds, and reject
+garbage. Seven tests cover normal cases, combined units, spaces, and three kinds of bad input.</p>
+<div class="code-tabs"><pre data-file="week7-py/src/test_fix_loop.py" data-lang="py" data-tag="lines 1–46" data-start="1"><code>"""Topic 2: a feedback loop where the AI writes code, the tests judge it, and the
+test failures go back to the AI until every test passes.
+
+Run:  uv run python src/test_fix_loop.py
+"""
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from llm import chat
+
+TASK = """Write a Python function `parse_duration(text: str) -&gt; int` that converts a
+duration string into a number of seconds. Examples: "90s" -&gt; 90, "2m" -&gt; 120,
+"1h30m" -&gt; 5400, "1h 5m 10s" -&gt; 3910. Spaces may appear between parts. Raise
+ValueError for empty or invalid input such as "" or "abc" or "5x"."""
+
+# The unit tests are the judge. The model never sees this file, only the failures.
+TESTS = '''
+import unittest
+from solution import parse_duration
+
+class TestParseDuration(unittest.TestCase):
+    def test_seconds(self):
+        self.assertEqual(parse_duration("90s"), 90)
+    def test_minutes(self):
+        self.assertEqual(parse_duration("2m"), 120)
+    def test_combined(self):
+        self.assertEqual(parse_duration("1h30m"), 5400)
+    def test_spaces(self):
+        self.assertEqual(parse_duration("1h 5m 10s"), 3910)
+    def test_empty_raises(self):
+        with self.assertRaises(ValueError):
+            parse_duration("")
+    def test_garbage_raises(self):
+        with self.assertRaises(ValueError):
+            parse_duration("abc")
+    def test_bad_unit_raises(self):
+        with self.assertRaises(ValueError):
+            parse_duration("5x")
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+</code></pre><pre data-file="week7-ts/src/testFixLoop.ts" data-lang="ts" data-tag="lines 1–28" data-start="1"><code>// Topic 2: the AI writes code, unit tests judge it, failures go back to the AI.
+// The generated module is TypeScript; Node's built-in test runner (via tsx) runs the tests.
+// Run: npm run testfix
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { chat, type Msg } from "./llm.js";
+
+const TASK = `Write a TypeScript module that exports a function
+\`parseDuration(text: string): number\` that converts a duration string into seconds.
+Examples: "90s" -&gt; 90, "2m" -&gt; 120, "1h30m" -&gt; 5400, "1h 5m 10s" -&gt; 3910.
+Spaces may appear between parts. Throw an Error for empty or invalid input such as "" or "abc" or "5x".`;
+
+// The judge. The model never sees this file, only the failures.
+const TESTS = `import { test } from "node:test";
+import assert from "node:assert/strict";
+import { parseDuration } from "./solution.ts";
+
+test("seconds", () =&gt; assert.equal(parseDuration("90s"), 90));
+test("minutes", () =&gt; assert.equal(parseDuration("2m"), 120));
+test("combined", () =&gt; assert.equal(parseDuration("1h30m"), 5400));
+test("spaces", () =&gt; assert.equal(parseDuration("1h 5m 10s"), 3910));
+test("empty throws", () =&gt; assert.throws(() =&gt; parseDuration("")));
+test("garbage throws", () =&gt; assert.throws(() =&gt; parseDuration("abc")));
+test("bad unit throws", () =&gt; assert.throws(() =&gt; parseDuration("5x")));
+`;
+</code></pre></div>
+<h4>Line by line</h4>
+<p>Line numbers follow the <strong>Python</strong> tab.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>14-18</td><td><code>TASK = """Write a Python function `parse_duration(text: str) -&gt; int` ..."""</code></td><td>What the model is asked for, with examples. This is all it knows about the requirements at the start.</td></tr>
+<tr><td>20-45</td><td><code>TESTS = ''' ... class TestParseDuration(unittest.TestCase): ...'''</code></td><td>The judge, kept as a string and written to a file at run time. <strong>The model never sees this text.</strong></td></tr>
+<tr><td>31-32</td><td><code>self.assertEqual(parse_duration("1h 5m 10s"), 3910)</code></td><td>Each test checks one behaviour, so a failure names exactly what is wrong.</td></tr>
+<tr><td>39-41</td><td><code>with self.assertRaises(ValueError):</code></td><td>Error cases matter: the function must <em>refuse</em> bad input, not guess.</td></tr>
+</table></div>
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="The model sees the task and failure reports; the tests stay hidden">
+  <text x="380" y="22" class="title" text-anchor="middle">Who sees what</text>
+  <rect x="30" y="44" width="300" height="160" rx="10" class="box-info"/>
+  <text x="180" y="68" text-anchor="middle" class="label">The model sees</text>
+  <text x="180" y="96" text-anchor="middle" class="small">the TASK description + examples</text>
+  <text x="180" y="120" text-anchor="middle" class="small">its own previous code</text>
+  <text x="180" y="144" text-anchor="middle" class="small">the test REPORT (which test failed, why)</text>
+  <text x="180" y="180" text-anchor="middle" class="small">so it fixes the behaviour</text>
+  <rect x="430" y="44" width="300" height="160" rx="10" class="box-warn"/>
+  <text x="580" y="68" text-anchor="middle" class="label">Hidden from the model</text>
+  <text x="580" y="96" text-anchor="middle" class="small">the TESTS source code</text>
+  <text x="580" y="120" text-anchor="middle" class="small">so it cannot special-case them</text>
+  <text x="580" y="144" text-anchor="middle" class="small">(e.g. if text == "90s": return 90)</text>
+  <text x="580" y="180" text-anchor="middle" class="small">tests stay an honest judge</text>
+</svg>
+<figcaption>Keeping the test file hidden stops the model from &quot;teaching to the test&quot;. It only learns <em>which</em> behaviour is wrong, from the failure messages.</figcaption>
+</figure>
+
+<h2>Running the tests safely</h2>
+<div class="code-tabs"><pre data-file="week7-py/src/test_fix_loop.py" data-lang="py" data-tag="lines 47–69" data-start="47"><code>SYSTEM = (
+    "You are a careful Python developer. Reply with ONE ```python code block "
+    "containing the complete module, and nothing else."
+)
+
+
+def extract_code(reply: str) -&gt; str:
+    match = re.search(r"```(?:python)?\s*\n(.*?)```", reply, re.DOTALL)
+    return match.group(1) if match else reply
+
+
+def run_tests(code: str) -&gt; tuple[bool, str]:
+    """Write the code next to the tests in a temp folder and run unittest."""
+    with tempfile.TemporaryDirectory() as folder:
+        Path(folder, "solution.py").write_text(code, encoding="utf-8")
+        Path(folder, "test_solution.py").write_text(TESTS, encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-m", "unittest", "test_solution", "-v"],
+            cwd=folder, capture_output=True, text=True, timeout=30,
+        )
+    return result.returncode == 0, result.stderr[-2500:]  # unittest reports on stderr
+
+</code></pre><pre data-file="week7-ts/src/testFixLoop.ts" data-lang="ts" data-tag="lines 29–51" data-start="29"><code>const SYSTEM =
+  "You are a careful TypeScript developer. Reply with ONE ```ts code block containing the complete module, and nothing else.";
+
+function extractCode(reply: string): string {
+  const m = reply.match(/```(?:ts|typescript)?\s*\n([\s\S]*?)```/);
+  return m ? m[1] : reply;
+}
+
+function runTests(code: string): { passed: boolean; report: string } {
+  const folder = mkdtempSync(join(tmpdir(), "w7-"));
+  try {
+    writeFileSync(join(folder, "solution.ts"), code);
+    writeFileSync(join(folder, "solution.test.ts"), TESTS);
+    const tsxLoader = join(process.cwd(), "node_modules", "tsx", "dist", "loader.mjs");
+    const r = spawnSync(process.execPath, ["--import", `file:///${tsxLoader.replace(/\\/g, "/")}`, "--test", "solution.test.ts"], {
+      cwd: folder, encoding: "utf8", timeout: 30_000,
+    });
+    return { passed: r.status === 0, report: (r.stdout + r.stderr).slice(-2500) };
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+</code></pre></div>
+<h4>Line by line</h4>
+<p>Line numbers follow the <strong>Python</strong> tab. The TypeScript twin writes <code>solution.ts</code> + <code>solution.test.ts</code> and runs Node&#x27;s built-in test runner through the <code>tsx</code> loader.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>47-50</td><td><code>SYSTEM = ("You are a careful Python developer. Reply with ONE ```python code block ..."</code></td><td>Ask for exactly one fenced code block, so the code is easy to cut out of the reply.</td></tr>
+<tr><td>53-55</td><td><code>match = re.search(r"```(?:python)?\s*\n(.*?)```", reply, re.DOTALL)</code></td><td>Cut the code out of the fence; if there is no fence, use the whole reply.</td></tr>
+<tr><td>60</td><td><code>with tempfile.TemporaryDirectory() as folder:</code></td><td>A fresh folder per attempt, deleted automatically afterwards.</td></tr>
+<tr><td>61-62</td><td><code>Path(folder, "solution.py").write_text(code, ...)</code></td><td>The model&#x27;s code becomes <code>solution.py</code>; the hidden tests import from it.</td></tr>
+<tr><td>63-65</td><td><code>[sys.executable, "-m", "unittest", "test_solution", "-v"], ... timeout=30</code></td><td>Run the tests in a <strong>separate process</strong> with a timeout. An infinite loop or a crash in generated code cannot take your program down with it.</td></tr>
+<tr><td>67</td><td><code>return result.returncode == 0, result.stderr[-2500:]</code></td><td>Exit code 0 means every test passed. unittest writes its report to stderr; the last 2,500 characters are kept so the feedback stays short.</td></tr>
+</table></div>
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Sequence of one attempt: temp folder, write files, run unittest in a subprocess, read the report">
+  <text x="380" y="22" class="title" text-anchor="middle">One attempt inside run_tests()</text>
+  <rect x="40" y="40" width="150" height="34" rx="6" class="box-solid"/>
+  <text x="115" y="62" text-anchor="middle" class="on-solid">your loop</text>
+  <rect x="300" y="40" width="160" height="34" rx="6" class="box2"/>
+  <text x="380" y="62" text-anchor="middle">temp folder</text>
+  <rect x="570" y="40" width="150" height="34" rx="6" class="box-info"/>
+  <text x="645" y="62" text-anchor="middle">subprocess</text>
+  <line class="line dashed" x1="115" y1="74" x2="115" y2="285"/>
+  <line class="line dashed" x1="380" y1="74" x2="380" y2="285"/>
+  <line class="line dashed" x1="645" y1="74" x2="645" y2="285"/>
+  <path class="arrow" d="M 115,104 H 378"/>
+  <text x="248" y="98" text-anchor="middle" class="small">write solution.py + test_solution.py</text>
+  <path class="arrow" d="M 115,150 H 643"/>
+  <text x="380" y="144" text-anchor="middle" class="small">python -m unittest (timeout=30 s)</text>
+  <path class="arrow" d="M 645,196 H 117"/>
+  <text x="380" y="190" text-anchor="middle" class="small">exit code + stderr report</text>
+  <rect x="290" y="226" width="180" height="34" rx="6" class="box-warn"/>
+  <text x="380" y="248" text-anchor="middle" class="small">folder deleted afterwards</text>
+</svg>
+<figcaption>Each attempt runs in a fresh temporary folder and a separate Python process with a timeout, so a broken or endless solution cannot hang or pollute your program.</figcaption>
+</figure>
+<figure class="diagram">
+<svg viewBox="0 0 760 240" role="img" aria-label="Layers of safety around running generated code">
+  <text x="380" y="22" class="title" text-anchor="middle">Running code a model wrote: layers of safety</text>
+  <rect x="40" y="40" width="680" height="186" rx="12" class="zone"/>
+  <text x="60" y="60" class="small">production: container / VM, no network, no secrets (Docker, a cloud sandbox)</text>
+  <rect x="80" y="72" width="600" height="140" rx="12" class="box"/>
+  <text x="100" y="92" class="small">this script: separate process + 30 s timeout</text>
+  <rect x="120" y="104" width="520" height="94" rx="12" class="box2"/>
+  <text x="140" y="124" class="small">fresh temp folder, deleted afterwards</text>
+  <rect x="270" y="138" width="220" height="44" rx="8" class="box-warn"/>
+  <text x="380" y="165" text-anchor="middle">generated solution.py</text>
+</svg>
+<figcaption>This script has the two inner layers. <strong>For anything beyond a learning exercise, add the outer one:</strong> run generated code in a <a class="term" href="glossary.html#sandbox">sandbox</a> with no network and no access to your keys.</figcaption>
+</figure>
+
+<h2>The loop</h2>
+<div class="code-tabs"><pre data-file="week7-py/src/test_fix_loop.py" data-lang="py" data-tag="lines 70–89" data-start="70"><code>def generate_until_green(max_attempts: int = 4) -&gt; str | None:
+    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": TASK}]
+    for attempt in range(1, max_attempts + 1):
+        reply = chat(messages)
+        code = extract_code(reply)
+        passed, report = run_tests(code)
+        summary = re.findall(r"^(?:FAILED|OK).*$", report, re.MULTILINE)
+        print(f"--- attempt {attempt}: {'PASS' if passed else 'FAIL'} {summary}")
+        if passed:
+            return code
+        # The feedback: the model's own code plus the exact test report.
+        messages.append({"role": "assistant", "content": reply})
+        messages.append({
+            "role": "user",
+            "content": "The unit tests failed. Here is the test report:\n\n"
+                       f"{report}\n\nFix the function. Reply with the complete corrected module.",
+        })
+    return None
+
+</code></pre><pre data-file="week7-ts/src/testFixLoop.ts" data-lang="ts" data-tag="lines 52–69" data-start="52"><code>async function generateUntilGreen(maxAttempts = 4): Promise&lt;string | null&gt; {
+  const messages: Msg[] = [{ role: "system", content: SYSTEM }, { role: "user", content: TASK }];
+  for (let attempt = 1; attempt &lt;= maxAttempts; attempt++) {
+    const reply = await chat(messages);
+    const { passed, report } = runTests(extractCode(reply));
+    const summary = report.match(/^. (pass|fail) \d+$/gm);
+    console.log(`--- attempt ${attempt}: ${passed ? "PASS" : "FAIL"} ${summary}`);
+    if (passed) return extractCode(reply);
+    // The feedback: the model's own code plus the exact test report.
+    messages.push({ role: "assistant", content: reply });
+    messages.push({
+      role: "user",
+      content: `The unit tests failed. Here is the test report:\n\n${report}\n\nFix the function. Reply with the complete corrected module.`,
+    });
+  }
+  return null;
+}
+</code></pre></div>
+<h4>Line by line</h4>
+<p>Line numbers follow the <strong>Python</strong> tab.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>70</td><td><code>def generate_until_green(max_attempts: int = 4) -&gt; str | None:</code></td><td>Returns passing code, or <code>None</code> if the attempt limit is reached.</td></tr>
+<tr><td>71</td><td><code>messages = [{"role": "system", ...}, {"role": "user", "content": TASK}]</code></td><td>Start the conversation: rules plus task.</td></tr>
+<tr><td>75</td><td><code>passed, report = run_tests(code)</code></td><td>Generate, then let the tests judge.</td></tr>
+<tr><td>76-77</td><td><code>re.findall(r"^(?:FAILED|OK).*$", report, re.MULTILINE)</code></td><td>Print a one-line summary such as <code>FAILED (failures=2)</code> for each attempt.</td></tr>
+<tr><td>78-79</td><td><code>if passed: return code</code></td><td>Green: stop.</td></tr>
+<tr><td>81-85</td><td><code>"The unit tests failed. Here is the test report: ..."</code></td><td>The feedback step: keep the model&#x27;s own code in the history and add the real report, then ask for a full corrected module.</td></tr>
+</table></div>
+<figure class="diagram">
+<svg viewBox="0 0 760 210" role="img" aria-label="The test-fix loop is the evaluator-optimiser pattern with tests as the evaluator">
+  <text x="380" y="22" class="title" text-anchor="middle">The same shape as Week 1&#x27;s evaluator-optimiser</text>
+  <rect x="60" y="50" width="200" height="50" rx="8" class="box-solid"/>
+  <text x="160" y="80" text-anchor="middle" class="on-solid">optimiser = the LLM</text>
+  <rect x="500" y="50" width="200" height="50" rx="8" class="box-info"/>
+  <text x="600" y="80" text-anchor="middle">evaluator = the tests</text>
+  <path class="arrow" d="M 260,68 H 498"/>
+  <text x="380" y="60" text-anchor="middle" class="small">candidate code</text>
+  <path class="arrow" d="M 498,88 H 262"/>
+  <text x="380" y="106" text-anchor="middle" class="small">feedback (test report)</text>
+  <text x="380" y="160" text-anchor="middle" class="small">Week 1: an LLM evaluator gives feedback on an answer.</text>
+  <text x="380" y="182" text-anchor="middle" class="small">Here: a deterministic evaluator gives feedback on code.</text>
+</svg>
+<figcaption>This is the <a class="term" href="glossary.html#evaluator-optimiser">evaluator-optimiser</a> pattern from Week 1, with the evaluator swapped for something that cannot be talked into a pass.</figcaption>
+</figure>
+<figure class="diagram">
+<svg viewBox="0 0 760 240" role="img" aria-label="Decision tree for each attempt: pass returns code, fail under the limit retries, fail at the limit gives up">
+  <text x="380" y="22" class="title" text-anchor="middle">After each attempt</text>
+  <rect x="290" y="40" width="180" height="40" rx="8" class="box-solid"/>
+  <text x="380" y="65" text-anchor="middle" class="on-solid">all tests pass?</text>
+  <rect x="60" y="120" width="200" height="40" rx="8" class="box-ok"/>
+  <text x="160" y="145" text-anchor="middle">return the code</text>
+  <rect x="470" y="120" width="230" height="40" rx="8" class="box"/>
+  <text x="585" y="145" text-anchor="middle">attempt &#60; max_attempts?</text>
+  <rect x="360" y="190" width="190" height="40" rx="8" class="box-info"/>
+  <text x="455" y="215" text-anchor="middle">send report, try again</text>
+  <rect x="570" y="190" width="180" height="40" rx="8" class="box-bad"/>
+  <text x="660" y="215" text-anchor="middle">give up (None)</text>
+  <path class="arrow-ok" d="M 330,80 L 200,118"/>
+  <text x="250" y="96" class="small">yes</text>
+  <path class="arrow" d="M 430,80 L 560,118"/>
+  <text x="510" y="96" class="small">no</text>
+  <path class="arrow" d="M 550,160 L 470,188"/>
+  <text x="490" y="176" class="small">yes</text>
+  <path class="arrow-bad" d="M 620,160 L 650,188"/>
+  <text x="650" y="176" class="small">no</text>
+</svg>
+<figcaption>The attempt limit is what keeps a model that cannot solve the task from looping (and spending) forever.</figcaption>
+</figure>
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="The message list grows with each failed attempt">
+  <text x="380" y="22" class="title" text-anchor="middle">The conversation grows with each attempt</text>
+  <rect x="40" y="44" width="150" height="26" rx="5" class="box-solid"/>
+  <text x="115" y="62" text-anchor="middle" class="on-solid small">system</text>
+  <rect x="40" y="74" width="150" height="26" rx="5" class="box"/>
+  <text x="115" y="92" text-anchor="middle" class="small">user: TASK</text>
+  <text x="115" y="124" text-anchor="middle" class="small">attempt 1</text>
+  <rect x="300" y="44" width="150" height="26" rx="5" class="box-solid"/>
+  <text x="375" y="62" text-anchor="middle" class="on-solid small">system</text>
+  <rect x="300" y="74" width="150" height="26" rx="5" class="box"/>
+  <text x="375" y="92" text-anchor="middle" class="small">user: TASK</text>
+  <rect x="300" y="104" width="150" height="26" rx="5" class="box-info"/>
+  <text x="375" y="122" text-anchor="middle" class="small">assistant: code v1</text>
+  <rect x="300" y="134" width="150" height="26" rx="5" class="box-bad"/>
+  <text x="375" y="152" text-anchor="middle" class="small">user: test report</text>
+  <text x="375" y="184" text-anchor="middle" class="small">attempt 2</text>
+  <rect x="560" y="44" width="150" height="26" rx="5" class="box-solid"/>
+  <text x="635" y="62" text-anchor="middle" class="on-solid small">system + TASK</text>
+  <rect x="560" y="74" width="150" height="26" rx="5" class="box-info"/>
+  <text x="635" y="92" text-anchor="middle" class="small">code v1 + report</text>
+  <rect x="560" y="104" width="150" height="26" rx="5" class="box-info"/>
+  <text x="635" y="122" text-anchor="middle" class="small">assistant: code v2</text>
+  <rect x="560" y="134" width="150" height="26" rx="5" class="box-bad"/>
+  <text x="635" y="152" text-anchor="middle" class="small">user: test report</text>
+  <text x="635" y="184" text-anchor="middle" class="small">attempt 3 ...</text>
+  <path class="arrow" d="M 195,90 H 295"/>
+  <path class="arrow" d="M 455,120 H 555"/>
+  <text x="380" y="214" text-anchor="middle" class="small">longer context each time: one reason small models drift and get worse</text>
+</svg>
+<figcaption>Every failed attempt adds the model&#x27;s code and the report to the history. Useful memory, but also more text for a small model to juggle, which may explain the worse later attempts in our run.</figcaption>
+</figure>
+
+<h2>The main block</h2>
+<div class="code-tabs"><pre data-file="week7-py/src/test_fix_loop.py" data-lang="py" data-tag="lines 90–92" data-start="90"><code>if __name__ == "__main__":
+    final = generate_until_green()
+    print("\n=== Final code ===\n" + (final or "No passing version within the attempt limit."))</code></pre><pre data-file="week7-ts/src/testFixLoop.ts" data-lang="ts" data-tag="lines 70–71" data-start="70"><code>const final = await generateUntilGreen();
+console.log("\n=== Final code ===\n" + (final ?? "No passing version within the attempt limit."));</code></pre></div>
+<p>Run it with <code>uv run python src/test_fix_loop.py</code> or <code>npm run testfix</code>.</p>
+
+<h2>The real output</h2>
+<p>From the verification run with <code>llama3.2</code> on a laptop CPU (about 7.5 minutes):</p>
+<pre data-file="output (week7-py/runs/test_fix_loop.txt)" data-lang="text"><code>--- attempt 1: FAIL ['FAILED (failures=2)']
+--- attempt 2: FAIL ['FAILED (failures=2)']
+--- attempt 3: FAIL ['FAILED (errors=4)']
+--- attempt 4: FAIL ['FAILED (errors=4)']
+
+=== Final code ===
+No passing version within the attempt limit.
+
+real	7m32.061s
+user	0m0.015s
+sys	0m0.078s</code></pre>
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Bar chart of the real run: tests not passing per attempt, 2, 2, 4, 4">
+  <text x="380" y="22" class="title" text-anchor="middle">Real run with llama3.2: tests not passing per attempt (of 7)</text>
+  <line class="line" x1="90" y1="210" x2="700" y2="210"/>
+  <line class="line dashed" x1="90" y1="70" x2="700" y2="70"/>
+  <text x="80" y="74" text-anchor="end" class="small">7</text>
+  <text x="80" y="214" text-anchor="end" class="small">0</text>
+  <rect x="130" y="170" width="90" height="40" class="box-warn"/>
+  <text x="175" y="162" text-anchor="middle" class="small">2 failures</text>
+  <text x="175" y="230" text-anchor="middle" class="label">attempt 1</text>
+  <rect x="270" y="170" width="90" height="40" class="box-warn"/>
+  <text x="315" y="162" text-anchor="middle" class="small">2 failures</text>
+  <text x="315" y="230" text-anchor="middle" class="label">attempt 2</text>
+  <rect x="410" y="130" width="90" height="80" class="box-bad"/>
+  <text x="455" y="122" text-anchor="middle" class="small">4 errors</text>
+  <text x="455" y="230" text-anchor="middle" class="label">attempt 3</text>
+  <rect x="550" y="130" width="90" height="80" class="box-bad"/>
+  <text x="595" y="122" text-anchor="middle" class="small">4 errors</text>
+  <text x="595" y="230" text-anchor="middle" class="label">attempt 4</text>
+  <text x="380" y="252" text-anchor="middle" class="small">the attempt limit stopped it: "No passing version within the attempt limit."</text>
+</svg>
+<figcaption>Honest result: the small local model never got all 7 tests green, and its later attempts were <em>worse</em> (failures became errors, i.e. crashes). <strong>The loop still did its job: it refused to accept broken code.</strong></figcaption>
+</figure>
+<h3>What this teaches</h3>
+<ul>
+<li><strong>The loop protected you.</strong> Four plausible-looking modules were produced and all four were rejected. Without the tests you might have shipped attempt 1.</li>
+<li><strong>Feedback is not magic.</strong> A small 3B-parameter model could not use the reports well; attempts 3 and 4 went from failures (wrong answers) to errors (crashes). Bigger models fix this task in one or two rounds.</li>
+<li><strong>What to try:</strong> point <code>MODEL</code> at a stronger model, raise <code>max_attempts</code>, or send only the <em>first</em> failing test each round so the feedback is simpler.</li>
+</ul>
+
+<div class="callout warn"><strong>Safety.</strong> This script runs code a model wrote. It uses a temp folder, a separate process and a
+timeout, which is fine for a learning exercise on your own machine. In real systems run generated code in a
+<a class="term" href="glossary.html#sandbox">sandbox</a> (a container or VM with no network and no secrets).</div>
+
+<div class="callout">
+<strong>Honesty note.</strong> The Python script was run against local Ollama (<code>llama3.2</code>); the output above is
+real and the model did <em>not</em> reach a passing version. The TypeScript version (<code>testFixLoop.ts</code>) was
+type-checked with <code>tsc</code> but not run for this guide.
+</div>
+
+<div class="recap"><strong>Recap</strong>
+<ul>
+<li>Generate &#8594; test &#8594; feed the failures back is the evaluator-optimiser pattern with unit tests as the evaluator.</li>
+<li>Tests are a better judge than the model for anything with a right answer: they run the code, give the same verdict every time and name the failing case.</li>
+<li>Keep the test source hidden from the model so it fixes behaviour instead of special-casing tests.</li>
+<li>Run generated code in a temp folder, a separate process and with a timeout; use a real sandbox in production.</li>
+<li>Always cap the attempts: some models cannot solve some tasks, and the loop must end.</li>
+</ul>
+</div>
+
+<nav class="pager">
+<a class="prev" href="37-w7d1.html"><small>← Previous · Step 37</small>Week 7 · Bonus 1 — Reasoning Prompts: Chain-of-Thought, ReAct and Prompt Refinement</a>
+<a class="next" href="39-w7d3.html"><small>Next · Step 39 →</small>Week 7 · Bonus 3 — Database Agents: Text-to-SQL</a>
+</nav>
+</main>
+</body>
+</html>

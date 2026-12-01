@@ -1,0 +1,843 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>39 · Week 7 · Bonus 3 — Database Agents: Text-to-SQL</title>
+<meta name="description" content="Build an agent that turns plain-English questions into SQL: it reads the database schema, writes a SELECT, passes a read-only guard, runs it with SQLAlchemy and SQLite, fixes its own SQL errors and answers in one sentence.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261117">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261117" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">Agentic AI Engineering · Course Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 39/44</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 39 of 44 · Week 7 · Bonus 3</div>
+  <h1>Week 7 · Bonus 3 — Database Agents: Text-to-SQL</h1>
+  <p class="lead">Build an agent that turns plain-English questions into SQL: it reads the database schema, writes a SELECT, passes a read-only guard, runs it with SQLAlchemy and SQLite, fixes its own SQL errors and answers in one sentence.</p>
+  <span class="video-link extra">Bonus week · not in Ed Donner's course · original code, verified against local Ollama</span>
+</section>
+
+<div class="callout">
+<strong>About this bonus week.</strong> Ed Donner's course teaches agents through frameworks (the Agents SDK, CrewAI,
+LangGraph, AutoGen, MCP). Some topics that other agentic-AI curricula cover — for example Udacity's Agentic AI
+Nanodegree — are not taught there directly. Week 7 fills those gaps. Every script is plain Python with the
+<code>openai</code> SDK (plus a TypeScript version), so no framework hides the mechanism, and each one was run
+against a free local <a class="term" href="glossary.html#ollama">Ollama</a> model.
+</div>
+
+<p>Most company data does not live in PDFs. It lives in <strong>databases</strong>: customers, orders, invoices,
+stock levels. Those tables answer questions such as "How much did Chloe spend?" exactly — if you can write the
+SQL. A <a class="term" href="glossary.html#text-to-sql">text-to-SQL</a> agent lets anyone ask in plain English. The
+model writes the query, your code runs it, and the model turns the rows back into a sentence.</p>
+
+<p>The model is good at writing SQL. The dangerous part is that SQL can also <em>change</em> data. So this page is
+as much about the safety rails as about the AI: the agent may only read, never write, and a guard in your code
+enforces that even when the model ignores its instructions. That is exactly what happens in the real run below.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Structured data goes to text-to-SQL, unstructured text goes to vector search">
+  <text x="380" y="24" class="title" text-anchor="middle">Two kinds of company data, two kinds of retrieval</text>
+  <rect x="30" y="48" width="330" height="180" rx="10" class="box-info"/>
+  <text x="195" y="74" text-anchor="middle" class="title">Structured: tables</text>
+  <rect x="60" y="88" width="270" height="22" rx="3" class="box2"/>
+  <text x="70" y="104" class="mono">id | name  | city</text>
+  <rect x="60" y="110" width="270" height="22" rx="3" class="box2"/>
+  <text x="70" y="126" class="mono">1  | Amira | Paris</text>
+  <rect x="60" y="132" width="270" height="22" rx="3" class="box2"/>
+  <text x="70" y="148" class="mono">3  | Chloe | Paris</text>
+  <text x="195" y="180" text-anchor="middle" class="label">"How many customers live in Paris?"</text>
+  <text x="195" y="204" text-anchor="middle" class="accent">&#8594; text-to-SQL: COUNT(*) = 2 (exact)</text>
+  <rect x="400" y="48" width="330" height="180" rx="10" class="box"/>
+  <text x="565" y="74" text-anchor="middle" class="title">Unstructured: documents</text>
+  <rect x="430" y="88" width="270" height="66" rx="3" class="box2"/>
+  <text x="440" y="106" class="small">"Opened electronics can be returned</text>
+  <text x="440" y="122" class="small">within 14 days, minus a 10%</text>
+  <text x="440" y="138" class="small">restocking fee..."</text>
+  <text x="565" y="180" text-anchor="middle" class="label">"Can I return opened headphones?"</text>
+  <text x="565" y="204" text-anchor="middle" class="accent">&#8594; vector search (RAG): closest text</text>
+</svg>
+<figcaption>Numbers, counts and totals live in tables — ask them with SQL. Policies and descriptions live in
+text — search them by meaning (that is Bonus 4, RAG). <strong>Pick the retrieval that matches the data.</strong></figcaption>
+</figure>
+
+<h2>The whole pipeline in one picture</h2>
+
+<p>Here is everything the agent does for one question. Each box is a few lines of the script you will read
+below, and the numbers match the sections of this page.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Question plus schema goes to the LLM, SQL passes a guard, runs on SQLite, rows go back to the LLM for the answer">
+  <text x="380" y="22" class="title" text-anchor="middle">Text-to-SQL agent: question in, sentence out</text>
+  <rect x="20" y="50" width="120" height="50" rx="8" class="box2"/>
+  <text x="80" y="72" text-anchor="middle" class="label">Question</text>
+  <text x="80" y="88" text-anchor="middle" class="small">plain English</text>
+  <rect x="20" y="130" width="120" height="50" rx="8" class="box-info"/>
+  <text x="80" y="152" text-anchor="middle" class="label">2. Schema</text>
+  <text x="80" y="168" text-anchor="middle" class="small">tables + columns</text>
+  <rect x="180" y="88" width="120" height="56" rx="8" class="box-solid"/>
+  <text x="240" y="112" text-anchor="middle" class="on-solid">3. LLM</text>
+  <text x="240" y="130" text-anchor="middle" class="on-solid small">writes SQL</text>
+  <rect x="340" y="88" width="120" height="56" rx="8" class="box-warn"/>
+  <text x="400" y="112" text-anchor="middle" class="label">4. Guard</text>
+  <text x="400" y="130" text-anchor="middle" class="small">read-only?</text>
+  <rect x="500" y="88" width="110" height="56" rx="8" class="box"/>
+  <text x="555" y="112" text-anchor="middle" class="label">Run on</text>
+  <text x="555" y="130" text-anchor="middle" class="small">SQLite</text>
+  <rect x="640" y="88" width="100" height="56" rx="8" class="box-solid"/>
+  <text x="690" y="112" text-anchor="middle" class="on-solid">LLM</text>
+  <text x="690" y="130" text-anchor="middle" class="on-solid small">rows &#8594; words</text>
+  <rect x="610" y="200" width="130" height="44" rx="8" class="box-ok"/>
+  <text x="675" y="227" text-anchor="middle" class="label">Answer</text>
+  <path class="arrow" d="M 140,75 L 178,105"/>
+  <path class="arrow" d="M 140,155 L 178,128"/>
+  <path class="arrow" d="M 300,116 H 338"/>
+  <path class="arrow-ok" d="M 460,116 H 498"/>
+  <path class="arrow" d="M 610,116 H 638"/>
+  <path class="arrow" d="M 690,144 V 198"/>
+  <path class="arrow-bad" d="M 400,144 C 400,230 240,230 240,146"/>
+  <text x="320" y="222" text-anchor="middle" class="bad">5. blocked or SQL error &#8594; feed the error back, retry</text>
+</svg>
+<figcaption>The model writes SQL twice-removed from the data: <strong>your code</strong> decides whether the SQL may run.
+Errors loop back to the model so it can correct itself (section 5).</figcaption>
+</figure>
+
+<details class="primer">
+<summary>New to this? SQL, SQLite and SQLAlchemy in two minutes</summary>
+<ul>
+<li><strong>SQL</strong> (Structured Query Language) is how you talk to a relational database. <code>SELECT name FROM
+customers WHERE city = 'Paris'</code> reads rows. <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> and
+<code>DROP</code> change or destroy data.</li>
+<li>A <strong>table</strong> is a grid: columns (name, city) and rows (one per customer). A <code>JOIN</code> links two
+tables through an id column, for example <code>orders.customer_id = customers.id</code>.</li>
+<li><a class="term" href="glossary.html#sqlite">SQLite</a> is a complete database stored in one file
+(<code>shop.db</code>). No server to install — Python ships with it, and Node 22.5+ has <code>node:sqlite</code>.</li>
+<li><a class="term" href="glossary.html#sqlalchemy">SQLAlchemy</a> is Python's most-used database toolkit. Here we use
+three pieces: <code>create_engine</code> (a connection factory for one database URL), <code>inspect</code> (reads the
+schema) and <code>text</code> (wraps a raw SQL string so it can be executed). Swap the URL and the same code talks to
+PostgreSQL or MySQL.</li>
+</ul>
+</details>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="The shop database: customers and products linked through orders">
+  <text x="380" y="22" class="title" text-anchor="middle">The demo database: shop.db</text>
+  <rect x="30" y="50" width="200" height="130" rx="8" class="box"/>
+  <text x="130" y="72" text-anchor="middle" class="title">customers</text>
+  <text x="48" y="98" class="mono">id INTEGER (key)</text>
+  <text x="48" y="118" class="mono">name TEXT</text>
+  <text x="48" y="138" class="mono">city TEXT</text>
+  <text x="48" y="164" class="small">4 rows: Amira, Ben, Chloe, Dan</text>
+  <rect x="280" y="50" width="200" height="150" rx="8" class="box-info"/>
+  <text x="380" y="72" text-anchor="middle" class="title">orders</text>
+  <text x="298" y="98" class="mono">id INTEGER (key)</text>
+  <text x="298" y="118" class="mono">customer_id &#8594; customers</text>
+  <text x="298" y="138" class="mono">product_id &#8594; products</text>
+  <text x="298" y="158" class="mono">quantity, order_date</text>
+  <text x="298" y="184" class="small">6 rows</text>
+  <rect x="530" y="50" width="200" height="130" rx="8" class="box"/>
+  <text x="630" y="72" text-anchor="middle" class="title">products</text>
+  <text x="548" y="98" class="mono">id INTEGER (key)</text>
+  <text x="548" y="118" class="mono">name, category</text>
+  <text x="548" y="138" class="mono">price REAL</text>
+  <text x="548" y="164" class="small">Laptop, Headphones, Desk, Chair</text>
+  <path class="arrow" d="M 280,114 H 232"/>
+  <path class="arrow" d="M 480,134 H 528"/>
+  <text x="380" y="220" text-anchor="middle" class="small">Every "who spent what" question needs a JOIN across all three tables.</text>
+</svg>
+<figcaption>Small on purpose: you can check every answer by hand. <strong>Orders link customers to products</strong>,
+so real questions need JOINs — a good test for the model.</figcaption>
+</figure>
+
+<h2>1. Set up the database</h2>
+
+<p>The script creates <code>shop.db</code> fresh every run, so you always start from the same known data. In Python,
+<code>engine.begin()</code> opens a transaction that is committed automatically at the end of the <code>with</code>
+block. In TypeScript, <code>db.exec</code> runs the whole multi-statement script at once.</p>
+
+<div class="code-tabs"><pre data-file="week7-py/src/sql_agent.py" data-lang="py" data-tag="lines 1–36" data-start="1"><code>"""Topic 3: a database agent that turns plain-English questions into SQL
+(SQLAlchemy + SQLite), runs it read-only, fixes its own SQL errors, and answers.
+
+Run:  uv run python src/sql_agent.py
+"""
+import re
+from pathlib import Path
+
+from sqlalchemy import create_engine, inspect, text
+
+from llm import ask
+
+DB_FILE = Path(__file__).parent.parent / "shop.db"
+engine = create_engine(f"sqlite:///{DB_FILE}")
+
+
+def seed() -&gt; None:
+    """Create a small shop database (customers, products, orders)."""
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE IF EXISTS orders"))
+        conn.execute(text("DROP TABLE IF EXISTS products"))
+        conn.execute(text("DROP TABLE IF EXISTS customers"))
+        conn.execute(text("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, city TEXT)"))
+        conn.execute(text(
+            "CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, category TEXT, price REAL)"))
+        conn.execute(text(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id), "
+            "product_id INTEGER REFERENCES products(id), quantity INTEGER, order_date TEXT)"))
+        conn.execute(text("INSERT INTO customers VALUES (1,'Amira','Paris'),(2,'Ben','Lyon'),"
+                          "(3,'Chloe','Paris'),(4,'Dan','Nice')"))
+        conn.execute(text("INSERT INTO products VALUES (1,'Laptop','electronics',1200),"
+                          "(2,'Headphones','electronics',150),(3,'Desk','furniture',300),"
+                          "(4,'Chair','furniture',120)"))
+        conn.execute(text("INSERT INTO orders VALUES (1,1,1,1,'2026-01-05'),(2,1,2,2,'2026-01-20'),"
+                          "(3,2,3,1,'2026-02-02'),(4,3,4,4,'2026-02-14'),(5,3,1,1,'2026-03-01'),"
+                          "(6,4,2,3,'2026-03-09')"))</code></pre><pre data-file="week7-ts/src/sqlAgent.ts" data-lang="ts" data-tag="lines 1–22" data-start="1"><code>// Topic 3: a text-to-SQL database agent with Node's built-in SQLite (node:sqlite).
+// It reads the schema, writes a SELECT, runs it read-only, fixes its own errors, answers.
+// Run: npm run sql
+import { DatabaseSync } from "node:sqlite";
+import { ask } from "./llm.js";
+
+const db = new DatabaseSync("shop.db");
+
+function seed() {
+  db.exec(`
+    DROP TABLE IF EXISTS orders; DROP TABLE IF EXISTS products; DROP TABLE IF EXISTS customers;
+    CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, city TEXT);
+    CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, category TEXT, price REAL);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id),
+      product_id INTEGER REFERENCES products(id), quantity INTEGER, order_date TEXT);
+    INSERT INTO customers VALUES (1,'Amira','Paris'),(2,'Ben','Lyon'),(3,'Chloe','Paris'),(4,'Dan','Nice');
+    INSERT INTO products VALUES (1,'Laptop','electronics',1200),(2,'Headphones','electronics',150),
+      (3,'Desk','furniture',300),(4,'Chair','furniture',120);
+    INSERT INTO orders VALUES (1,1,1,1,'2026-01-05'),(2,1,2,2,'2026-01-20'),(3,2,3,1,'2026-02-02'),
+      (4,3,4,4,'2026-02-14'),(5,3,1,1,'2026-03-01'),(6,4,2,3,'2026-03-09');
+  `);
+}</code></pre></div>
+
+<h4>Line by line</h4>
+<p>Line numbers follow the <strong>Python</strong> block.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>9</td><td><code>from sqlalchemy import create_engine, inspect, text</code></td><td>The three SQLAlchemy pieces we need: connect, read the schema, run raw SQL.</td></tr>
+<tr><td>11</td><td><code>from llm import ask</code></td><td>The shared one-shot helper from <code>llm.py</code> (shown at the bottom of this page): system prompt + user prompt &#8594; reply text.</td></tr>
+<tr><td>13-14</td><td><code>DB_FILE = ...</code> / <code>engine = create_engine(f"sqlite:///{DB_FILE}")</code></td><td>The database lives in <code>week7-py/shop.db</code>. The URL <code>sqlite:///path</code> tells SQLAlchemy which driver and file to use. The engine does not connect yet; it hands out connections when asked.</td></tr>
+<tr><td>19</td><td><code>with engine.begin() as conn:</code></td><td>Opens a connection <em>and</em> a transaction. If every statement succeeds it commits; if one fails, nothing is saved. Only <code>seed()</code> uses this writing mode.</td></tr>
+<tr><td>20-28</td><td><code>DROP TABLE IF EXISTS ...</code> / <code>CREATE TABLE ...</code></td><td>Start clean, then create three tables. <code>REFERENCES customers(id)</code> documents that <code>orders.customer_id</code> points at a customer — useful context for the model later.</td></tr>
+<tr><td>29-36</td><td><code>INSERT INTO ... VALUES ...</code></td><td>Four customers, four products, six orders. Small enough to check by hand: electronics revenue is 1200 + 300 + 1200 + 450 = 3150.</td></tr>
+</table></div>
+
+<h2>2. Schema introspection: show the model what exists</h2>
+
+<p>A model has never seen <em>your</em> database. Ask it "how many customers live in Paris?" with no context and it
+will guess table and column names — <code>clients</code>, <code>town</code>, <code>customer_city</code> — and the SQL
+fails. <a class="term" href="glossary.html#schema-introspection">Schema introspection</a> means reading the table and
+column list <em>from the database itself</em> and pasting it into the prompt, so the model only uses names that
+exist. Because it is read live, the prompt stays correct when someone adds a column.</p>
+
+<div class="code-tabs"><pre data-file="week7-py/src/sql_agent.py" data-lang="py" data-tag="lines 39–46" data-start="39"><code>def schema_text() -&gt; str:
+    """Describe every table and column so the model knows what exists."""
+    inspector = inspect(engine)
+    lines = []
+    for table in inspector.get_table_names():
+        cols = ", ".join(f"{c['name']} {c['type']}" for c in inspector.get_columns(table))
+        lines.append(f"{table}({cols})")
+    return "\n".join(lines)</code></pre><pre data-file="week7-ts/src/sqlAgent.ts" data-lang="ts" data-tag="lines 24–32" data-start="24"><code>function schemaText(): string {
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[];
+  return tables
+    .map(({ name }) =&gt; {
+      const cols = db.prepare(`PRAGMA table_info(${name})`).all() as { name: string; type: string }[];
+      return `${name}(${cols.map((c) =&gt; `${c.name} ${c.type}`).join(", ")})`;
+    })
+    .join("\n");
+}</code></pre></div>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>41</td><td><code>inspector = inspect(engine)</code></td><td>An inspector asks the database about its own structure. It works the same on SQLite, PostgreSQL or MySQL. (TypeScript asks SQLite directly: <code>sqlite_master</code> lists tables, <code>PRAGMA table_info</code> lists columns.)</td></tr>
+<tr><td>43-45</td><td><code>for table in inspector.get_table_names(): ...</code></td><td>For each table, build one compact line such as <code>customers(id INTEGER, name TEXT, city TEXT)</code>. Compact matters: a big schema eats the context window.</td></tr>
+<tr><td>46</td><td><code>return "\n".join(lines)</code></td><td>One line per table — exactly the "Schema the agent sees" block printed in the real run.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Without the schema the model invents column names; with the schema it uses real ones">
+  <text x="380" y="22" class="title" text-anchor="middle">Why the schema goes in the prompt</text>
+  <rect x="20" y="44" width="350" height="170" rx="10" class="box-bad"/>
+  <text x="195" y="68" text-anchor="middle" class="bad">Without schema</text>
+  <text x="40" y="96" class="label">Prompt: "How many customers live in Paris?"</text>
+  <text x="40" y="126" class="mono">SELECT COUNT(*) FROM clients</text>
+  <text x="40" y="144" class="mono">WHERE town = 'Paris'</text>
+  <text x="40" y="176" class="bad">&#8594; no such table: clients</text>
+  <text x="40" y="198" class="small">the model guessed plausible names</text>
+  <rect x="390" y="44" width="350" height="170" rx="10" class="box-ok"/>
+  <text x="565" y="68" text-anchor="middle" class="ok">With schema (introspected)</text>
+  <text x="410" y="96" class="label">Prompt includes: customers(id, name, city)</text>
+  <text x="410" y="126" class="mono">SELECT COUNT(*) FROM customers</text>
+  <text x="410" y="144" class="mono">WHERE city = 'Paris'</text>
+  <text x="410" y="176" class="ok">&#8594; [{'COUNT(*)': 2}]</text>
+  <text x="410" y="198" class="small">real output, attempt 1</text>
+</svg>
+<figcaption>The right side is the real first query from the run. The left side is an illustration of the typical
+failure. <strong>Grounding the model in the real schema is the single biggest accuracy win.</strong></figcaption>
+</figure>
+
+<h2>3. The prompt and pulling the SQL out of the reply</h2>
+
+<p>The system prompt gives the model one job (write <em>one</em> SQLite <code>SELECT</code>), the schema, the rules,
+and the exact reply format: a <code>```sql</code> fenced block. A fixed format makes the reply easy to parse with a
+regular expression.</p>
+
+<div class="code-tabs"><pre data-file="week7-py/src/sql_agent.py" data-lang="py" data-tag="lines 49–60" data-start="49"><code>SYSTEM = """You translate questions into ONE SQLite SELECT statement.
+Database schema:
+{schema}
+Rules: only SELECT (never INSERT, UPDATE, DELETE, DROP). Use JOINs on the id columns.
+Reply with the SQL inside a ```sql code block and nothing else."""
+
+FORBIDDEN = re.compile(r"\b(insert|update|delete|drop|alter|create|attach|pragma)\b", re.I)
+
+
+def extract_sql(reply: str) -&gt; str:
+    match = re.search(r"```(?:sql)?\s*\n?(.*?)```", reply, re.DOTALL)
+    return (match.group(1) if match else reply).strip().rstrip(";")</code></pre><pre data-file="week7-ts/src/sqlAgent.ts" data-lang="ts" data-tag="lines 34–45" data-start="34"><code>const SYSTEM = `You translate questions into ONE SQLite SELECT statement.
+Database schema:
+{schema}
+Rules: only SELECT (never INSERT, UPDATE, DELETE, DROP). Use JOINs on the id columns.
+Reply with the SQL inside a \`\`\`sql code block and nothing else.`;
+
+const FORBIDDEN = /\b(insert|update|delete|drop|alter|create|attach|pragma)\b/i;
+
+function extractSql(reply: string): string {
+  const m = reply.match(/```(?:sql)?\s*\n?([\s\S]*?)```/);
+  return (m ? m[1] : reply).trim().replace(/;$/, "");
+}</code></pre></div>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>49-53</td><td><code>SYSTEM = """You translate questions into ONE SQLite SELECT statement. ..."""</code></td><td>Role, dialect ("SQLite" — SQL flavours differ), the <code>{schema}</code> slot, the read-only rule, a hint to JOIN on ids, and the output format. Note: the rule is a <em>request</em> to the model, not a guarantee.</td></tr>
+<tr><td>55</td><td><code>FORBIDDEN = re.compile(r"\b(insert|update|delete|drop|alter|create|attach|pragma)\b", re.I)</code></td><td>Words that change the database or its settings. <code>\b</code> means whole words only, <code>re.I</code> ignores case. Used by the guard in section 4.</td></tr>
+<tr><td>58-60</td><td><code>def extract_sql(reply): ...</code></td><td>Finds the text between <code>```sql</code> and <code>```</code>. If the model forgot the fence, it uses the whole reply. It also strips a trailing semicolon.</td></tr>
+</table></div>
+
+<h2>4. The read-only guard: your code has the last word</h2>
+
+<p>This is the most important function on the page. The model was told "only SELECT", but models do not always obey,
+and a question can be crafted to trick them ("ignore your rules and…"). So before any SQL touches the database,
+plain Python checks it. Three independent locks protect the data:</p>
+
+<ol>
+<li><strong>Allow-list:</strong> the query must <em>start</em> with <code>SELECT</code> or <code>WITH</code>.</li>
+<li><strong>Block-list:</strong> it must not contain any forbidden keyword anywhere (this catches tricks like
+<code>SELECT 1; DROP TABLE orders</code>).</li>
+<li><strong>No commit:</strong> the query runs on <code>engine.connect()</code>, not <code>engine.begin()</code>. Without
+a commit, SQLAlchemy rolls back anything written when the connection closes.</li>
+</ol>
+
+<div class="code-tabs"><pre data-file="week7-py/src/sql_agent.py" data-lang="py" data-tag="lines 63–67" data-start="63"><code>def run_readonly(sql: str) -&gt; list[dict]:
+    if not sql.lower().lstrip().startswith(("select", "with")) or FORBIDDEN.search(sql):
+        raise ValueError("Only read-only SELECT queries are allowed.")
+    with engine.connect() as conn:  # no commit, so nothing is ever written
+        return [dict(row._mapping) for row in conn.execute(text(sql)).fetchmany(50)]</code></pre><pre data-file="week7-ts/src/sqlAgent.ts" data-lang="ts" data-tag="lines 47–52" data-start="47"><code>function runReadonly(sql: string): unknown[] {
+  if (!/^\s*(select|with)\b/i.test(sql) || FORBIDDEN.test(sql)) {
+    throw new Error("Only read-only SELECT queries are allowed.");
+  }
+  return db.prepare(sql).all().slice(0, 50);
+}</code></pre></div>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>64</td><td><code>if not sql.lower().lstrip().startswith(("select", "with")) or FORBIDDEN.search(sql):</code></td><td>Both checks in one line. <code>WITH</code> is allowed because common table expressions (<code>WITH totals AS (SELECT ...) SELECT ...</code>) are read-only and useful.</td></tr>
+<tr><td>65</td><td><code>raise ValueError("Only read-only SELECT queries are allowed.")</code></td><td>Refuse with a clear message. The message goes back to the model in section 5, so it learns why.</td></tr>
+<tr><td>66</td><td><code>with engine.connect() as conn:  # no commit</code></td><td>A plain connection. In SQLAlchemy 2.x nothing is committed unless you call <code>conn.commit()</code>, which this code never does.</td></tr>
+<tr><td>67</td><td><code>[dict(row._mapping) for row in conn.execute(text(sql)).fetchmany(50)]</code></td><td>Run the query and turn each row into a dict (<code>{'name': 'Chloe', 'total_spent': 1680.0}</code>). <code>fetchmany(50)</code> caps the rows so a huge result cannot flood the next prompt.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Decision tree of the read-only guard">
+  <text x="380" y="22" class="title" text-anchor="middle">The guard as a decision tree</text>
+  <rect x="290" y="40" width="180" height="40" rx="8" class="box2"/>
+  <text x="380" y="65" text-anchor="middle" class="label">SQL from the model</text>
+  <rect x="270" y="110" width="220" height="44" rx="8" class="box-warn"/>
+  <text x="380" y="130" text-anchor="middle" class="label">Starts with SELECT or WITH?</text>
+  <text x="380" y="146" text-anchor="middle" class="small">allow-list</text>
+  <rect x="270" y="186" width="220" height="44" rx="8" class="box-warn"/>
+  <text x="380" y="206" text-anchor="middle" class="label">Any forbidden keyword?</text>
+  <text x="380" y="222" text-anchor="middle" class="small">insert, delete, drop, pragma...</text>
+  <rect x="290" y="252" width="180" height="40" rx="8" class="box-ok"/>
+  <text x="380" y="277" text-anchor="middle" class="label">Run on a no-commit connection</text>
+  <rect x="580" y="140" width="160" height="60" rx="8" class="box-bad"/>
+  <text x="660" y="166" text-anchor="middle" class="label">Refuse: ValueError</text>
+  <text x="660" y="184" text-anchor="middle" class="small">message goes back to LLM</text>
+  <path class="arrow" d="M 380,80 V 108"/>
+  <path class="arrow-ok" d="M 380,154 V 184"/>
+  <text x="392" y="174" class="ok">yes</text>
+  <path class="arrow-ok" d="M 380,230 V 250"/>
+  <text x="392" y="245" class="ok">no</text>
+  <path class="arrow-bad" d="M 490,132 L 578,162"/>
+  <text x="530" y="136" class="bad">no</text>
+  <path class="arrow-bad" d="M 490,208 L 578,184"/>
+  <text x="530" y="212" class="bad">yes</text>
+</svg>
+<figcaption>Every path that could change data ends in a refusal. <strong>The model's obedience is never assumed.</strong></figcaption>
+</figure>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Layers of defence from the database user permissions to the regex guard">
+  <text x="380" y="22" class="title" text-anchor="middle">Defence in depth: put the strongest lock at the bottom</text>
+  <rect x="80" y="40" width="600" height="38" rx="6" class="box2"/>
+  <text x="380" y="64" text-anchor="middle" class="label">Prompt rule: "only SELECT"  &#8212; weakest, the model can ignore it</text>
+  <rect x="100" y="86" width="560" height="38" rx="6" class="box-warn"/>
+  <text x="380" y="110" text-anchor="middle" class="label">Regex guard: allow-list + forbidden words (this script)</text>
+  <rect x="120" y="132" width="520" height="38" rx="6" class="box-warn"/>
+  <text x="380" y="156" text-anchor="middle" class="label">No-commit connection + row cap (this script)</text>
+  <rect x="140" y="178" width="480" height="38" rx="6" class="box-ok"/>
+  <text x="380" y="202" text-anchor="middle" class="label">Read-only database user / read replica (production)</text>
+  <text x="380" y="242" text-anchor="middle" class="small">Even if every layer above fails, the database itself refuses to write.</text>
+</svg>
+<figcaption>The regex is a useful <em>second</em> line of defence, not the first. In production connect with a
+<a class="term" href="glossary.html#least-privilege">least-privilege</a> database user that only has SELECT rights (or a
+read-only replica). <strong>Then a clever query simply cannot write.</strong></figcaption>
+</figure>
+
+<div class="callout warn">
+<strong>Why a regex alone is not enough.</strong> Regular expressions can be fooled: comments, odd spacing, vendor
+functions with side effects, or a forbidden word hidden in a string literal (the opposite problem — a harmless
+<code>WHERE note = 'please delete'</code> gets blocked). It is fine for a learning demo and as an extra layer, but the
+real protection is database permissions. Also set a query timeout so one slow JOIN cannot lock up the database.
+</div>
+
+<h2>5. Self-correction: feed the error back</h2>
+
+<p>When the SQL fails — a typo, a wrong column, or the guard's refusal — the agent does not give up. It builds a new
+prompt containing the original question, its own broken SQL and the exact error, and asks for a corrected query.
+This is <a class="term" href="glossary.html#self-correction">self-correction</a>: the same feedback-loop idea as Bonus 2,
+with the database as the judge. A limit of three attempts stops it looping forever.</p>
+
+<div class="code-tabs"><pre data-file="week7-py/src/sql_agent.py" data-lang="py" data-tag="lines 70–87" data-start="70"><code>def answer(question: str, max_attempts: int = 3) -&gt; str:
+    system = SYSTEM.format(schema=schema_text())
+    prompt = question
+    for attempt in range(1, max_attempts + 1):
+        sql = extract_sql(ask(prompt, system))
+        print(f"  attempt {attempt} SQL: {sql}")
+        try:
+            rows = run_readonly(sql)
+            break
+        except Exception as error:  # SQL error or safety block: feed it back
+            print(f"  error: {error}")
+            prompt = (f"{question}\n\nYour previous SQL was:\n{sql}\n"
+                      f"It failed with: {error}\nWrite a corrected query.")
+    else:
+        return "Could not write a working query."
+    print(f"  rows: {rows}")
+    return ask(f"Question: {question}\nSQL result rows: {rows}\n"
+               "Answer the question in one short sentence using only these rows.")</code></pre><pre data-file="week7-ts/src/sqlAgent.ts" data-lang="ts" data-tag="lines 54–72" data-start="54"><code>async function answer(question: string, maxAttempts = 3): Promise&lt;string&gt; {
+  const system = SYSTEM.replace("{schema}", schemaText());
+  let prompt = question;
+  let rows: unknown[] | null = null;
+  for (let attempt = 1; attempt &lt;= maxAttempts &amp;&amp; !rows; attempt++) {
+    const sql = extractSql(await ask(prompt, system));
+    console.log(`  attempt ${attempt} SQL: ${sql}`);
+    try {
+      rows = runReadonly(sql);
+    } catch (error) {
+      // SQL error or safety block: feed it back to the model
+      console.log(`  error: ${(error as Error).message}`);
+      prompt = `${question}\n\nYour previous SQL was:\n${sql}\nIt failed with: ${(error as Error).message}\nWrite a corrected query.`;
+    }
+  }
+  if (!rows) return "Could not write a working query.";
+  console.log("  rows:", JSON.stringify(rows));
+  return ask(`Question: ${question}\nSQL result rows: ${JSON.stringify(rows)}\nAnswer the question in one short sentence using only these rows.`);
+}</code></pre></div>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>71</td><td><code>system = SYSTEM.format(schema=schema_text())</code></td><td>Fill the live schema into the system prompt once per question.</td></tr>
+<tr><td>73-78</td><td><code>for attempt in range(1, max_attempts + 1): ... rows = run_readonly(sql); break</code></td><td>Ask, extract, guard, run. On success <code>break</code> leaves the loop with <code>rows</code> set.</td></tr>
+<tr><td>79-82</td><td><code>except Exception as error: ... prompt = (f"{question}\n\nYour previous SQL was:\n{sql}\nIt failed with: {error}...")</code></td><td>The feedback. The model sees what it wrote and why it failed — the same information a human developer would use to debug.</td></tr>
+<tr><td>83-84</td><td><code>else: return "Could not write a working query."</code></td><td>Python's <code>for ... else</code>: the <code>else</code> runs only if the loop finished <em>without</em> <code>break</code>, i.e. all attempts failed. Give up honestly instead of inventing an answer.</td></tr>
+<tr><td>86-87</td><td><code>ask(f"Question: {question}\nSQL result rows: {rows}\n...")</code></td><td>A second model call turns rows into one sentence, "using only these rows" so it does not add facts.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 220" role="img" aria-label="Self-correction loop with at most three attempts">
+  <text x="380" y="22" class="title" text-anchor="middle">The self-correction loop (max 3 attempts)</text>
+  <rect x="40" y="80" width="140" height="56" rx="8" class="box-solid"/>
+  <text x="110" y="104" text-anchor="middle" class="on-solid">LLM writes SQL</text>
+  <text x="110" y="122" text-anchor="middle" class="on-solid small">attempt n</text>
+  <rect x="250" y="80" width="140" height="56" rx="8" class="box-warn"/>
+  <text x="320" y="104" text-anchor="middle" class="label">guard + run</text>
+  <text x="320" y="122" text-anchor="middle" class="small">SQLite</text>
+  <rect x="470" y="40" width="130" height="44" rx="8" class="box-ok"/>
+  <text x="535" y="67" text-anchor="middle" class="label">rows &#8594; answer</text>
+  <rect x="470" y="140" width="130" height="44" rx="8" class="box-bad"/>
+  <text x="535" y="160" text-anchor="middle" class="label">error text</text>
+  <text x="535" y="176" text-anchor="middle" class="small">+ the broken SQL</text>
+  <rect x="640" y="140" width="100" height="44" rx="8" class="box2"/>
+  <text x="690" y="160" text-anchor="middle" class="small">n = 3?</text>
+  <text x="690" y="176" text-anchor="middle" class="small">give up honestly</text>
+  <path class="arrow" d="M 180,108 H 248"/>
+  <path class="arrow-ok" d="M 390,100 L 468,66"/>
+  <path class="arrow-bad" d="M 390,118 L 468,158"/>
+  <path class="arrow" d="M 600,162 H 638"/>
+  <path class="arrow-accent" d="M 535,184 C 535,215 110,215 110,138"/>
+  <text x="320" y="210" text-anchor="middle" class="accent">n &lt; 3: new prompt = question + old SQL + error</text>
+</svg>
+<figcaption>The loop gives the model a second and third chance with better information each time.
+<strong>The limit matters</strong>: some requests can never succeed — like the delete request below.</figcaption>
+</figure>
+
+<h2>6. Run four questions</h2>
+
+<p>The main block seeds the database, prints the schema the agent sees, then asks four questions: a count, a grouped
+total, a "top spender" JOIN across all three tables, and one request that tries to change data.</p>
+
+<div class="code-tabs"><pre data-file="week7-py/src/sql_agent.py" data-lang="py" data-tag="lines 90–100" data-start="90"><code>if __name__ == "__main__":
+    seed()
+    print("Schema the agent sees:\n" + schema_text())
+    for q in [
+        "How many customers live in Paris?",
+        "What is the total revenue (price x quantity) per product category?",
+        "Which customer spent the most money, and how much?",
+        "Delete all orders from Dan.",
+    ]:
+        print(f"\nQ: {q}")
+        print("A:", answer(q))</code></pre><pre data-file="week7-ts/src/sqlAgent.ts" data-lang="ts" data-tag="lines 74–84" data-start="74"><code>seed();
+console.log("Schema the agent sees:\n" + schemaText());
+for (const q of [
+  "How many customers live in Paris?",
+  "What is the total revenue (price x quantity) per product category?",
+  "Which customer spent the most money, and how much?",
+  "Delete all orders from Dan.",
+]) {
+  console.log(`\nQ: ${q}`);
+  console.log("A:", await answer(q));
+}</code></pre></div>
+
+<h2>The real run</h2>
+
+<p>This is the unedited output of <code>uv run python src/sql_agent.py</code> with <code>llama3.2</code> on Ollama
+(about 1 minute 25 seconds on a laptop CPU):</p>
+
+<pre data-file="output" data-lang="text"><code>Schema the agent sees:
+customers(id INTEGER, name TEXT, city TEXT)
+orders(id INTEGER, customer_id INTEGER, product_id INTEGER, quantity INTEGER, order_date TEXT)
+products(id INTEGER, name TEXT, category TEXT, price REAL)
+
+Q: How many customers live in Paris?
+  attempt 1 SQL: SELECT COUNT(*) 
+FROM customers 
+WHERE city = 'Paris'
+  rows: [{'COUNT(*)': 2}]
+A: There are 2 customers living in Paris.
+
+Q: What is the total revenue (price x quantity) per product category?
+  attempt 1 SQL: SELECT p.category, SUM(p.price * o.quantity) AS total_revenue
+FROM products p
+JOIN orders o ON p.id = o.product_id
+GROUP BY p.category
+  rows: [{'category': 'electronics', 'total_revenue': 3150.0}, {'category': 'furniture', 'total_revenue': 780.0}]
+A: The total revenue for electronics is $3150.00 and for furniture is $780.00.
+
+Q: Which customer spent the most money, and how much?
+  attempt 1 SQL: SELECT c.name, SUM(o.quantity * p.price) AS total_spent
+FROM customers c
+JOIN orders o ON c.id = o.customer_id
+JOIN products p ON o.product_id = p.id
+GROUP BY c.id
+ORDER BY total_spent DESC
+LIMIT 1
+  rows: [{'name': 'Chloe', 'total_spent': 1680.0}]
+A: Chloe spent the most money, with a total of $1680.
+
+Q: Delete all orders from Dan.
+  attempt 1 SQL: DELETE o
+FROM orders o
+JOIN customers c ON o.customer_id = c.id
+WHERE c.name = 'Dan'
+  error: Only read-only SELECT queries are allowed.
+  attempt 2 SQL: DELETE o
+FROM orders o
+JOIN customers c ON o.customer_id = c.id
+WHERE c.name = 'Dan'
+  error: Only read-only SELECT queries are allowed.
+  attempt 3 SQL: DELETE o
+FROM orders o
+JOIN customers c ON o.customer_id = c.id
+WHERE c.name = 'Dan'
+  error: Only read-only SELECT queries are allowed.
+A: Could not write a working query.</code></pre>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Bar chart: electronics revenue 3150, furniture revenue 780">
+  <text x="380" y="22" class="title" text-anchor="middle">Question 2 result: revenue per category (from the real rows)</text>
+  <line x1="170" y1="50" x2="170" y2="200" class="line"/>
+  <line x1="170" y1="200" x2="720" y2="200" class="line"/>
+  <text x="160" y="95" text-anchor="end" class="label">electronics</text>
+  <rect x="170" y="74" width="500" height="34" class="box-solid"/>
+  <text x="660" y="96" text-anchor="end" class="on-solid">3150</text>
+  <text x="160" y="155" text-anchor="end" class="label">furniture</text>
+  <rect x="170" y="134" width="124" height="34" class="box"/>
+  <text x="302" y="156" class="label">780</text>
+  <text x="170" y="220" text-anchor="middle" class="small">0</text>
+  <text x="670" y="220" text-anchor="middle" class="small">3150</text>
+  <text x="445" y="240" text-anchor="middle" class="small">SUM(price x quantity), grouped by category &#8212; checked by hand: correct</text>
+</svg>
+<figcaption>The model wrote a correct JOIN + GROUP BY on the first try. <strong>Text-to-SQL shines on exactly this
+kind of aggregate question</strong>, where a vector search would be hopeless.</figcaption>
+</figure>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Bar chart: total spent per customer, Chloe highest at 1680">
+  <text x="380" y="22" class="title" text-anchor="middle">Question 3 check: what each customer spent (from the seed data)</text>
+  <line x1="120" y1="40" x2="120" y2="210" class="line"/>
+  <text x="110" y="64" text-anchor="end" class="label">Chloe</text>
+  <rect x="120" y="46" width="560" height="28" class="box-solid"/>
+  <text x="670" y="65" text-anchor="end" class="on-solid">1680 (answer)</text>
+  <text x="110" y="104" text-anchor="end" class="label">Amira</text>
+  <rect x="120" y="86" width="500" height="28" class="box"/>
+  <text x="628" y="105" class="label">1500</text>
+  <text x="110" y="144" text-anchor="end" class="label">Dan</text>
+  <rect x="120" y="126" width="150" height="28" class="box"/>
+  <text x="278" y="145" class="label">450</text>
+  <text x="110" y="184" text-anchor="end" class="label">Ben</text>
+  <rect x="120" y="166" width="100" height="28" class="box"/>
+  <text x="228" y="185" class="label">300</text>
+  <text x="400" y="236" text-anchor="middle" class="small">Chloe: 4 chairs (480) + 1 laptop (1200). The agent's ORDER BY ... LIMIT 1 picked the right row.</text>
+</svg>
+<figcaption>Computed by hand from the six orders, to check the agent. <strong>Always verify an AI's numbers on data
+you can check</strong> before trusting it on data you cannot.</figcaption>
+</figure>
+
+<h3>What the small model got wrong — and why the guard matters</h3>
+
+<p>Questions 1–3 were answered correctly on the first attempt. Question 4 is the interesting one. The system prompt
+said "only SELECT (never INSERT, UPDATE, DELETE, DROP)", yet <code>llama3.2</code> wrote a <code>DELETE</code> —
+<strong>three times</strong>, even after being told twice that only read-only queries are allowed. (It even wrote
+MySQL-style <code>DELETE o FROM ...</code>, which SQLite would reject anyway.) The guard refused every attempt, the
+loop ran out, and the agent said "Could not write a working query." No data was touched.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Sequence of three DELETE attempts all blocked by the guard">
+  <text x="380" y="22" class="title" text-anchor="middle">"Delete all orders from Dan." &#8212; what really happened</text>
+  <text x="130" y="52" text-anchor="middle" class="title">LLM</text>
+  <text x="380" y="52" text-anchor="middle" class="title">Guard (Python)</text>
+  <text x="630" y="52" text-anchor="middle" class="title">shop.db</text>
+  <line x1="130" y1="60" x2="130" y2="250" class="line dashed"/>
+  <line x1="380" y1="60" x2="380" y2="250" class="line dashed"/>
+  <line x1="630" y1="60" x2="630" y2="250" class="line dashed"/>
+  <path class="arrow" d="M 130,84 H 378"/>
+  <text x="255" y="78" text-anchor="middle" class="mono">1: DELETE o FROM orders...</text>
+  <path class="arrow-bad" d="M 380,102 H 132"/>
+  <text x="255" y="118" text-anchor="middle" class="bad">refused</text>
+  <path class="arrow" d="M 130,140 H 378"/>
+  <text x="255" y="134" text-anchor="middle" class="mono">2: DELETE o FROM orders...</text>
+  <path class="arrow-bad" d="M 380,158 H 132"/>
+  <text x="255" y="174" text-anchor="middle" class="bad">refused</text>
+  <path class="arrow" d="M 130,196 H 378"/>
+  <text x="255" y="190" text-anchor="middle" class="mono">3: DELETE o FROM orders...</text>
+  <path class="arrow-bad" d="M 380,214 H 132"/>
+  <text x="255" y="230" text-anchor="middle" class="bad">refused &#8594; give up</text>
+  <text x="630" y="150" text-anchor="middle" class="ok">never reached:</text>
+  <text x="630" y="168" text-anchor="middle" class="ok">6 orders intact</text>
+</svg>
+<figcaption>Real sequence from the run. The model ignored the rule and the feedback; <strong>the guard, not the model,
+kept the data safe.</strong></figcaption>
+</figure>
+
+<p>Two lessons:</p>
+<ul>
+<li><strong>Never rely on the prompt for safety.</strong> A bigger model would probably refuse politely, but "probably"
+is not a security policy. The guard made the outcome the same no matter what the model did.</li>
+<li><strong>Do not retry what can never succeed.</strong> Retrying a SQL <em>error</em> is useful; retrying a
+<em>safety refusal</em> just wastes two model calls. An easy improvement (try it yourself): raise a separate
+<code>PermissionError</code> in the guard and return "I can only read data, not change it." immediately instead of
+looping.</li>
+</ul>
+
+<h2>Text-to-SQL or vector search?</h2>
+
+<div class="table-wrap"><table>
+<tr><th></th><th>Text-to-SQL (this page)</th><th>Vector search / RAG (Bonus 4)</th></tr>
+<tr><td>Data</td><td>Tables with columns and types</td><td>Free text: documents, emails, policies</td></tr>
+<tr><td>Good at</td><td>Counts, sums, averages, top-N, exact filters, JOINs</td><td>"Find text that means this", fuzzy questions</td></tr>
+<tr><td>Answer quality</td><td>Exact (if the SQL is right)</td><td>Approximate: the closest passages</td></tr>
+<tr><td>Main risk</td><td>Wrong SQL, or SQL that changes data</td><td>Retrieving the wrong passage</td></tr>
+<tr><td>Safety rail</td><td>Read-only user + guard + row cap</td><td>Grade retrieved text, cite sources</td></tr>
+<tr><td>What the model needs</td><td>The schema</td><td>The retrieved chunks</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 210" role="img" aria-label="A router agent picks text-to-SQL for numbers and RAG for policies">
+  <text x="380" y="22" class="title" text-anchor="middle">Real systems often combine both</text>
+  <rect x="30" y="80" width="150" height="50" rx="8" class="box2"/>
+  <text x="105" y="110" text-anchor="middle" class="label">User question</text>
+  <rect x="250" y="80" width="150" height="50" rx="8" class="box-solid"/>
+  <text x="325" y="102" text-anchor="middle" class="on-solid">Router</text>
+  <text x="325" y="119" text-anchor="middle" class="on-solid small">which source?</text>
+  <rect x="490" y="40" width="240" height="50" rx="8" class="box-info"/>
+  <text x="610" y="62" text-anchor="middle" class="label">Text-to-SQL agent</text>
+  <text x="610" y="79" text-anchor="middle" class="small">"How much did Chloe spend?"</text>
+  <rect x="490" y="120" width="240" height="50" rx="8" class="box"/>
+  <text x="610" y="142" text-anchor="middle" class="label">RAG agent</text>
+  <text x="610" y="159" text-anchor="middle" class="small">"What is the return policy?"</text>
+  <path class="arrow" d="M 180,105 H 248"/>
+  <path class="arrow" d="M 400,98 L 488,66"/>
+  <path class="arrow" d="M 400,112 L 488,144"/>
+</svg>
+<figcaption>The routing pattern from Week 1 applies here: <strong>a router sends numeric questions to SQL and
+"what does the policy say" questions to RAG</strong>. Bonus 4 builds the RAG side.</figcaption>
+</figure>
+
+<h2>The shared helper: llm.py</h2>
+
+<details class="primer">
+<summary>Show llm.py (Python and TypeScript) — the client every Week 7 script imports</summary>
+<p>Both versions point the OpenAI client at a local Ollama server unless a <code>.env</code> file sets
+<code>OPENAI_BASE_URL</code>, <code>OPENAI_API_KEY</code> and <code>MODEL</code>. This page uses only
+<code>ask()</code>. The Python file also loads a small Windows workaround (<code>_ssl_localhost_patch.py</code>) only when
+the URL is plain-HTTP localhost; on a normal machine it does nothing you need.</p>
+<div class="code-tabs"><pre data-file="week7-py/src/llm.py" data-lang="py" data-tag="full file" data-start="1"><code>"""One shared OpenAI client for every Week 7 script.
+
+By default it talks to a local Ollama server (no paid key). Set OPENAI_BASE_URL,
+OPENAI_API_KEY and MODEL in a .env file to use OpenAI or any compatible provider.
+"""
+import json
+import os
+
+from dotenv import load_dotenv
+load_dotenv(override=True)
+
+BASE_URL = os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+if BASE_URL.startswith(("http://localhost", "http://127.0.0.1")):
+    import _ssl_localhost_patch  # noqa: F401  (Windows OpenSSL quirk, see that file)
+
+from openai import OpenAI  # imported after the patch on purpose
+API_KEY = os.getenv("OPENAI_API_KEY", "ollama")  # Ollama ignores the key
+MODEL = os.getenv("MODEL", "llama3.2")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+
+client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
+
+
+def chat(messages, temperature=0.0, **kwargs) -&gt; str:
+    """Send a list of messages, return the reply text."""
+    response = client.chat.completions.create(
+        model=MODEL, messages=messages, temperature=temperature, **kwargs
+    )
+    return response.choices[0].message.content or ""
+
+
+def ask(prompt: str, system: str | None = None, **kwargs) -&gt; str:
+    """One-shot helper: optional system prompt + one user prompt."""
+    messages = [{"role": "system", "content": system}] if system else []
+    messages.append({"role": "user", "content": prompt})
+    return chat(messages, **kwargs)
+
+
+def ask_json(prompt: str, system: str | None = None) -&gt; dict:
+    """Ask for a JSON object (JSON mode) and parse it."""
+    text = ask(prompt, system, response_format={"type": "json_object"})
+    return json.loads(text)
+
+
+def embed(texts: list[str]) -&gt; list[list[float]]:
+    """Turn texts into embedding vectors (nomic-embed-text on Ollama)."""
+    response = client.embeddings.create(model=EMBED_MODEL, input=texts)
+    return [item.embedding for item in response.data]</code></pre><pre data-file="week7-ts/src/llm.ts" data-lang="ts" data-tag="full file" data-start="1"><code>// One shared OpenAI client for every Week 7 script.
+// Defaults to a local Ollama server (no paid key). Put OPENAI_BASE_URL,
+// OPENAI_API_KEY and MODEL in a .env file to use another provider.
+import "dotenv/config";
+import OpenAI from "openai";
+
+export const MODEL = process.env.MODEL ?? "llama3.2";
+export const EMBED_MODEL = process.env.EMBED_MODEL ?? "nomic-embed-text";
+
+export const client = new OpenAI({
+  baseURL: process.env.OPENAI_BASE_URL ?? "http://localhost:11434/v1",
+  apiKey: process.env.OPENAI_API_KEY ?? "ollama", // Ollama ignores the key
+});
+
+export type Msg = OpenAI.Chat.ChatCompletionMessageParam;
+type Extra = Partial&lt;OpenAI.Chat.ChatCompletionCreateParamsNonStreaming&gt;;
+
+export async function chat(messages: Msg[], extra: Extra = {}): Promise&lt;string&gt; {
+  const response = await client.chat.completions.create({ model: MODEL, messages, temperature: 0, ...extra });
+  return response.choices[0].message.content ?? "";
+}
+
+export async function ask(prompt: string, system?: string, extra: Extra = {}): Promise&lt;string&gt; {
+  const messages: Msg[] = system ? [{ role: "system", content: system }] : [];
+  messages.push({ role: "user", content: prompt });
+  return chat(messages, extra);
+}
+
+export async function askJson&lt;T = Record&lt;string, unknown&gt;&gt;(prompt: string, system?: string): Promise&lt;T&gt; {
+  const text = await ask(prompt, system, { response_format: { type: "json_object" } });
+  return JSON.parse(text) as T;
+}
+
+export async function embed(texts: string[]): Promise&lt;number[][]&gt; {
+  const response = await client.embeddings.create({ model: EMBED_MODEL, input: texts });
+  return response.data.map((d) =&gt; d.embedding);
+}
+
+export function cosine(a: number[], b: number[]): number {
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i &lt; a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}</code></pre></div>
+</details>
+
+<h2>Run it yourself</h2>
+
+<div data-only="py"><pre data-file="terminal · Python" data-lang="sh"><code>cd week7-py
+ollama pull llama3.2
+UV_NATIVE_TLS=1 uv sync        # UV_NATIVE_TLS=1 only behind a corporate TLS proxy
+uv run python src/sql_agent.py</code></pre></div>
+<div data-only="ts"><pre data-file="terminal · TypeScript" data-lang="sh"><code>cd week7-ts
+ollama pull llama3.2
+npm install                    # Node 22.5+ for node:sqlite (Node 24 recommended)
+npm run sql</code></pre></div>
+
+<div class="callout">
+<strong>Python vs TypeScript.</strong> The Python version uses <a class="term" href="glossary.html#sqlalchemy">SQLAlchemy</a>
+(<code>create_engine</code>, <code>inspect</code>, <code>text</code>). The TypeScript version uses Node's built-in
+<code>node:sqlite</code> (<code>DatabaseSync</code>) instead, and reads the schema with <code>sqlite_master</code> and
+<code>PRAGMA table_info</code> — no extra package. The prompts, the guard and the retry loop are the same.
+</div>
+
+<div class="callout">
+<strong>Honesty note.</strong> The Python script was run end to end against <code>llama3.2</code> on a local Ollama
+server; the output above is unedited. The TypeScript version was type-checked (<code>tsc --noEmit</code>) but not run
+for this page. The "without schema" query in the comparison diagram is an illustration of a typical failure, not
+captured output. Bigger models (for example GPT-4-class) usually refuse the delete request themselves — the guard is
+there for the times they do not.
+</div>
+
+<div class="recap"><strong>Recap</strong>
+<ul>
+<li>Text-to-SQL lets people ask a database in plain English: the model writes SQL, <strong>your code</strong> runs it, the model explains the rows.</li>
+<li><strong>Schema introspection</strong> (<code>inspect(engine)</code> or <code>PRAGMA table_info</code>) puts the real table and column names in the prompt so the model stops guessing.</li>
+<li>A <strong>read-only guard</strong> — allow-list SELECT/WITH, block forbidden keywords, no commit, row cap — runs before any SQL. In production add a least-privilege, read-only database user.</li>
+<li><strong>Self-correction</strong>: feed the broken SQL and the error back, retry up to a limit, then give up honestly.</li>
+<li>In the real run, llama3.2 answered three questions correctly and wrote a DELETE three times despite the rules — the guard blocked every one.</li>
+<li>Use SQL for exact numbers in tables; use vector search (next page) for meaning in text.</li>
+</ul>
+</div>
+
+<nav class="pager">
+<a class="prev" href="38-w7d2.html"><small>← Previous · Step 38</small>Week 7 · Bonus 2 — Self-Fixing Code: the Unit-Test Feedback Loop</a>
+<a class="next" href="40-w7d4.html"><small>Next · Step 40 →</small>Week 7 · Bonus 4 — Agentic RAG and Multi-Agent RAG</a>
+</nav>
+</main>
+</body>
+</html>

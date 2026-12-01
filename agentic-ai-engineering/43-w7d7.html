@@ -1,0 +1,724 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>43 · Week 7 · Bonus 7 — Shared State: When Agents Collide</title>
+<meta name="description" content="Three agents reserve stock from one shared inventory at the same time. Watch a race condition oversell it, then fix it with version checks, retries and a clear conflict-resolution policy.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261117">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261117" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">Agentic AI Engineering · Course Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 43/44</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 43 of 44 · Week 7 · Bonus</div>
+  <h1>Week 7 · Bonus 7 — Shared State: When Agents Collide</h1>
+  <p class="lead">Three agents reserve stock from one shared inventory at the same time. Watch a race condition oversell it, then fix it with version checks, retries and a clear conflict-resolution policy.</p>
+  <span class="video-link extra">Bonus week · not in Ed Donner&#x27;s course · original code, verified against local Ollama</span>
+</section>
+<div class="callout">
+<strong>About this bonus week.</strong> Ed Donner&#x27;s six weeks cover a lot, but a few topics that other
+agentic-AI curricula (for example Udacity&#x27;s Agentic AI Nanodegree) teach directly are only touched on in passing.
+Week 7 fills those gaps. Each topic is built in plain Python with the <code>openai</code> SDK (and the same thing in
+TypeScript), with no framework in between, so you can see exactly how the mechanism works.
+</div>
+<p>The multi-agent systems in this course mostly pass messages: one agent finishes, hands over, the next one starts.
+Real systems also have agents that <em>share</em> something at the same time: one inventory, one bank account, one
+calendar. In Week 6 four traders shared one market; nothing stopped two of them from acting on the same stale view.
+This page shows what goes wrong when agents collide, and the standard ways to stop it.</p>
+
+<p>The setup: an inventory with 6 Oak desks and three sales agents. Each agent reads a customer email (the model turns
+it into a structured order: 3, 2 and 4 desks), then all three try to reserve stock at the same moment. That is 9
+desks requested and 6 available. A correct system promises at most 6. Our first version promises 9.</p>
+
+<h2>The race condition</h2>
+
+<details class="primer">
+<summary>New to this? What a race condition is</summary>
+<p>A <a class="term" href="glossary.html#race-condition">race condition</a> is a bug where the result depends on the
+timing of things running at the same time. The classic shape is <strong>read, decide, write</strong>:</p>
+<ol>
+<li>Agent 1 reads "6 in stock".</li>
+<li>Agent 2 also reads "6 in stock" (agent 1 has not written yet).</li>
+<li>Agent 1 decides 6 &#8805; 3, writes 3.</li>
+<li>Agent 2 decides 6 &#8805; 2, writes 4, overwriting agent 1&#x27;s write.</li>
+</ol>
+<p>Agent 1&#x27;s reservation has silently vanished from the stock count. That is a
+<a class="term" href="glossary.html#lost-update">lost update</a>: both customers were promised desks, but the
+inventory only remembers one sale. It happens whenever the gap between reading and writing is long, and with agents
+it is very long: an LLM call can take seconds.</p>
+</details>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Timeline of the oversell: three agents read 6, all reserve, 9 promised">
+  <text x="380" y="24" class="title" text-anchor="middle">Part A: no coordination (timeline)</text>
+  <text x="70" y="64" text-anchor="middle" class="label">agent-1</text>
+  <text x="70" y="124" text-anchor="middle" class="label">agent-2</text>
+  <text x="70" y="184" text-anchor="middle" class="label">agent-3</text>
+  <text x="70" y="244" text-anchor="middle" class="label">stock</text>
+  <line x1="120" y1="60" x2="730" y2="60" class="line dashed"/>
+  <line x1="120" y1="120" x2="730" y2="120" class="line dashed"/>
+  <line x1="120" y1="180" x2="730" y2="180" class="line dashed"/>
+  <rect x="140" y="46" width="100" height="26" rx="5" class="box-info"/><text x="190" y="64" text-anchor="middle" class="small">read 6</text>
+  <rect x="170" y="106" width="100" height="26" rx="5" class="box-info"/><text x="220" y="124" text-anchor="middle" class="small">read 6</text>
+  <rect x="200" y="166" width="100" height="26" rx="5" class="box-info"/><text x="250" y="184" text-anchor="middle" class="small">read 6</text>
+  <rect x="380" y="46" width="120" height="26" rx="5" class="box-bad"/><text x="440" y="64" text-anchor="middle" class="small">write 6-3=3</text>
+  <rect x="440" y="106" width="120" height="26" rx="5" class="box-bad"/><text x="500" y="124" text-anchor="middle" class="small">write 6-2=4</text>
+  <rect x="520" y="166" width="120" height="26" rx="5" class="box-bad"/><text x="580" y="184" text-anchor="middle" class="small">write 6-4=2</text>
+  <text x="190" y="246" text-anchor="middle" class="mono">6</text>
+  <text x="440" y="246" text-anchor="middle" class="mono">3</text>
+  <text x="500" y="246" text-anchor="middle" class="mono">4</text>
+  <text x="580" y="246" text-anchor="middle" class="mono">2</text>
+  <rect x="200" y="262" width="360" height="28" rx="6" class="box-bad"/>
+  <text x="380" y="281" text-anchor="middle" class="small">promised 3+2+4 = 9 desks, but only 6 existed: OVERSOLD</text>
+</svg>
+<figcaption>Every agent decided using a value that was already stale. <strong>Each write overwrote the one before it.</strong></figcaption>
+</figure>
+
+<details class="primer">
+<summary>The shared helper every Week 7 script imports: <code>llm.py</code> / <code>llm.ts</code></summary>
+<p>One OpenAI client pointed at a local <a class="term" href="glossary.html#ollama">Ollama</a> server by default (no key needed). Put <code>OPENAI_BASE_URL</code>, <code>OPENAI_API_KEY</code> and <code>MODEL</code> in a <code>.env</code> file to use OpenAI or another compatible provider instead. <code>ask</code> sends one prompt, <code>ask_json</code> / <code>askJson</code> asks for a JSON object (JSON mode) and parses it, and <code>embed</code> turns texts into vectors with <code>nomic-embed-text</code>. The Python file imports a small Windows OpenSSL workaround (<code>_ssl_localhost_patch.py</code>) only when the URL is plain-HTTP localhost; on a normal machine you can delete that file and its import.</p>
+<div class="code-tabs"><pre data-file="week7-py/src/llm.py" data-lang="py"><code>"""One shared OpenAI client for every Week 7 script.
+
+By default it talks to a local Ollama server (no paid key). Set OPENAI_BASE_URL,
+OPENAI_API_KEY and MODEL in a .env file to use OpenAI or any compatible provider.
+"""
+import json
+import os
+
+from dotenv import load_dotenv
+load_dotenv(override=True)
+
+BASE_URL = os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+if BASE_URL.startswith(("http://localhost", "http://127.0.0.1")):
+    import _ssl_localhost_patch  # noqa: F401  (Windows OpenSSL quirk, see that file)
+
+from openai import OpenAI  # imported after the patch on purpose
+API_KEY = os.getenv("OPENAI_API_KEY", "ollama")  # Ollama ignores the key
+MODEL = os.getenv("MODEL", "llama3.2")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+
+client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
+
+
+def chat(messages, temperature=0.0, **kwargs) -&gt; str:
+    """Send a list of messages, return the reply text."""
+    response = client.chat.completions.create(
+        model=MODEL, messages=messages, temperature=temperature, **kwargs
+    )
+    return response.choices[0].message.content or ""
+
+
+def ask(prompt: str, system: str | None = None, **kwargs) -&gt; str:
+    """One-shot helper: optional system prompt + one user prompt."""
+    messages = [{"role": "system", "content": system}] if system else []
+    messages.append({"role": "user", "content": prompt})
+    return chat(messages, **kwargs)
+
+
+def ask_json(prompt: str, system: str | None = None) -&gt; dict:
+    """Ask for a JSON object (JSON mode) and parse it."""
+    text = ask(prompt, system, response_format={"type": "json_object"})
+    return json.loads(text)
+
+
+def embed(texts: list[str]) -&gt; list[list[float]]:
+    """Turn texts into embedding vectors (nomic-embed-text on Ollama)."""
+    response = client.embeddings.create(model=EMBED_MODEL, input=texts)
+    return [item.embedding for item in response.data]</code></pre><pre data-file="week7-ts/src/llm.ts" data-lang="ts"><code>// One shared OpenAI client for every Week 7 script.
+// Defaults to a local Ollama server (no paid key). Put OPENAI_BASE_URL,
+// OPENAI_API_KEY and MODEL in a .env file to use another provider.
+import "dotenv/config";
+import OpenAI from "openai";
+
+export const MODEL = process.env.MODEL ?? "llama3.2";
+export const EMBED_MODEL = process.env.EMBED_MODEL ?? "nomic-embed-text";
+
+export const client = new OpenAI({
+  baseURL: process.env.OPENAI_BASE_URL ?? "http://localhost:11434/v1",
+  apiKey: process.env.OPENAI_API_KEY ?? "ollama", // Ollama ignores the key
+});
+
+export type Msg = OpenAI.Chat.ChatCompletionMessageParam;
+type Extra = Partial&lt;OpenAI.Chat.ChatCompletionCreateParamsNonStreaming&gt;;
+
+export async function chat(messages: Msg[], extra: Extra = {}): Promise&lt;string&gt; {
+  const response = await client.chat.completions.create({ model: MODEL, messages, temperature: 0, ...extra });
+  return response.choices[0].message.content ?? "";
+}
+
+export async function ask(prompt: string, system?: string, extra: Extra = {}): Promise&lt;string&gt; {
+  const messages: Msg[] = system ? [{ role: "system", content: system }] : [];
+  messages.push({ role: "user", content: prompt });
+  return chat(messages, extra);
+}
+
+export async function askJson&lt;T = Record&lt;string, unknown&gt;&gt;(prompt: string, system?: string): Promise&lt;T&gt; {
+  const text = await ask(prompt, system, { response_format: { type: "json_object" } });
+  return JSON.parse(text) as T;
+}
+
+export async function embed(texts: string[]): Promise&lt;number[][]&gt; {
+  const response = await client.embeddings.create({ model: EMBED_MODEL, input: texts });
+  return response.data.map((d) =&gt; d.embedding);
+}
+
+export function cosine(a: number[], b: number[]): number {
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i &lt; a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}</code></pre></div>
+</details>
+
+<h2>Part 1 — the agents read their emails</h2>
+
+<p>The LLM part is small on purpose: each agent turns a messy customer email into a validated
+<code>Order</code>. The interesting part, the collision, happens after the model has done its job.</p>
+
+<div class="code-tabs"><pre data-file="week7-py/src/shared_state.py" data-lang="py" data-tag="lines 1-35"><code>"""Topic 7: several agents changing ONE shared resource at the same time.
+
+Three sales agents read customer emails (the LLM turns each email into a structured
+order), then all try to reserve stock from the same inventory concurrently.
+
+  part A - no coordination: a race condition oversells the stock
+  part B - optimistic concurrency: each write checks a version number; on a
+           conflict the agent re-reads and resolves it (partial fill or reject)
+
+Run:  uv run python src/shared_state.py
+"""
+import asyncio
+import random
+
+from pydantic import BaseModel
+
+from llm import ask_json
+
+EMAILS = {
+    "agent-1": "Hi, I'd like to order 3 of the Oak desks for our office please.",
+    "agent-2": "Can you send me two Oak desks? Thanks, Ben",
+    "agent-3": "We need 4 oak desks for the new meeting room.",
+}
+
+
+class Order(BaseModel):
+    item: str
+    quantity: int
+
+
+def parse_order(email: str) -&gt; Order:
+    return Order.model_validate(ask_json(
+        'Extract the order from this email as JSON {"item": "...", "quantity": &lt;integer&gt;}. '
+        "Use the item name in lowercase.\n\n" + email))
+</code></pre><pre data-file="week7-ts/src/sharedState.ts" data-lang="ts" data-tag="lines 1-22"><code>// Topic 7: several agents changing ONE shared resource at the same time.
+// Part A: no coordination -&gt; a race condition oversells stock.
+// Part B: optimistic concurrency (version check) -&gt; conflicts detected and resolved.
+// Run: npm run shared
+import { z } from "zod";
+import { askJson } from "./llm.js";
+
+const EMAILS: Record&lt;string, string&gt; = {
+  "agent-1": "Hi, I'd like to order 3 of the Oak desks for our office please.",
+  "agent-2": "Can you send me two Oak desks? Thanks, Ben",
+  "agent-3": "We need 4 oak desks for the new meeting room.",
+};
+
+const Order = z.object({ item: z.string(), quantity: z.number().int() });
+type Order = z.infer&lt;typeof Order&gt;;
+
+async function parseOrder(email: string): Promise&lt;Order&gt; {
+  return Order.parse(
+    await askJson('Extract the order from this email as JSON {"item": "...", "quantity": &lt;integer&gt;}. Use the item name in lowercase.\n\n' + email),
+  );
+}
+</code></pre></div>
+
+<h4>Line by line</h4>
+<p>Line numbers follow the Python block.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>19-23</td><td><code>EMAILS = {"agent-1": "... order 3 of the Oak desks ...", ...}</code></td><td>Three customers, worded differently ("3", "two", "4"). Together they want 9 desks; the inventory will hold 6.</td></tr>
+<tr><td>26-28</td><td><code>class Order(BaseModel): item: str; quantity: int</code></td><td>The structure every agent must produce. Validation guarantees <code>quantity</code> is a real integer before any stock is touched.</td></tr>
+<tr><td>31-34</td><td><code>def parse_order(email)</code></td><td>One JSON-mode model call per email. "two Oak desks" becomes <code>{"item": "oak desk", "quantity": 2}</code>.</td></tr>
+</table></div>
+<p>The TypeScript file also has a tiny seeded random generator (<code>rand</code>, <code>delay</code>), so both
+parts of the demo see the same pattern of "network delays", like <code>random.seed(7)</code> in Python.</p>
+
+<h2>Part 2 — the shared resource</h2>
+
+<div class="code-tabs"><pre data-file="week7-py/src/shared_state.py" data-lang="py" data-tag="lines 36-60"><code>
+class Inventory:
+    """The shared resource: stock level plus a version number that changes on every write."""
+
+    def __init__(self, stock: int):
+        self.stock, self.version = stock, 0
+        self.lock = asyncio.Lock()
+        self.log: list[str] = []
+
+    async def read(self) -&gt; tuple[int, int]:
+        await asyncio.sleep(random.uniform(0, 0.01))  # simulated network delay
+        return self.stock, self.version
+
+    async def write_unsafe(self, new_stock: int) -&gt; None:
+        await asyncio.sleep(random.uniform(0, 0.01))
+        self.stock, self.version = new_stock, self.version + 1
+
+    async def compare_and_set(self, expected_version: int, new_stock: int) -&gt; bool:
+        """Write only if nobody else wrote since we read. Atomic thanks to the lock."""
+        async with self.lock:
+            if self.version != expected_version:
+                return False  # conflict detected
+            self.stock, self.version = new_stock, self.version + 1
+            return True
+</code></pre><pre data-file="week7-ts/src/sharedState.ts" data-lang="ts" data-tag="lines 23-60"><code>// A seeded random generator so both runs see the same "network delays".
+let seed = 7;
+const rand = () =&gt; ((seed = (seed * 16807) % 2147483647) / 2147483647);
+const delay = () =&gt; new Promise((r) =&gt; setTimeout(r, rand() * 10));
+
+class Inventory {
+  version = 0;
+  log: string[] = [];
+  private busy: Promise&lt;void&gt; = Promise.resolve(); // a simple async lock
+  constructor(public stock: number) {}
+
+  async read(): Promise&lt;[number, number]&gt; {
+    await delay();
+    return [this.stock, this.version];
+  }
+
+  async writeUnsafe(newStock: number) {
+    await delay();
+    this.stock = newStock;
+    this.version++;
+  }
+
+  /** Write only if nobody else wrote since we read. Atomic thanks to the lock. */
+  async compareAndSet(expectedVersion: number, newStock: number): Promise&lt;boolean&gt; {
+    const previous = this.busy;
+    let release!: () =&gt; void;
+    this.busy = new Promise((r) =&gt; (release = r));
+    await previous;
+    try {
+      if (this.version !== expectedVersion) return false; // conflict detected
+      this.stock = newStock;
+      this.version++;
+      return true;
+    } finally {
+      release();
+    }
+  }
+}</code></pre></div>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>40-43</td><td><code>self.stock, self.version = stock, 0</code> / <code>self.lock = asyncio.Lock()</code></td><td>The inventory keeps a <strong>version number</strong> next to the stock. Every successful write increases it, so "has anyone written since I read?" becomes "is the version still the one I saw?".</td></tr>
+<tr><td>45-47</td><td><code>async def read</code></td><td>Returns stock <em>and</em> version, after a random 0-10 ms delay that stands in for a network or database round trip. Delays are what open the window for a race.</td></tr>
+<tr><td>49-51</td><td><code>async def write_unsafe</code></td><td>Blindly sets the new stock. It never checks whether its information is still current: this is the bug.</td></tr>
+<tr><td>53-59</td><td><code>async def compare_and_set(expected_version, new_stock)</code></td><td><a class="term" href="glossary.html#compare-and-set">Compare-and-set</a>: write only if the version is still the one we read, otherwise return <code>False</code>. The <a class="term" href="glossary.html#lock">lock</a> makes the check and the write one indivisible step, so nobody can sneak in between them. (In TypeScript the lock is a chain of promises.)</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 220" role="img" aria-label="Compare-and-set: the write succeeds only when the version matches">
+  <text x="380" y="24" class="title" text-anchor="middle">compare_and_set(expected_version, new_stock)</text>
+  <rect x="290" y="44" width="180" height="44" rx="8" class="box"/>
+  <text x="380" y="64" text-anchor="middle" class="small">take the lock, then:</text>
+  <text x="380" y="80" text-anchor="middle" class="small">version == expected?</text>
+  <rect x="80" y="130" width="250" height="60" rx="8" class="box-ok"/>
+  <text x="205" y="154" text-anchor="middle" class="small">yes &#8594; write stock,</text>
+  <text x="205" y="172" text-anchor="middle" class="small">version + 1, return True</text>
+  <rect x="430" y="130" width="250" height="60" rx="8" class="box-warn"/>
+  <text x="555" y="154" text-anchor="middle" class="small">no &#8594; someone wrote first:</text>
+  <text x="555" y="172" text-anchor="middle" class="small">write nothing, return False</text>
+  <path class="arrow-ok" d="M 340,88 L 230,128"/>
+  <path class="arrow-bad" d="M 420,88 L 530,128"/>
+</svg>
+<figcaption>The version number turns a silent overwrite into a detected <strong>conflict</strong> the agent can react to.</figcaption>
+</figure>
+
+<h2>Part 3 — the unsafe agent and the safe agent</h2>
+
+<div class="code-tabs"><pre data-file="week7-py/src/shared_state.py" data-lang="py" data-tag="lines 61-86"><code>
+async def reserve_unsafe(inv: Inventory, agent: str, order: Order) -&gt; int:
+    stock, _ = await inv.read()                 # 1. read
+    if stock &gt;= order.quantity:                 # 2. decide
+        await inv.write_unsafe(stock - order.quantity)  # 3. write (others may have written meanwhile!)
+        inv.log.append(f"{agent}: reserved {order.quantity} (saw stock {stock})")
+        return order.quantity
+    inv.log.append(f"{agent}: rejected, saw only {stock}")
+    return 0
+
+
+async def reserve_safe(inv: Inventory, agent: str, order: Order, retries: int = 5) -&gt; int:
+    for attempt in range(1, retries + 1):
+        stock, version = await inv.read()
+        granted = min(order.quantity, stock)    # resolution policy: partial fill
+        await asyncio.sleep(random.uniform(0, 0.01))  # the agent "thinks" before writing
+        if granted == 0:
+            inv.log.append(f"{agent}: rejected, out of stock")
+            return 0
+        if await inv.compare_and_set(version, stock - granted):
+            inv.log.append(f"{agent}: reserved {granted}/{order.quantity} (attempt {attempt})")
+            return granted
+        inv.log.append(f"{agent}: CONFLICT on attempt {attempt} (version {version} is stale), retrying")
+    inv.log.append(f"{agent}: gave up after {retries} conflicts")
+    return 0
+</code></pre><pre data-file="week7-ts/src/sharedState.ts" data-lang="ts" data-tag="lines 61-91"><code>
+async function reserveUnsafe(inv: Inventory, agent: string, order: Order): Promise&lt;number&gt; {
+  const [stock] = await inv.read(); // 1. read
+  if (stock &gt;= order.quantity) { // 2. decide
+    await inv.writeUnsafe(stock - order.quantity); // 3. write (others may have written meanwhile!)
+    inv.log.push(`${agent}: reserved ${order.quantity} (saw stock ${stock})`);
+    return order.quantity;
+  }
+  inv.log.push(`${agent}: rejected, saw only ${stock}`);
+  return 0;
+}
+
+async function reserveSafe(inv: Inventory, agent: string, order: Order, retries = 5): Promise&lt;number&gt; {
+  for (let attempt = 1; attempt &lt;= retries; attempt++) {
+    const [stock, version] = await inv.read();
+    const granted = Math.min(order.quantity, stock); // resolution policy: partial fill
+    await delay(); // the agent "thinks" before writing
+    if (granted === 0) {
+      inv.log.push(`${agent}: rejected, out of stock`);
+      return 0;
+    }
+    if (await inv.compareAndSet(version, stock - granted)) {
+      inv.log.push(`${agent}: reserved ${granted}/${order.quantity} (attempt ${attempt})`);
+      return granted;
+    }
+    inv.log.push(`${agent}: CONFLICT on attempt ${attempt} (version ${version} is stale), retrying`);
+  }
+  inv.log.push(`${agent}: gave up after ${retries} conflicts`);
+  return 0;
+}
+</code></pre></div>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>62-69</td><td><code>async def reserve_unsafe</code></td><td>Read, decide, write, with the three steps labelled. Between step 1 and step 3, other agents run. This is the race.</td></tr>
+<tr><td>73-74</td><td><code>for attempt in range(1, retries + 1): stock, version = await inv.read()</code></td><td>The safe agent remembers the version it read and is ready to try again up to 5 times.</td></tr>
+<tr><td>75</td><td><code>granted = min(order.quantity, stock)  # resolution policy: partial fill</code></td><td>The <em>conflict-resolution policy</em>: if there is not enough stock, give the customer what is left instead of nothing. Other policies are discussed below.</td></tr>
+<tr><td>76</td><td><code>await asyncio.sleep(...)  # the agent "thinks" before writing</code></td><td>A deliberate gap between reading and writing, standing in for the seconds an LLM spends deciding. It makes conflicts actually happen in the demo.</td></tr>
+<tr><td>80-83</td><td><code>if await inv.compare_and_set(version, stock - granted): ... else: log CONFLICT</code></td><td>Write only if nothing changed. On a conflict the agent does not overwrite: it logs it, loops, re-reads the fresh stock and decides again.</td></tr>
+<tr><td>84-85</td><td><code>gave up after {retries} conflicts</code></td><td>A retry limit, so a very busy resource cannot trap an agent in an endless loop.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Timeline of the safe version: conflicts detected, agents retry with fresh data">
+  <text x="380" y="24" class="title" text-anchor="middle">Part B: version check + retry (timeline from the TypeScript run)</text>
+  <text x="70" y="64" text-anchor="middle" class="label">agent-1</text>
+  <text x="70" y="124" text-anchor="middle" class="label">agent-2</text>
+  <text x="70" y="184" text-anchor="middle" class="label">agent-3</text>
+  <line x1="120" y1="60" x2="730" y2="60" class="line dashed"/>
+  <line x1="120" y1="120" x2="730" y2="120" class="line dashed"/>
+  <line x1="120" y1="180" x2="730" y2="180" class="line dashed"/>
+  <rect x="130" y="46" width="90" height="26" rx="5" class="box-info"/><text x="175" y="64" text-anchor="middle" class="small">read 6 v0</text>
+  <rect x="140" y="106" width="90" height="26" rx="5" class="box-info"/><text x="185" y="124" text-anchor="middle" class="small">read 6 v0</text>
+  <rect x="150" y="166" width="90" height="26" rx="5" class="box-info"/><text x="195" y="184" text-anchor="middle" class="small">read 6 v0</text>
+  <rect x="250" y="46" width="110" height="26" rx="5" class="box-ok"/><text x="305" y="64" text-anchor="middle" class="small">CAS v0 &#10003; 3</text>
+  <rect x="300" y="106" width="110" height="26" rx="5" class="box-warn"/><text x="355" y="124" text-anchor="middle" class="small">CAS v0 &#10007;</text>
+  <rect x="320" y="166" width="110" height="26" rx="5" class="box-warn"/><text x="375" y="184" text-anchor="middle" class="small">CAS v0 &#10007;</text>
+  <rect x="450" y="166" width="90" height="26" rx="5" class="box-info"/><text x="495" y="184" text-anchor="middle" class="small">read 3 v1</text>
+  <rect x="550" y="166" width="130" height="26" rx="5" class="box-ok"/><text x="615" y="184" text-anchor="middle" class="small">CAS v1 &#10003; 3 of 4</text>
+  <rect x="430" y="106" width="90" height="26" rx="5" class="box-info"/><text x="475" y="124" text-anchor="middle" class="small">read 3 v1</text>
+  <rect x="570" y="96" width="110" height="26" rx="5" class="box-warn"/><text x="625" y="114" text-anchor="middle" class="small">CAS v1 &#10007;</text>
+  <rect x="610" y="126" width="110" height="22" rx="5" class="box-bad"/><text x="665" y="141" text-anchor="middle" class="small">0 left: reject</text>
+  <rect x="200" y="220" width="360" height="28" rx="6" class="box-ok"/>
+  <text x="380" y="239" text-anchor="middle" class="small">promised 3 + 3 + 0 = 6, stock left 0: consistent</text>
+  <text x="380" y="274" text-anchor="middle" class="small">Order of events taken from the real TypeScript log below; positions are schematic.</text>
+</svg>
+<figcaption>Conflicts still happen, but now they are <strong>detected</strong> and answered with fresh data, so nothing is lost.</figcaption>
+</figure>
+
+<h2>Part 4 — run both versions side by side</h2>
+
+<div class="code-tabs"><pre data-file="week7-py/src/shared_state.py" data-lang="py" data-tag="lines 87-102"><code>
+async def main() -&gt; None:
+    orders = {agent: parse_order(email) for agent, email in EMAILS.items()}  # LLM step
+    print("orders parsed by the LLM:", {a: o.model_dump() for a, o in orders.items()})
+    for title, reserve in [("A. no coordination", reserve_unsafe), ("B. version check + retry", reserve_safe)]:
+        random.seed(7)
+        inv = Inventory(stock=6)
+        granted = await asyncio.gather(*(reserve(inv, a, o) for a, o in orders.items()))
+        print(f"\n=== {title} ===")
+        print("\n".join("  " + line for line in inv.log))
+        print(f"  units promised to customers: {sum(granted)}   stock left: {inv.stock}   (started with 6)")
+        print("  OVERSOLD!" if sum(granted) &gt; 6 else "  consistent: promised + left = 6")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())</code></pre><pre data-file="week7-ts/src/sharedState.ts" data-lang="ts" data-tag="lines 92-108"><code>const orders: Record&lt;string, Order&gt; = {};
+for (const [agent, email] of Object.entries(EMAILS)) orders[agent] = await parseOrder(email); // LLM step
+console.log("orders parsed by the LLM:", orders);
+
+for (const [title, reserve] of [
+  ["A. no coordination", reserveUnsafe],
+  ["B. version check + retry", reserveSafe],
+] as const) {
+  seed = 7;
+  const inv = new Inventory(6);
+  const granted = await Promise.all(Object.entries(orders).map(([a, o]) =&gt; reserve(inv, a, o)));
+  const promised = granted.reduce((s, n) =&gt; s + n, 0);
+  console.log(`\n=== ${title} ===`);
+  console.log(inv.log.map((l) =&gt; "  " + l).join("\n"));
+  console.log(`  units promised to customers: ${promised}   stock left: ${inv.stock}   (started with 6)`);
+  console.log(promised &gt; 6 ? "  OVERSOLD!" : "  consistent: promised + left = 6");
+}</code></pre></div>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>89</td><td><code>orders = {agent: parse_order(email) ...}  # LLM step</code></td><td>Parse all three emails once, so both parts get exactly the same orders.</td></tr>
+<tr><td>92-93</td><td><code>random.seed(7)</code> / <code>Inventory(stock=6)</code></td><td>Same random delays and a fresh inventory for each part, so the only difference is the reservation strategy.</td></tr>
+<tr><td>94</td><td><code>await asyncio.gather(*(reserve(inv, a, o) ...))</code></td><td>Runs the three agents concurrently, the same as <code>Promise.all</code> in TypeScript. This is what lets their read-decide-write steps interleave.</td></tr>
+<tr><td>97-98</td><td><code>units promised ... OVERSOLD! / consistent</code></td><td>The check that matters: total promised must never exceed the 6 we started with.</td></tr>
+</table></div>
+
+<h2>Run it</h2>
+
+<div class="code-tabs"><pre data-file="terminal" data-lang="sh"><code>cd week7-py
+uv run python src/shared_state.py</code></pre><pre data-file="terminal" data-lang="sh"><code>cd week7-ts
+npm run shared</code></pre></div>
+
+<p>Real output from both languages. The orders were parsed by <code>llama3.2</code>; the timing of the collisions
+comes from the seeded random delays.</p>
+<h3>Python run</h3>
+<pre data-file="output · shared_state_v2.txt" data-lang="text"><code>orders parsed by the LLM: {'agent-1': {'item': 'oak desk', 'quantity': 3}, 'agent-2': {'item': 'oak desk', 'quantity': 2}, 'agent-3': {'item': 'oak desk', 'quantity': 4}}
+
+=== A. no coordination ===
+  agent-2: reserved 2 (saw stock 6)
+  agent-3: reserved 4 (saw stock 6)
+  agent-1: reserved 3 (saw stock 6)
+  units promised to customers: 9   stock left: 3   (started with 6)
+  OVERSOLD!
+
+=== B. version check + retry ===
+  agent-2: reserved 2/2 (attempt 1)
+  agent-3: CONFLICT on attempt 1 (version 0 is stale), retrying
+  agent-1: CONFLICT on attempt 1 (version 0 is stale), retrying
+  agent-3: reserved 4/4 (attempt 2)
+  agent-1: CONFLICT on attempt 2 (version 1 is stale), retrying
+  agent-1: rejected, out of stock
+  units promised to customers: 6   stock left: 0   (started with 6)
+  consistent: promised + left = 6</code></pre>
+<h3>TypeScript run</h3>
+<pre data-file="output · npm run shared" data-lang="text"><code>orders parsed by the LLM: {
+  'agent-1': { item: 'oak desk', quantity: 3 },
+  'agent-2': { item: 'oak desk', quantity: 2 },
+  'agent-3': { item: 'oak desk', quantity: 4 }
+}
+
+=== A. no coordination ===
+  agent-1: reserved 3 (saw stock 6)
+  agent-2: reserved 2 (saw stock 3)
+  agent-3: reserved 4 (saw stock 6)
+  units promised to customers: 9   stock left: 2   (started with 6)
+  OVERSOLD!
+
+=== B. version check + retry ===
+  agent-1: reserved 3/3 (attempt 1)
+  agent-2: CONFLICT on attempt 1 (version 0 is stale), retrying
+  agent-3: CONFLICT on attempt 1 (version 0 is stale), retrying
+  agent-3: reserved 3/4 (attempt 2)
+  agent-2: CONFLICT on attempt 2 (version 1 is stale), retrying
+  agent-2: rejected, out of stock
+  units promised to customers: 6   stock left: 0   (started with 6)
+  consistent: promised + left = 6</code></pre>
+
+<h3>What the runs show</h3>
+<ul>
+<li><strong>Part A oversold in both languages:</strong> 9 desks promised from 6. Look at the "saw stock" values: in
+Python all three agents saw 6, because all three read before anyone wrote. The final stock (3 in Python, 2 in
+TypeScript) is simply whichever write landed last, and it matches none of the real sales.</li>
+<li><strong>Part B stayed consistent in both:</strong> exactly 6 promised, 0 left. Conflicts happened (three in each
+run) and every one was caught.</li>
+<li><strong>The policy decided who lost.</strong> In Python agent-3 retried while 4 desks were still free and got all
+4, so agent-1 was rejected; in TypeScript agent-3 retried when only 3 were left and got a partial fill of 3, so agent-2
+was rejected. Which customer wins depends on timing; that the books add up does not. If "who wins" matters, you need a
+policy such as first-come by timestamp or priority, not just conflict detection.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Bar chart: units promised versus available, part A 9 versus 6, part B 6 versus 6">
+  <text x="380" y="24" class="title" text-anchor="middle">Desks promised to customers (real runs; 6 in stock)</text>
+  <line x1="120" y1="190" x2="700" y2="190" class="line"/>
+  <line x1="120" y1="90" x2="700" y2="90" class="line dashed"/>
+  <text x="640" y="84" class="small">6 = stock</text>
+  <rect x="200" y="40" width="120" height="150" rx="4" class="box-bad"/>
+  <text x="260" y="210" text-anchor="middle" class="small">A: no coordination</text>
+  <text x="340" y="50" class="bad">9</text>
+  <rect x="460" y="90" width="120" height="100" rx="4" class="box-ok"/>
+  <text x="520" y="210" text-anchor="middle" class="small">B: version check</text>
+  <text x="600" y="100" class="ok">6</text>
+</svg>
+<figcaption>Same agents, same orders, same delays. <strong>Only the write strategy changed.</strong></figcaption>
+</figure>
+
+<h2>Two families of fixes: pessimistic and optimistic</h2>
+
+<div class="table-wrap"><table>
+<tr><th></th><th>Pessimistic (lock first)</th><th>Optimistic (check on write)</th></tr>
+<tr><td>Idea</td><td>Take a lock before reading; nobody else may touch the resource until you release it</td><td>Read freely; when writing, check the version; on conflict, re-read and retry</td></tr>
+<tr><td>Best when</td><td>Conflicts are frequent, or a retry is very expensive</td><td>Conflicts are rare, and you do not want agents waiting on each other</td></tr>
+<tr><td>Risk</td><td>An agent holding a lock while it waits seconds for an LLM blocks everyone; deadlocks if two locks are taken in different orders</td><td>Under heavy contention, many retries (hence the retry limit)</td></tr>
+<tr><td>In this script</td><td>The short lock inside <code>compare_and_set</code> only (milliseconds, never across an LLM call)</td><td>The whole <code>reserve_safe</code> strategy</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Pessimistic locking makes agents wait in line; optimistic lets them work in parallel and retry on conflict">
+  <text x="380" y="24" class="title" text-anchor="middle">Waiting in line vs working in parallel</text>
+  <rect x="30" y="44" width="330" height="170" rx="10" class="zone"/>
+  <text x="195" y="66" text-anchor="middle" class="label">Pessimistic</text>
+  <rect x="50" y="84" width="150" height="24" rx="5" class="box"/><text x="125" y="101" text-anchor="middle" class="small">agent-1 holds lock</text>
+  <rect x="200" y="114" width="140" height="24" rx="5" class="box"/><text x="270" y="131" text-anchor="middle" class="small">agent-2 holds lock</text>
+  <rect x="50" y="114" width="150" height="24" rx="5" class="box2"/><text x="125" y="131" text-anchor="middle" class="small">agent-2 waits</text>
+  <rect x="50" y="144" width="290" height="24" rx="5" class="box2"/><text x="195" y="161" text-anchor="middle" class="small">agent-3 waits for both...</text>
+  <text x="195" y="196" text-anchor="middle" class="small">safe, but slow if each holder calls an LLM</text>
+  <rect x="400" y="44" width="330" height="170" rx="10" class="zone"/>
+  <text x="565" y="66" text-anchor="middle" class="label">Optimistic</text>
+  <rect x="420" y="84" width="150" height="24" rx="5" class="box"/><text x="495" y="101" text-anchor="middle" class="small">agent-1 works</text>
+  <rect x="420" y="114" width="150" height="24" rx="5" class="box"/><text x="495" y="131" text-anchor="middle" class="small">agent-2 works</text>
+  <rect x="420" y="144" width="150" height="24" rx="5" class="box"/><text x="495" y="161" text-anchor="middle" class="small">agent-3 works</text>
+  <rect x="580" y="114" width="130" height="24" rx="5" class="box-warn"/><text x="645" y="131" text-anchor="middle" class="small">conflict: retry</text>
+  <text x="565" y="196" text-anchor="middle" class="small">fast; a few agents redo their write</text>
+</svg>
+<figcaption>Agents are slow thinkers. <strong>Never hold a lock across an LLM call;</strong> lock only the tiny check-and-write.</figcaption>
+</figure>
+
+<h2>Conflict-resolution policies</h2>
+
+<p>Detecting a conflict is the mechanism; deciding what to do about it is a <em>business</em> decision. Write the
+policy down and put it in code, rather than letting each agent improvise.</p>
+
+<div class="table-wrap"><table>
+<tr><th>Policy</th><th>What happens to the late order</th><th>Fits</th></tr>
+<tr><td>Partial fill (this script)</td><td>Gets whatever is left (3 of 4 desks)</td><td>Retail, where something is better than nothing</td></tr>
+<tr><td>Reject</td><td>Gets nothing if the full quantity is not available</td><td>All-or-nothing orders (a matched set of chairs)</td></tr>
+<tr><td>First come, first served</td><td>Earliest request wins, by timestamp</td><td>Ticketing, booking</td></tr>
+<tr><td>Priority</td><td>A VIP or urgent request is served first, even if later</td><td>Support queues, medical triage</td></tr>
+<tr><td>Escalate to a human</td><td>Paused; a person decides</td><td>High-value or unusual conflicts</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 240" role="img" aria-label="Decision tree for resolving a stock conflict">
+  <text x="380" y="24" class="title" text-anchor="middle">After a conflict: re-read, then decide</text>
+  <rect x="290" y="40" width="180" height="36" rx="8" class="box"/>
+  <text x="380" y="63" text-anchor="middle" class="small">enough stock for the order?</text>
+  <rect x="60" y="110" width="160" height="36" rx="8" class="box-ok"/>
+  <text x="140" y="133" text-anchor="middle" class="small">yes &#8594; reserve all</text>
+  <rect x="300" y="110" width="160" height="36" rx="8" class="box"/>
+  <text x="380" y="133" text-anchor="middle" class="small">some left?</text>
+  <rect x="540" y="110" width="170" height="36" rx="8" class="box-bad"/>
+  <text x="625" y="133" text-anchor="middle" class="small">none &#8594; reject / waitlist</text>
+  <rect x="160" y="180" width="200" height="40" rx="8" class="box-warn"/>
+  <text x="260" y="198" text-anchor="middle" class="small">partial OK for customer?</text>
+  <text x="260" y="212" text-anchor="middle" class="small">&#8594; partial fill</text>
+  <rect x="400" y="180" width="200" height="40" rx="8" class="box-info"/>
+  <text x="500" y="198" text-anchor="middle" class="small">high value or unusual?</text>
+  <text x="500" y="212" text-anchor="middle" class="small">&#8594; ask a human</text>
+  <path class="arrow" d="M 330,76 L 160,108"/>
+  <path class="arrow" d="M 380,76 V 108"/>
+  <path class="arrow" d="M 430,76 L 600,108"/>
+  <path class="arrow" d="M 350,146 L 280,178"/>
+  <path class="arrow" d="M 410,146 L 480,178"/>
+</svg>
+<figcaption>The policy is code you choose, not something the model should invent per request.</figcaption>
+</figure>
+
+<h2>Other patterns you will meet</h2>
+
+<ul>
+<li><strong>Coordinator / single writer.</strong> Only one component may write the inventory. Agents send it
+<em>requests</em> ("reserve 3 desks") instead of writing themselves; it processes them one at a time. This is how the
+AutoGen Core runtime&#x27;s message passing (Week 5) naturally avoids races, and it is often the simplest fix: no
+shared writes, no conflict.</li>
+<li><strong><a class="term" href="glossary.html#idempotency">Idempotency</a>.</strong> Agents retry, and networks
+repeat messages. Give each request an id (<code>order-123</code>) and ignore an id you have already processed, so a
+retried "reserve 3" never reserves 6.</li>
+<li><strong>Use the database.</strong> Real systems rarely hand-roll this; the database does it for you, shown below.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 220" role="img" aria-label="Coordinator pattern: agents send requests to a single writer that owns the inventory">
+  <text x="380" y="24" class="title" text-anchor="middle">Coordinator (single writer) pattern</text>
+  <rect x="40" y="50" width="140" height="34" rx="8" class="box"/><text x="110" y="72" text-anchor="middle" class="small">agent-1</text>
+  <rect x="40" y="100" width="140" height="34" rx="8" class="box"/><text x="110" y="122" text-anchor="middle" class="small">agent-2</text>
+  <rect x="40" y="150" width="140" height="34" rx="8" class="box"/><text x="110" y="172" text-anchor="middle" class="small">agent-3</text>
+  <rect x="280" y="90" width="180" height="54" rx="8" class="box-info"/>
+  <text x="370" y="112" text-anchor="middle" class="small">request queue</text>
+  <text x="370" y="128" text-anchor="middle" class="small">(one at a time)</text>
+  <rect x="540" y="90" width="180" height="54" rx="8" class="box-solid"/>
+  <text x="630" y="112" text-anchor="middle" class="on-solid small">inventory owner</text>
+  <text x="630" y="128" text-anchor="middle" class="on-solid small">the only writer</text>
+  <path class="arrow" d="M 180,67 L 278,105"/>
+  <path class="arrow" d="M 180,117 H 278"/>
+  <path class="arrow" d="M 180,167 L 278,130"/>
+  <path class="arrow-accent" d="M 460,117 H 538"/>
+  <path class="arrow-ok" d="M 630,144 C 630,200 110,210 110,186"/>
+  <text x="380" y="206" text-anchor="middle" class="small">replies: "reserved 3" / "only 1 left"</text>
+</svg>
+<figcaption>No two writers means no race. <strong>The cost is a queue, which is fine for most agent workloads.</strong></figcaption>
+</figure>
+
+<h3>The same ideas in a real database</h3>
+
+<div class="table-wrap"><table>
+<tr><th>Idea on this page</th><th>SQL equivalent</th></tr>
+<tr><td>Lock before read (pessimistic)</td><td><code>BEGIN; SELECT stock FROM inventory WHERE item='desk' FOR UPDATE; ... UPDATE ...; COMMIT;</code> (Postgres/MySQL)</td></tr>
+<tr><td>Version check (optimistic)</td><td><code>UPDATE inventory SET stock = ?, version = version + 1 WHERE item = 'desk' AND version = ?</code> then check that 1 row changed; 0 rows means conflict</td></tr>
+<tr><td>Atomic decide-and-write</td><td><code>UPDATE inventory SET stock = stock - 3 WHERE item = 'desk' AND stock &gt;= 3</code>: the check and the write are one statement</td></tr>
+<tr><td>Idempotency</td><td>A <code>UNIQUE</code> constraint on <code>request_id</code> in an orders table</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 180" role="img" aria-label="The optimistic SQL update returns one row on success and zero rows on conflict">
+  <text x="380" y="24" class="title" text-anchor="middle">UPDATE ... WHERE version = ? in one picture</text>
+  <rect x="40" y="50" width="380" height="50" rx="8" class="box2"/>
+  <text x="55" y="72" class="mono">UPDATE inventory SET stock=3, version=1</text>
+  <text x="55" y="90" class="mono">WHERE item='desk' AND version=0</text>
+  <rect x="480" y="40" width="240" height="34" rx="8" class="box-ok"/>
+  <text x="600" y="62" text-anchor="middle" class="small">1 row changed &#8594; success</text>
+  <rect x="480" y="90" width="240" height="34" rx="8" class="box-warn"/>
+  <text x="600" y="112" text-anchor="middle" class="small">0 rows changed &#8594; conflict, retry</text>
+  <path class="arrow-ok" d="M 420,68 L 478,58"/>
+  <path class="arrow-bad" d="M 420,84 L 478,104"/>
+  <text x="380" y="156" text-anchor="middle" class="small">Exactly what compare_and_set() does in memory, done by the database.</text>
+</svg>
+<figcaption>Production agents should lean on the database for this. <strong>The in-memory version is for seeing the mechanism.</strong></figcaption>
+</figure>
+
+<div class="callout warn">
+<strong>Honesty note.</strong> The LLM step (turning the emails into orders) used <code>llama3.2</code> on local
+Ollama in both languages and parsed all three orders correctly. The collisions themselves are simulated with small
+random delays in one process (<code>asyncio</code> / promises), which is enough to show the bug and the fix; real
+agents on different machines need the database techniques above. Both the Python and TypeScript versions were run for this guide; the outputs above are copied unedited (Python from <code>week7-py/runs/shared_state_v2.txt</code>).
+</div>
+
+<div class="recap"><strong>Recap</strong>
+<ul>
+<li>Concurrent agents that read, decide and then write the same resource can overwrite each other: a race condition causing lost updates and, here, overselling 9 desks out of 6.</li>
+<li>LLM agents make the window wide, because "deciding" takes seconds.</li>
+<li><strong>Pessimistic</strong>: lock first (never across an LLM call). <strong>Optimistic</strong>: keep a version, write with compare-and-set, re-read and retry on conflict, with a retry limit.</li>
+<li>Choose an explicit conflict-resolution policy: partial fill, reject, first come, priority, or escalate to a human.</li>
+<li>Simpler still: a single writer (coordinator) that serialises requests, idempotent request ids, and the database&#x27;s own transactions and conditional updates.</li>
+</ul>
+</div>
+
+<nav class="pager">
+<a class="prev" href="42-w7d6.html"><small>← Previous · Step 42</small>Week 7 · Bonus 6 — Evaluating Agents: Response, Step and Trajectory</a>
+<a class="next" href="44-w7-build.html"><small>Next · Step 44 →</small>Week 7 · Project Build — the Gap-Fill Toolkit, Step by Step</a>
+</nav>
+</main>
+</body>
+</html>

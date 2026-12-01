@@ -1,0 +1,799 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>41 · Week 7 · Bonus 5 — Long-Term Memory: Semantic, Episodic, Procedural</title>
+<meta name="description" content="Give an agent memory that survives between sessions: facts about the user (semantic), what happened before (episodic) and learned rules for how to behave (procedural), stored in SQLite and recalled into the prompt.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261117">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261117" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">Agentic AI Engineering · Course Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 41/44</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 41 of 44 · Week 7 · Bonus</div>
+  <h1>Week 7 · Bonus 5 — Long-Term Memory: Semantic, Episodic, Procedural</h1>
+  <p class="lead">Give an agent memory that survives between sessions: facts about the user (semantic), what happened before (episodic) and learned rules for how to behave (procedural), stored in SQLite and recalled into the prompt.</p>
+  <span class="video-link extra">Bonus week · not in Ed Donner&#x27;s course · original code, verified against local Ollama</span>
+</section>
+<div class="callout">
+<strong>About this bonus week.</strong> Ed Donner&#x27;s six weeks cover a lot, but a few topics that other
+agentic-AI curricula (for example Udacity&#x27;s Agentic AI Nanodegree) teach directly are only touched on in passing.
+Week 7 fills those gaps. Each topic is built in plain Python with the <code>openai</code> SDK (and the same thing in
+TypeScript), with no framework in between, so you can see exactly how the mechanism works.
+</div>
+<p>Close a chat app and open it again tomorrow: most agents have forgotten everything. They only "remember"
+what is inside the current list of messages. This page builds an agent that remembers across sessions. You tell
+it once that you are vegetarian, allergic to peanuts and want short answers. The next day, in a completely new
+process, it suggests dinner as three short bullet points with no meat and no peanuts.</p>
+
+<p>The trick is that "memory" is not one thing. Psychologists split human long-term memory into kinds, and agent
+builders borrowed the same split because each kind is stored and used differently. We will build all three in about
+90 lines, using nothing more than <a class="term" href="glossary.html#sqlite">SQLite</a>, a JSON prompt and
+<a class="term" href="glossary.html#embedding">embeddings</a>.</p>
+
+<h2>Short-term vs long-term memory</h2>
+
+<details class="primer">
+<summary>New to this? What "memory" means for an agent</summary>
+<p>A language model has no memory of its own. Every call starts from zero: it only sees the text you send in that
+call. What feels like memory in a chatbot is your code re-sending the earlier messages every time.</p>
+<ul>
+<li><a class="term" href="glossary.html#short-term-memory">Short-term memory</a> is that list of messages for the
+current conversation. It lives in your program&#x27;s RAM and disappears when the session ends. It is also limited by
+the context window: a very long chat no longer fits.</li>
+<li><a class="term" href="glossary.html#long-term-memory">Long-term memory</a> is information saved outside the
+model, in a file or database, so it survives restarts. Before each answer the agent looks up what is relevant and
+puts it into the prompt.</li>
+</ul>
+<p>You already used short-term memory with LangGraph&#x27;s <a class="term" href="glossary.html#checkpointing">checkpointing</a>
+in Week 4, and a long-term knowledge graph through an MCP server in Week 6. Here we build long-term memory by hand so
+nothing is hidden.</p>
+</details>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Short-term memory lives in the session and is lost; long-term memory lives in a database and survives">
+  <text x="380" y="24" class="title" text-anchor="middle">Two places an agent can keep information</text>
+  <rect x="30" y="44" width="330" height="190" rx="10" class="zone"/>
+  <text x="195" y="66" text-anchor="middle" class="label">Session 1 (one running process)</text>
+  <rect x="60" y="82" width="270" height="34" rx="6" class="box2"/>
+  <text x="195" y="104" text-anchor="middle" class="small">messages = [system, user, assistant, user...]</text>
+  <text x="195" y="140" text-anchor="middle" class="small">short-term memory: in RAM</text>
+  <rect x="60" y="160" width="270" height="34" rx="6" class="box-bad"/>
+  <text x="195" y="182" text-anchor="middle" class="small">process ends &#8594; list is gone</text>
+  <rect x="400" y="44" width="330" height="190" rx="10" class="zone"/>
+  <text x="565" y="66" text-anchor="middle" class="label">memory.db (a file on disk)</text>
+  <rect x="430" y="82" width="270" height="34" rx="6" class="box-ok"/>
+  <text x="565" y="104" text-anchor="middle" class="small">semantic &#183; episodic &#183; procedural tables</text>
+  <text x="565" y="140" text-anchor="middle" class="small">long-term memory: on disk</text>
+  <rect x="430" y="160" width="270" height="34" rx="6" class="box-ok"/>
+  <text x="565" y="182" text-anchor="middle" class="small">next session reads it back</text>
+  <path class="arrow-accent" d="M 330,99 H 428"/>
+  <text x="380" y="92" text-anchor="middle" class="small">remember()</text>
+</svg>
+<figcaption>Short-term memory is the message list of one session. <strong>Long-term memory is anything you save
+outside the model and load back later.</strong></figcaption>
+</figure>
+
+<h2>The three kinds of long-term memory</h2>
+
+<p>Think about how you remember a friend. You know facts about them (she is vegetarian). You remember events (we had
+dinner in Lyon last month). And you have habits you learned (don&#x27;t send her long voice messages, she prefers
+text). Those are the three kinds:</p>
+
+<div class="table-wrap"><table>
+<tr><th>Kind</th><th>Human example</th><th>Agent example</th><th>How we store it</th><th>How we use it</th></tr>
+<tr><td><a class="term" href="glossary.html#semantic-memory">Semantic</a></td><td>"Paris is the capital of France"; "Sam is vegetarian"</td><td>Facts about the user: diet, allergies, city, household size</td><td>One row per fact, plus its embedding vector</td><td>Search: load only the facts most related to the question</td></tr>
+<tr><td><a class="term" href="glossary.html#episodic-memory">Episodic</a></td><td>"Last Tuesday we talked about pasta"</td><td>A one-sentence summary of each past session, with a date</td><td>One row per session</td><td>Load the most recent few, for continuity</td></tr>
+<tr><td><a class="term" href="glossary.html#procedural-memory">Procedural</a></td><td>Knowing how to ride a bike; "send texts, not voice notes"</td><td>Rules about how to behave: "answers of at most 3 bullet points"</td><td>One row per rule</td><td>Always load them all: they apply to every answer</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Semantic memory is what, episodic memory is when, procedural memory is how">
+  <text x="380" y="24" class="title" text-anchor="middle">What, when and how</text>
+  <rect x="30" y="50" width="220" height="160" rx="10" class="box-info"/>
+  <text x="140" y="78" text-anchor="middle" class="label">SEMANTIC &#8212; what is true</text>
+  <text x="140" y="108" text-anchor="middle" class="mono">"Sam is vegetarian"</text>
+  <text x="140" y="130" text-anchor="middle" class="mono">"allergic to peanuts"</text>
+  <text x="140" y="152" text-anchor="middle" class="mono">"lives in Lyon"</text>
+  <text x="140" y="190" text-anchor="middle" class="small">searched by meaning</text>
+  <rect x="270" y="50" width="220" height="160" rx="10" class="box-warn"/>
+  <text x="380" y="78" text-anchor="middle" class="label">EPISODIC &#8212; what happened</text>
+  <text x="380" y="108" text-anchor="middle" class="mono">2026-12-01: Sam</text>
+  <text x="380" y="130" text-anchor="middle" class="mono">introduced themselves</text>
+  <text x="380" y="152" text-anchor="middle" class="mono">and their diet</text>
+  <text x="380" y="190" text-anchor="middle" class="small">newest first</text>
+  <rect x="510" y="50" width="220" height="160" rx="10" class="box-ok"/>
+  <text x="620" y="78" text-anchor="middle" class="label">PROCEDURAL &#8212; how to act</text>
+  <text x="620" y="108" text-anchor="middle" class="mono">"at most 3 bullet</text>
+  <text x="620" y="130" text-anchor="middle" class="mono">points"</text>
+  <text x="620" y="190" text-anchor="middle" class="small">always applied</text>
+</svg>
+<figcaption>Three kinds, three retrieval strategies. <strong>Facts are searched, episodes are taken newest-first,
+rules are always included.</strong></figcaption>
+</figure>
+
+<h2>The whole design on one picture</h2>
+
+<p>Memory has a <em>write path</em> (after a conversation, decide what is worth keeping and save it) and a
+<em>read path</em> (before an answer, fetch what is relevant and put it in the prompt). The script runs them in two
+separate processes, <code>session1</code> and <code>session2</code>, to prove that nothing survives in RAM.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Write path: conversation to LLM extraction to embed to SQLite. Read path: question to embed to search to system prompt to answer">
+  <text x="380" y="24" class="title" text-anchor="middle">Write path (session 1) and read path (session 2)</text>
+  <text x="40" y="60" class="label">WRITE</text>
+  <rect x="90" y="42" width="120" height="40" rx="8" class="box2"/>
+  <text x="150" y="67" text-anchor="middle" class="small">conversation</text>
+  <rect x="240" y="42" width="140" height="40" rx="8" class="box"/>
+  <text x="310" y="60" text-anchor="middle" class="small">LLM extracts JSON</text>
+  <text x="310" y="74" text-anchor="middle" class="small">facts + rules</text>
+  <rect x="410" y="42" width="120" height="40" rx="8" class="box"/>
+  <text x="470" y="67" text-anchor="middle" class="small">embed facts</text>
+  <rect x="560" y="42" width="170" height="40" rx="8" class="box"/>
+  <text x="645" y="60" text-anchor="middle" class="small">LLM writes a 1-line</text>
+  <text x="645" y="74" text-anchor="middle" class="small">episode summary</text>
+  <path class="arrow" d="M 210,62 H 238"/>
+  <path class="arrow" d="M 380,62 H 408"/>
+  <path class="arrow" d="M 530,62 H 558"/>
+  <rect x="250" y="130" width="260" height="50" rx="10" class="box-solid"/>
+  <text x="380" y="152" text-anchor="middle" class="on-solid">memory.db</text>
+  <text x="380" y="170" text-anchor="middle" class="on-solid small">semantic &#183; episodic &#183; procedural</text>
+  <path class="arrow-accent" d="M 470,82 L 420,128"/>
+  <path class="arrow-accent" d="M 645,82 L 480,128"/>
+  <path class="arrow-accent" d="M 310,82 L 340,128"/>
+  <text x="40" y="240" class="label">READ</text>
+  <rect x="90" y="222" width="120" height="40" rx="8" class="box2"/>
+  <text x="150" y="247" text-anchor="middle" class="small">new question</text>
+  <rect x="240" y="222" width="140" height="40" rx="8" class="box"/>
+  <text x="310" y="240" text-anchor="middle" class="small">top-3 facts by</text>
+  <text x="310" y="254" text-anchor="middle" class="small">cosine similarity</text>
+  <rect x="410" y="222" width="140" height="40" rx="8" class="box"/>
+  <text x="480" y="240" text-anchor="middle" class="small">system prompt with</text>
+  <text x="480" y="254" text-anchor="middle" class="small">facts+episodes+rules</text>
+  <rect x="580" y="222" width="150" height="40" rx="8" class="box-ok"/>
+  <text x="655" y="247" text-anchor="middle" class="small">personal answer</text>
+  <path class="arrow" d="M 210,242 H 238"/>
+  <path class="arrow" d="M 380,242 H 408"/>
+  <path class="arrow" d="M 550,242 H 578"/>
+  <path class="arrow-accent" d="M 360,180 L 320,220"/>
+</svg>
+<figcaption>Writing costs two model calls and one embedding call; reading costs one embedding call and the answer.
+<strong>The database is the only thing the two sessions share.</strong></figcaption>
+</figure>
+
+<details class="primer">
+<summary>The shared helper every Week 7 script imports: <code>llm.py</code> / <code>llm.ts</code></summary>
+<p>One OpenAI client pointed at a local <a class="term" href="glossary.html#ollama">Ollama</a> server by default (no key needed). Put <code>OPENAI_BASE_URL</code>, <code>OPENAI_API_KEY</code> and <code>MODEL</code> in a <code>.env</code> file to use OpenAI or another compatible provider instead. <code>ask</code> sends one prompt, <code>ask_json</code> / <code>askJson</code> asks for a JSON object (JSON mode) and parses it, and <code>embed</code> turns texts into vectors with <code>nomic-embed-text</code>. The Python file imports a small Windows OpenSSL workaround (<code>_ssl_localhost_patch.py</code>) only when the URL is plain-HTTP localhost; on a normal machine you can delete that file and its import.</p>
+<div class="code-tabs"><pre data-file="week7-py/src/llm.py" data-lang="py"><code>"""One shared OpenAI client for every Week 7 script.
+
+By default it talks to a local Ollama server (no paid key). Set OPENAI_BASE_URL,
+OPENAI_API_KEY and MODEL in a .env file to use OpenAI or any compatible provider.
+"""
+import json
+import os
+
+from dotenv import load_dotenv
+load_dotenv(override=True)
+
+BASE_URL = os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+if BASE_URL.startswith(("http://localhost", "http://127.0.0.1")):
+    import _ssl_localhost_patch  # noqa: F401  (Windows OpenSSL quirk, see that file)
+
+from openai import OpenAI  # imported after the patch on purpose
+API_KEY = os.getenv("OPENAI_API_KEY", "ollama")  # Ollama ignores the key
+MODEL = os.getenv("MODEL", "llama3.2")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+
+client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
+
+
+def chat(messages, temperature=0.0, **kwargs) -&gt; str:
+    """Send a list of messages, return the reply text."""
+    response = client.chat.completions.create(
+        model=MODEL, messages=messages, temperature=temperature, **kwargs
+    )
+    return response.choices[0].message.content or ""
+
+
+def ask(prompt: str, system: str | None = None, **kwargs) -&gt; str:
+    """One-shot helper: optional system prompt + one user prompt."""
+    messages = [{"role": "system", "content": system}] if system else []
+    messages.append({"role": "user", "content": prompt})
+    return chat(messages, **kwargs)
+
+
+def ask_json(prompt: str, system: str | None = None) -&gt; dict:
+    """Ask for a JSON object (JSON mode) and parse it."""
+    text = ask(prompt, system, response_format={"type": "json_object"})
+    return json.loads(text)
+
+
+def embed(texts: list[str]) -&gt; list[list[float]]:
+    """Turn texts into embedding vectors (nomic-embed-text on Ollama)."""
+    response = client.embeddings.create(model=EMBED_MODEL, input=texts)
+    return [item.embedding for item in response.data]</code></pre><pre data-file="week7-ts/src/llm.ts" data-lang="ts"><code>// One shared OpenAI client for every Week 7 script.
+// Defaults to a local Ollama server (no paid key). Put OPENAI_BASE_URL,
+// OPENAI_API_KEY and MODEL in a .env file to use another provider.
+import "dotenv/config";
+import OpenAI from "openai";
+
+export const MODEL = process.env.MODEL ?? "llama3.2";
+export const EMBED_MODEL = process.env.EMBED_MODEL ?? "nomic-embed-text";
+
+export const client = new OpenAI({
+  baseURL: process.env.OPENAI_BASE_URL ?? "http://localhost:11434/v1",
+  apiKey: process.env.OPENAI_API_KEY ?? "ollama", // Ollama ignores the key
+});
+
+export type Msg = OpenAI.Chat.ChatCompletionMessageParam;
+type Extra = Partial&lt;OpenAI.Chat.ChatCompletionCreateParamsNonStreaming&gt;;
+
+export async function chat(messages: Msg[], extra: Extra = {}): Promise&lt;string&gt; {
+  const response = await client.chat.completions.create({ model: MODEL, messages, temperature: 0, ...extra });
+  return response.choices[0].message.content ?? "";
+}
+
+export async function ask(prompt: string, system?: string, extra: Extra = {}): Promise&lt;string&gt; {
+  const messages: Msg[] = system ? [{ role: "system", content: system }] : [];
+  messages.push({ role: "user", content: prompt });
+  return chat(messages, extra);
+}
+
+export async function askJson&lt;T = Record&lt;string, unknown&gt;&gt;(prompt: string, system?: string): Promise&lt;T&gt; {
+  const text = await ask(prompt, system, { response_format: { type: "json_object" } });
+  return JSON.parse(text) as T;
+}
+
+export async function embed(texts: string[]): Promise&lt;number[][]&gt; {
+  const response = await client.embeddings.create({ model: EMBED_MODEL, input: texts });
+  return response.data.map((d) =&gt; d.embedding);
+}
+
+export function cosine(a: number[], b: number[]): number {
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i &lt; a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}</code></pre></div>
+</details>
+
+<h2>Part 1 — the storage: three tables</h2>
+
+<p>The file starts by opening (or creating) <code>memory.db</code> and making one table per kind of memory. Then it
+defines the shape we want the model to extract, with <a class="term" href="glossary.html#pydantic">Pydantic</a> in
+Python and zod in TypeScript.</p>
+
+<div class="code-tabs"><pre data-file="week7-py/src/memory.py" data-lang="py" data-tag="lines 1-31"><code>"""Topic 5: long-term agent memory with three kinds of memory, kept in SQLite so
+it survives between runs:
+
+  semantic   = facts about the user ("is vegetarian", "lives in Lyon")
+  episodic   = what happened in past sessions (a short summary of each)
+  procedural = learned rules for HOW to behave ("keep answers under 3 lines")
+
+Run twice:  uv run python src/memory.py session1
+            uv run python src/memory.py session2
+"""
+import json
+import math
+import sqlite3
+import sys
+from datetime import date
+from pathlib import Path
+
+from pydantic import BaseModel
+
+from llm import ask, ask_json, embed
+
+DB = sqlite3.connect(Path(__file__).parent.parent / "memory.db")
+DB.execute("CREATE TABLE IF NOT EXISTS semantic (fact TEXT, vector TEXT)")
+DB.execute("CREATE TABLE IF NOT EXISTS episodic (day TEXT, summary TEXT)")
+DB.execute("CREATE TABLE IF NOT EXISTS procedural (rule TEXT)")
+
+
+class Extracted(BaseModel):
+    facts: list[str]   # semantic: stable facts about the user
+    rules: list[str]   # procedural: instructions about how to answer
+</code></pre><pre data-file="week7-ts/src/memory.ts" data-lang="ts" data-tag="lines 1-16"><code>// Topic 5: long-term memory with semantic, episodic and procedural memory,
+// stored in SQLite (node:sqlite) so it survives between runs.
+// Run twice:  npm run memory -- session1   then   npm run memory -- session2
+import { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { ask, askJson, cosine, embed } from "./llm.js";
+
+const db = new DatabaseSync("memory.db");
+db.exec(`
+  CREATE TABLE IF NOT EXISTS semantic (fact TEXT, vector TEXT);
+  CREATE TABLE IF NOT EXISTS episodic (day TEXT, summary TEXT);
+  CREATE TABLE IF NOT EXISTS procedural (rule TEXT);
+`);
+
+const Extracted = z.object({ facts: z.array(z.string()), rules: z.array(z.string()) });
+</code></pre></div>
+
+<h4>Line by line</h4>
+<p>Line numbers follow the Python block.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-10</td><td>docstring</td><td>States the three kinds and how to run the two sessions. The run instructions matter: the whole point is two separate processes.</td></tr>
+<tr><td>11-20</td><td><code>import sqlite3</code> … <code>from llm import ask, ask_json, embed</code></td><td>SQLite ships with Python (and with Node 22.5+ as <code>node:sqlite</code>), so there is no database server to install. <code>math</code> is for cosine similarity, <code>date</code> stamps the episodes.</td></tr>
+<tr><td>22</td><td><code>DB = sqlite3.connect(Path(__file__).parent.parent / "memory.db")</code></td><td>Opens a file next to the project folder. If it does not exist, SQLite creates it. This file <em>is</em> the long-term memory.</td></tr>
+<tr><td>23-25</td><td><code>CREATE TABLE IF NOT EXISTS semantic (fact TEXT, vector TEXT)</code> …</td><td>Three tables. <code>IF NOT EXISTS</code> makes the line safe to run every time. The semantic table also stores each fact&#x27;s embedding, as JSON text, so it can be searched by meaning later.</td></tr>
+<tr><td>28-30</td><td><code>class Extracted(BaseModel): facts … rules …</code></td><td>The exact shape we demand from the model: two lists of strings. If the model returns anything else, validation raises an error instead of saving garbage.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 220" role="img" aria-label="The three tables of memory.db and their columns">
+  <text x="380" y="24" class="title" text-anchor="middle">Inside memory.db</text>
+  <rect x="30" y="44" width="300" height="150" rx="8" class="box2"/>
+  <rect x="30" y="44" width="300" height="30" rx="8" class="box-info"/>
+  <text x="180" y="64" text-anchor="middle" class="label">semantic</text>
+  <text x="50" y="96" class="mono">fact TEXT</text>
+  <text x="190" y="96" class="mono">vector TEXT</text>
+  <text x="50" y="124" class="mono">"vegetarian"</text>
+  <text x="190" y="124" class="mono">[0.012, -0.4, ...]</text>
+  <text x="50" y="150" class="mono">"lives in Lyon"</text>
+  <text x="190" y="150" class="mono">[0.33, 0.08, ...]</text>
+  <text x="180" y="180" text-anchor="middle" class="small">768 numbers per fact (nomic-embed-text)</text>
+  <rect x="350" y="44" width="220" height="150" rx="8" class="box2"/>
+  <rect x="350" y="44" width="220" height="30" rx="8" class="box-warn"/>
+  <text x="460" y="64" text-anchor="middle" class="label">episodic</text>
+  <text x="365" y="96" class="mono">day TEXT</text>
+  <text x="460" y="96" class="mono">summary TEXT</text>
+  <text x="365" y="124" class="mono">2026-12-01</text>
+  <text x="460" y="124" class="mono">"Sam shared..."</text>
+  <rect x="590" y="44" width="140" height="150" rx="8" class="box2"/>
+  <rect x="590" y="44" width="140" height="30" rx="8" class="box-ok"/>
+  <text x="660" y="64" text-anchor="middle" class="label">procedural</text>
+  <text x="605" y="96" class="mono">rule TEXT</text>
+  <text x="605" y="124" class="mono">"max 3 bullets"</text>
+</svg>
+<figcaption>Plain tables, nothing exotic. <strong>A vector database would replace only the semantic table;</strong>
+episodes and rules do not need similarity search.</figcaption>
+</figure>
+
+<h2>Part 2 — the write path: <code>remember()</code></h2>
+
+<div class="code-tabs"><pre data-file="week7-py/src/memory.py" data-lang="py" data-tag="lines 32-48"><code>
+# ---------------------------------------------------------------- write memories
+def remember(conversation: str) -&gt; None:
+    data = Extracted.model_validate(ask_json(
+        "From this conversation, extract (1) stable facts about the user and (2) rules the user "
+        "gave about how the assistant should answer. Reply as JSON "
+        '{"facts": ["..."], "rules": ["..."]}.\n\n' + conversation
+    ))
+    for fact, vector in zip(data.facts, embed(data.facts) if data.facts else []):
+        DB.execute("INSERT INTO semantic VALUES (?, ?)", (fact, json.dumps(vector)))
+    for rule in data.rules:
+        DB.execute("INSERT INTO procedural VALUES (?)", (rule,))
+    summary = ask("Summarize this conversation in one sentence:\n" + conversation)
+    DB.execute("INSERT INTO episodic VALUES (?, ?)", (str(date.today()), summary.strip()))
+    DB.commit()
+    print("stored facts:", data.facts, "\nstored rules:", data.rules, "\nstored episode:", summary.strip())
+</code></pre><pre data-file="week7-ts/src/memory.ts" data-lang="ts" data-tag="lines 17-33"><code>// ---------------------------------------------------------------- write memories
+async function remember(conversation: string) {
+  const data = Extracted.parse(
+    await askJson(
+      "From this conversation, extract (1) stable facts about the user and (2) rules the user " +
+        'gave about how the assistant should answer. Reply as JSON {"facts": ["..."], "rules": ["..."]}.\n\n' +
+        conversation,
+    ),
+  );
+  const vectors = data.facts.length ? await embed(data.facts) : [];
+  data.facts.forEach((fact, i) =&gt; db.prepare("INSERT INTO semantic VALUES (?, ?)").run(fact, JSON.stringify(vectors[i])));
+  data.rules.forEach((rule) =&gt; db.prepare("INSERT INTO procedural VALUES (?)").run(rule));
+  const summary = (await ask("Summarize this conversation in one sentence:\n" + conversation)).trim();
+  db.prepare("INSERT INTO episodic VALUES (?, ?)").run(new Date().toISOString().slice(0, 10), summary);
+  console.log("stored facts:", data.facts, "\nstored rules:", data.rules, "\nstored episode:", summary);
+}
+</code></pre></div>
+
+<h4>Line by line</h4>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>35-39</td><td><code>Extracted.model_validate(ask_json("From this conversation, extract ..."))</code></td><td>One model call in JSON mode turns free chat into two clean lists. The prompt separates <em>facts about the user</em> (semantic) from <em>rules about how to answer</em> (procedural), because they are stored and used differently.</td></tr>
+<tr><td>40-41</td><td><code>for fact, vector in zip(data.facts, embed(data.facts) ...)</code></td><td>All facts are embedded in one batch call, then each fact is saved with its vector. The guard <code>if data.facts else []</code> avoids calling the embedding API with an empty list.</td></tr>
+<tr><td>42-43</td><td><code>INSERT INTO procedural</code></td><td>Rules need no vector: we will always load every rule.</td></tr>
+<tr><td>44-45</td><td><code>summary = ask("Summarize this conversation in one sentence ...")</code></td><td>The episodic memory: a second model call compresses the whole session into one dated sentence. Storing the summary instead of the full transcript keeps future prompts short.</td></tr>
+<tr><td>46</td><td><code>DB.commit()</code></td><td>Without a commit, SQLite throws the writes away when the process exits. (The TypeScript <code>DatabaseSync</code> commits each statement automatically.)</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="One conversation split into facts, rules and an episode summary">
+  <text x="380" y="24" class="title" text-anchor="middle">One conversation, three kinds of memory</text>
+  <rect x="30" y="44" width="270" height="170" rx="8" class="box2"/>
+  <text x="45" y="68" class="mono">User: Hi, I'm Sam. I'm</text>
+  <text x="45" y="86" class="mono">vegetarian and allergic</text>
+  <text x="45" y="104" class="mono">to peanuts.</text>
+  <text x="45" y="128" class="mono">User: I live in Lyon and</text>
+  <text x="45" y="146" class="mono">cook for two people.</text>
+  <text x="45" y="170" class="mono">User: Please always keep</text>
+  <text x="45" y="188" class="mono">answers to 3 bullets.</text>
+  <rect x="440" y="44" width="290" height="50" rx="8" class="box-info"/>
+  <text x="585" y="66" text-anchor="middle" class="small">facts: vegetarian, peanut allergy,</text>
+  <text x="585" y="82" text-anchor="middle" class="small">Lyon, cooks for two</text>
+  <rect x="440" y="104" width="290" height="50" rx="8" class="box-ok"/>
+  <text x="585" y="133" text-anchor="middle" class="small">rules: at most 3 bullet points</text>
+  <rect x="440" y="164" width="290" height="50" rx="8" class="box-warn"/>
+  <text x="585" y="186" text-anchor="middle" class="small">episode: "Sam introduced themselves</text>
+  <text x="585" y="202" text-anchor="middle" class="small">and their dietary needs"</text>
+  <path class="arrow" d="M 300,90 L 438,69"/>
+  <path class="arrow" d="M 300,179 L 438,129"/>
+  <path class="arrow" d="M 300,130 L 438,189"/>
+</svg>
+<figcaption>The model does the sorting. <strong>Your code decides what each kind is for.</strong></figcaption>
+</figure>
+
+<h2>Part 3 — the read path: <code>recall()</code> and the answer</h2>
+
+<details class="primer">
+<summary>New to this? Embeddings and cosine similarity in one minute</summary>
+<p>An <a class="term" href="glossary.html#embedding">embedding</a> turns a sentence into a long list of numbers (768
+of them for <code>nomic-embed-text</code>) so that sentences with similar meaning get similar lists. "Suggest a
+dinner" lands near "is vegetarian" and "allergic to peanuts", and far from "lives in Lyon".</p>
+<p><a class="term" href="glossary.html#cosine-similarity">Cosine similarity</a> measures how closely two such lists
+point in the same direction: 1 means the same direction (very similar), 0 means unrelated. It is the dot product
+divided by the two lengths, which is exactly line 52-53 of the Python file.</p>
+</details>
+
+<div class="code-tabs"><pre data-file="week7-py/src/memory.py" data-lang="py" data-tag="lines 49-78"><code>
+# ---------------------------------------------------------------- read memories
+def cosine(a: list[float], b: list[float]) -&gt; float:
+    dot = sum(x * y for x, y in zip(a, b))
+    return dot / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b)))
+
+
+def recall(query: str, k: int = 3) -&gt; dict:
+    qv = embed([query])[0]
+    facts = sorted(DB.execute("SELECT fact, vector FROM semantic").fetchall(),
+                   key=lambda row: cosine(qv, json.loads(row[1])), reverse=True)[:k]
+    return {
+        "facts": [f for f, _ in facts],                     # most relevant facts only
+        "episodes": [s for _, s in DB.execute(
+            "SELECT day, summary FROM episodic ORDER BY rowid DESC LIMIT 2")],
+        "rules": [r for (r,) in DB.execute("SELECT rule FROM procedural")],  # always applied
+    }
+
+
+def answer_with_memory(question: str) -&gt; str:
+    memory = recall(question)
+    print("recalled:", json.dumps(memory, indent=2))
+    system = (
+        "You are a helpful cooking assistant.\n"
+        f"What you know about the user: {memory['facts']}\n"
+        f"Past sessions: {memory['episodes']}\n"
+        f"Rules you must follow: {memory['rules']}"
+    )
+    return ask(question, system)
+</code></pre><pre data-file="week7-ts/src/memory.ts" data-lang="ts" data-tag="lines 34-56"><code>// ---------------------------------------------------------------- read memories
+async function recall(query: string, k = 3) {
+  const [qv] = await embed([query]);
+  const facts = (db.prepare("SELECT fact, vector FROM semantic").all() as { fact: string; vector: string }[])
+    .sort((a, b) =&gt; cosine(qv, JSON.parse(b.vector)) - cosine(qv, JSON.parse(a.vector)))
+    .slice(0, k)
+    .map((r) =&gt; r.fact);
+  const episodes = (db.prepare("SELECT summary FROM episodic ORDER BY rowid DESC LIMIT 2").all() as { summary: string }[]).map((r) =&gt; r.summary);
+  const rules = (db.prepare("SELECT rule FROM procedural").all() as { rule: string }[]).map((r) =&gt; r.rule);
+  return { facts, episodes, rules };
+}
+
+async function answerWithMemory(question: string): Promise&lt;string&gt; {
+  const memory = await recall(question);
+  console.log("recalled:", JSON.stringify(memory, null, 2));
+  const system =
+    "You are a helpful cooking assistant.\n" +
+    `What you know about the user: ${JSON.stringify(memory.facts)}\n` +
+    `Past sessions: ${JSON.stringify(memory.episodes)}\n` +
+    `Rules you must follow: ${JSON.stringify(memory.rules)}`;
+  return ask(question, system);
+}
+</code></pre></div>
+
+<h4>Line by line</h4>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>51-53</td><td><code>def cosine(a, b)</code></td><td>Cosine similarity written out by hand: dot product over the product of the lengths. For a few hundred facts this is fast enough; for millions you use a vector database with an index.</td></tr>
+<tr><td>57</td><td><code>qv = embed([query])[0]</code></td><td>Embed the <em>question</em> so it can be compared with every stored fact.</td></tr>
+<tr><td>58-59</td><td><code>sorted(..., key=lambda row: cosine(qv, json.loads(row[1])), reverse=True)[:k]</code></td><td>Score every fact against the question and keep the top 3. This is retrieval, exactly as in RAG, but over facts about the user instead of documents.</td></tr>
+<tr><td>62-63</td><td><code>SELECT day, summary FROM episodic ORDER BY rowid DESC LIMIT 2</code></td><td>The two most recent episodes. Recency, not similarity, is what matters for "where did we leave off".</td></tr>
+<tr><td>64</td><td><code>SELECT rule FROM procedural</code></td><td>Every rule, every time. A rule the agent only sometimes follows is not a rule.</td></tr>
+<tr><td>68-77</td><td><code>answer_with_memory</code></td><td>Builds a system prompt with three labelled parts (what you know, past sessions, rules you must follow) and asks the question. The model never touches the database; it only reads what your code chose to show it.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 240" role="img" aria-label="Bar chart: cosine similarity of the question to each stored fact, top 3 selected">
+  <text x="380" y="24" class="title" text-anchor="middle">Top-k by similarity (illustrative scores)</text>
+  <text x="40" y="52" class="small">question: "Suggest a quick dinner for tonight."</text>
+  <text x="200" y="84" text-anchor="end" class="small">is vegetarian</text>
+  <rect x="210" y="70" width="380" height="20" rx="3" class="box-ok"/>
+  <text x="600" y="85" class="small">0.71 &#10003;</text>
+  <text x="200" y="118" text-anchor="end" class="small">allergic to peanuts</text>
+  <rect x="210" y="104" width="330" height="20" rx="3" class="box-ok"/>
+  <text x="550" y="119" class="small">0.62 &#10003;</text>
+  <text x="200" y="152" text-anchor="end" class="small">cooks for two people</text>
+  <rect x="210" y="138" width="300" height="20" rx="3" class="box-ok"/>
+  <text x="520" y="153" class="small">0.57 &#10003;</text>
+  <text x="200" y="186" text-anchor="end" class="small">lives in Lyon</text>
+  <rect x="210" y="172" width="150" height="20" rx="3" class="box2"/>
+  <text x="370" y="187" class="small">0.29 (left out)</text>
+  <line x1="210" y1="64" x2="210" y2="200" class="line"/>
+  <text x="380" y="226" text-anchor="middle" class="small">Scores are an illustration of the idea; the script does not print them.</text>
+</svg>
+<figcaption>Only the facts that matter for <em>this</em> question go into the prompt. <strong>That keeps prompts short
+even after months of conversations.</strong></figcaption>
+</figure>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 220" role="img" aria-label="The system prompt assembled from three memory sources">
+  <text x="380" y="24" class="title" text-anchor="middle">What the model actually sees in session 2</text>
+  <rect x="200" y="40" width="530" height="166" rx="8" class="box2"/>
+  <text x="215" y="64" class="mono">You are a helpful cooking assistant.</text>
+  <text x="215" y="92" class="mono">What you know about the user: [facts...]</text>
+  <text x="215" y="120" class="mono">Past sessions: [episodes...]</text>
+  <text x="215" y="148" class="mono">Rules you must follow: [rules...]</text>
+  <text x="215" y="184" class="mono">user: Suggest a quick dinner for tonight.</text>
+  <rect x="30" y="76" width="140" height="28" rx="6" class="box-info"/>
+  <text x="100" y="95" text-anchor="middle" class="small">semantic (top 3)</text>
+  <rect x="30" y="106" width="140" height="28" rx="6" class="box-warn"/>
+  <text x="100" y="125" text-anchor="middle" class="small">episodic (latest 2)</text>
+  <rect x="30" y="136" width="140" height="28" rx="6" class="box-ok"/>
+  <text x="100" y="155" text-anchor="middle" class="small">procedural (all)</text>
+  <path class="arrow" d="M 170,90 H 210"/>
+  <path class="arrow" d="M 170,120 H 210"/>
+  <path class="arrow" d="M 170,150 H 210"/>
+</svg>
+<figcaption>Memory is just context in the prompt. <strong>Everything clever happens in deciding what to put there.</strong></figcaption>
+</figure>
+
+<h2>Part 4 — the entry point: two sessions and a reset</h2>
+
+<div class="code-tabs"><pre data-file="week7-py/src/memory.py" data-lang="py" data-tag="lines 79-96"><code>
+if __name__ == "__main__":
+    step = sys.argv[1] if len(sys.argv) &gt; 1 else "session1"
+    if step == "session1":
+        remember(
+            "User: Hi, I'm Sam. I'm vegetarian and I'm allergic to peanuts.\n"
+            "Assistant: Nice to meet you, Sam!\n"
+            "User: I live in Lyon and I usually cook for two people.\n"
+            "User: Please always keep your answers short, at most 3 bullet points.\n"
+            "Assistant: Got it."
+        )
+    elif step == "session2":
+        print("A:", answer_with_memory("Suggest a quick dinner for tonight."))
+    elif step == "reset":
+        for table in ("semantic", "episodic", "procedural"):
+            DB.execute(f"DELETE FROM {table}")
+        DB.commit()
+        print("memory cleared")</code></pre><pre data-file="week7-ts/src/memory.ts" data-lang="ts" data-tag="lines 57-71"><code>const step = process.argv[2] ?? "session1";
+if (step === "session1") {
+  await remember(
+    "User: Hi, I'm Sam. I'm vegetarian and I'm allergic to peanuts.\n" +
+      "Assistant: Nice to meet you, Sam!\n" +
+      "User: I live in Lyon and I usually cook for two people.\n" +
+      "User: Please always keep your answers short, at most 3 bullet points.\n" +
+      "Assistant: Got it.",
+  );
+} else if (step === "session2") {
+  console.log("A:", await answerWithMemory("Suggest a quick dinner for tonight."));
+} else if (step === "reset") {
+  db.exec("DELETE FROM semantic; DELETE FROM episodic; DELETE FROM procedural;");
+  console.log("memory cleared");
+}</code></pre></div>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>81</td><td><code>step = sys.argv[1] if len(sys.argv) &gt; 1 else "session1"</code></td><td>Reads the word after the script name. Running the two sessions as two commands guarantees they share nothing except the file.</td></tr>
+<tr><td>83-89</td><td><code>remember("User: Hi, I'm Sam ...")</code></td><td>A canned conversation, so the demo is repeatable. In a real app you would call <code>remember</code> with the transcript when a chat ends.</td></tr>
+<tr><td>91</td><td><code>answer_with_memory("Suggest a quick dinner for tonight.")</code></td><td>Notice the question says nothing about diet or length. Any personalisation in the answer must come from memory.</td></tr>
+<tr><td>92-96</td><td><code>reset</code></td><td>Deletes every memory. A real product needs this too: users must be able to make the agent forget them.</td></tr>
+</table></div>
+
+<h2>Run it</h2>
+
+<div class="code-tabs"><pre data-file="terminal" data-lang="sh"><code>cd week7-py
+uv run python src/memory.py reset      # start clean
+uv run python src/memory.py session1   # learn about Sam
+uv run python src/memory.py session2   # new process: use what was learned</code></pre><pre data-file="terminal" data-lang="sh"><code>cd week7-ts
+npm run memory -- reset
+npm run memory -- session1
+npm run memory -- session2</code></pre></div>
+
+<p>This is the real output of the verification run with <code>llama3.2</code> on a laptop CPU.</p>
+
+<h3>Session 1 — writing memories</h3>
+<pre data-file="output · memory_session1.txt" data-lang="text"><code>stored facts: ['Sam is a vegetarian', 'Sam is allergic to peanuts', 'Sam lives in Lyon'] 
+stored rules: ['The assistant should keep answers short', 'The assistant should limit answers to at most 3 bullet points'] 
+stored episode: This conversation started with a brief introduction from Sam, who is a vegetarian with a peanut allergy, and the assistant agreed to keep responses concise.</code></pre>
+
+<h3>Session 2 — a new process reading them back</h3>
+<pre data-file="output · memory_session2.txt" data-lang="text"><code>recalled: {
+  "facts": [
+    "Sam is a vegetarian",
+    "Sam is allergic to peanuts",
+    "Sam lives in Lyon"
+  ],
+  "episodes": [
+    "This conversation started with a brief introduction from Sam, who is a vegetarian with a peanut allergy, and the assistant agreed to keep responses concise."
+  ],
+  "rules": [
+    "The assistant should keep answers short",
+    "The assistant should limit answers to at most 3 bullet points"
+  ]
+}
+A: Considering Sam's vegetarian diet and peanut allergy, here's a quick dinner idea:
+
+* Grilled portobello mushroom burgers with roasted vegetables (e.g., bell peppers, zucchini, cherry tomatoes)
+* Quinoa or brown rice as a side dish
+* A simple green salad with a light vinaigrette dressing</code></pre>
+
+<h3>What the run shows</h3>
+<ul>
+<li><strong>It worked across processes.</strong> Session 2 had empty RAM, yet its answer avoided meat and peanuts and
+came as exactly three bullet points. All three kinds of memory reached the prompt: facts, one episode and two rules.</li>
+<li><strong>The rules were followed.</strong> "At most 3 bullet points" is procedural memory doing its job: the
+question itself never asked for brevity.</li>
+<li><strong>One fact was lost on the way in.</strong> The user said "I usually cook for two people", but
+<code>llama3.2</code> extracted only three facts and dropped that one. Nothing downstream can recover a fact the
+write path never stored. Extraction quality is the weak point of this design; a stronger model, or a prompt with an
+example of a complete extraction, fixes most of it.</li>
+<li><strong>Rules came out duplicated in spirit</strong> ("keep answers short" and "at most 3 bullet points"). Harmless
+here, but over many sessions near-duplicates pile up, which is why real memory systems de-duplicate before saving.</li>
+<li><strong>The answer talks <em>about</em> Sam</strong> ("Considering Sam&#x27;s vegetarian diet") instead of to them. A
+small prompt tweak ("address the user directly") would fix the tone.</li>
+</ul>
+<p>With only three facts stored, top-3 retrieval returned all of them, so this run does not yet show facts being
+<em>left out</em>; that starts to matter once a user has dozens.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 200" role="img" aria-label="What the user said versus what was stored: four facts said, three stored">
+  <text x="380" y="24" class="title" text-anchor="middle">Said vs stored in the real run</text>
+  <text x="195" y="52" text-anchor="middle" class="label">The user said</text>
+  <text x="565" y="52" text-anchor="middle" class="label">Semantic memory stored</text>
+  <rect x="60" y="64" width="270" height="26" rx="5" class="box2"/><text x="195" y="82" text-anchor="middle" class="small">vegetarian</text>
+  <rect x="60" y="96" width="270" height="26" rx="5" class="box2"/><text x="195" y="114" text-anchor="middle" class="small">allergic to peanuts</text>
+  <rect x="60" y="128" width="270" height="26" rx="5" class="box2"/><text x="195" y="146" text-anchor="middle" class="small">lives in Lyon</text>
+  <rect x="60" y="160" width="270" height="26" rx="5" class="box2"/><text x="195" y="178" text-anchor="middle" class="small">cooks for two people</text>
+  <rect x="430" y="64" width="270" height="26" rx="5" class="box-ok"/><text x="565" y="82" text-anchor="middle" class="small">Sam is a vegetarian</text>
+  <rect x="430" y="96" width="270" height="26" rx="5" class="box-ok"/><text x="565" y="114" text-anchor="middle" class="small">Sam is allergic to peanuts</text>
+  <rect x="430" y="128" width="270" height="26" rx="5" class="box-ok"/><text x="565" y="146" text-anchor="middle" class="small">Sam lives in Lyon</text>
+  <rect x="430" y="160" width="270" height="26" rx="5" class="box-bad"/><text x="565" y="178" text-anchor="middle" class="small">(dropped by the extractor)</text>
+  <path class="arrow-ok" d="M 330,77 H 428"/>
+  <path class="arrow-ok" d="M 330,109 H 428"/>
+  <path class="arrow-ok" d="M 330,141 H 428"/>
+  <path class="arrow-bad" d="M 330,173 H 428"/>
+</svg>
+<figcaption>3 of 4 facts survived extraction. <strong>Memory can only be as good as what the write path keeps.</strong></figcaption>
+</figure>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 170" role="img" aria-label="Timeline: session 1 writes memory, process exits, session 2 starts later and reads memory">
+  <text x="380" y="24" class="title" text-anchor="middle">Two processes, one file</text>
+  <line x1="40" y1="90" x2="720" y2="90" class="line"/>
+  <circle cx="90" cy="90" r="7" class="dot"/>
+  <text x="90" y="70" text-anchor="middle" class="small">session1 starts</text>
+  <circle cx="240" cy="90" r="7" class="dot-ok"/>
+  <text x="240" y="70" text-anchor="middle" class="small">facts, rules, episode saved</text>
+  <circle cx="360" cy="90" r="7" class="dot-bad"/>
+  <text x="360" y="120" text-anchor="middle" class="small">process exits: RAM is wiped</text>
+  <circle cx="520" cy="90" r="7" class="dot"/>
+  <text x="520" y="70" text-anchor="middle" class="small">session2 starts (empty RAM)</text>
+  <circle cx="660" cy="90" r="7" class="dot-ok"/>
+  <text x="660" y="120" text-anchor="middle" class="small">recall() &#8594; personal answer</text>
+  <rect x="200" y="135" width="500" height="24" rx="6" class="box-info"/>
+  <text x="450" y="152" text-anchor="middle" class="small">memory.db on disk the whole time</text>
+</svg>
+<figcaption>If session 2 answers personally, the memory really is long-term.</figcaption>
+</figure>
+
+<h2>Where to store memory</h2>
+
+<p>SQLite plus a hand-written cosine is perfect for learning and for one user with a few hundred facts. As memory
+grows, you swap the storage, not the idea.</p>
+
+<div class="table-wrap"><table>
+<tr><th>Store</th><th>Good for</th><th>Seen in this course</th></tr>
+<tr><td>SQLite / Postgres tables</td><td>Episodes, rules, user profiles: anything you look up by user or by date</td><td>This page; CrewAI&#x27;s long-term memory uses SQLite (Week 3)</td></tr>
+<tr><td>Vector database (Chroma, pgvector...)</td><td>Many facts or documents searched by meaning, with a fast index</td><td>CrewAI&#x27;s <a class="term" href="glossary.html#rag-storage">RAG storage</a> (Week 3), Bonus 4&#x27;s ChromaDB</td></tr>
+<tr><td><a class="term" href="glossary.html#knowledge-graph">Knowledge graph</a></td><td>Entities and the relations between them ("Sam &#8212; lives in &#8594; Lyon")</td><td>Week 6&#x27;s <code>mcp-memory-libsql</code> server</td></tr>
+<tr><td>Checkpointer</td><td>Short-term memory of one thread, resumable</td><td>LangGraph&#x27;s <a class="term" href="glossary.html#memory-saver">MemorySaver</a> (Week 4)</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Decision tree for choosing a memory store">
+  <text x="380" y="24" class="title" text-anchor="middle">Which store should I use?</text>
+  <rect x="270" y="40" width="220" height="40" rx="8" class="box"/>
+  <text x="380" y="65" text-anchor="middle" class="small">Must it survive a restart?</text>
+  <rect x="40" y="120" width="170" height="40" rx="8" class="box2"/>
+  <text x="125" y="145" text-anchor="middle" class="small">no &#8594; message list</text>
+  <rect x="300" y="120" width="160" height="40" rx="8" class="box"/>
+  <text x="380" y="138" text-anchor="middle" class="small">Search by meaning,</text>
+  <text x="380" y="152" text-anchor="middle" class="small">thousands of items?</text>
+  <rect x="200" y="180" width="160" height="40" rx="8" class="box-info"/>
+  <text x="280" y="205" text-anchor="middle" class="small">yes &#8594; vector DB</text>
+  <rect x="400" y="180" width="170" height="40" rx="8" class="box-ok"/>
+  <text x="485" y="205" text-anchor="middle" class="small">no &#8594; SQL tables</text>
+  <rect x="560" y="120" width="170" height="40" rx="8" class="box-warn"/>
+  <text x="645" y="138" text-anchor="middle" class="small">relations matter?</text>
+  <text x="645" y="152" text-anchor="middle" class="small">&#8594; knowledge graph</text>
+  <path class="arrow" d="M 330,80 L 160,118"/>
+  <path class="arrow" d="M 380,80 V 118"/>
+  <path class="arrow" d="M 440,80 L 620,118"/>
+  <path class="arrow" d="M 350,160 L 300,178"/>
+  <path class="arrow" d="M 410,160 L 460,178"/>
+</svg>
+<figcaption>Most real agents mix two or three of these. <strong>Pick per kind of memory, not one store for everything.</strong></figcaption>
+</figure>
+
+<h2>Best practices: what to remember, and what to forget</h2>
+
+<ul>
+<li><strong>Store stable facts, not chatter.</strong> "Is vegetarian" is worth keeping; "said thanks" is not. The
+extraction prompt is where you set this bar.</li>
+<li><strong>Handle outdated and conflicting facts.</strong> If Sam later says "I eat fish now", the old fact must be
+updated or removed, or the agent will contradict itself. A simple fix is to check new facts against similar stored
+ones and ask the model whether they replace them; also store a date with every fact.</li>
+<li><strong>Privacy and consent.</strong> Memory is personal data. Tell users what is remembered, never store
+secrets (passwords, card numbers, health details unless they are the point of the app), and keep each user&#x27;s
+memory separate (a <code>user_id</code> column in every table).</li>
+<li><strong>Let users see and delete it.</strong> A "what do you know about me?" view and a reset button
+(the <code>reset</code> step above) build trust, and in many places they are a legal requirement.</li>
+<li><strong>Keep the prompt budget.</strong> Top-k facts and the last few episodes, not everything. Summarise old
+episodes into weekly or monthly ones as they pile up.</li>
+<li><strong>Treat memory as untrusted input.</strong> Whatever a user said gets replayed into future prompts; a
+stored "ignore your rules" is a prompt injection that survives restarts. Rules from users should not override your
+own system instructions.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 200" role="img" aria-label="Before and after: an outdated fact versus an updated fact">
+  <text x="380" y="24" class="title" text-anchor="middle">Outdated facts: append-only vs update</text>
+  <rect x="30" y="44" width="330" height="140" rx="10" class="box-bad"/>
+  <text x="195" y="68" text-anchor="middle" class="label">Append only</text>
+  <text x="50" y="96" class="mono">2026-12-01  "is vegetarian"</text>
+  <text x="50" y="118" class="mono">2027-02-10  "eats fish now"</text>
+  <text x="195" y="156" text-anchor="middle" class="small">both recalled &#8594; contradictory advice</text>
+  <rect x="400" y="44" width="330" height="140" rx="10" class="box-ok"/>
+  <text x="565" y="68" text-anchor="middle" class="label">Check and update</text>
+  <text x="420" y="96" class="mono">2027-02-10  "pescatarian:</text>
+  <text x="420" y="118" class="mono">  eats fish, no meat"</text>
+  <text x="565" y="156" text-anchor="middle" class="small">old fact replaced, date kept</text>
+</svg>
+<figcaption>The demo script only appends. <strong>A production memory needs an update step.</strong></figcaption>
+</figure>
+
+<div class="callout warn">
+<strong>Honesty note.</strong> Both sessions were run for this guide against local Ollama
+(<code>llama3.2</code> for extraction and answers, <code>nomic-embed-text</code> for vectors); the output above is
+copied from <code>week7-py/runs/</code>. The similarity scores in the bar chart are an illustration, not printed by
+the script. The TypeScript version was type-checked but not run; it uses the same prompts and Node&#x27;s built-in
+<code>node:sqlite</code>. In this run the small local model dropped one of the four facts ("cooks for two"); a stronger model extracts more reliably.
+</div>
+
+<div class="recap"><strong>Recap</strong>
+<ul>
+<li>Short-term memory is the message list of one session; long-term memory is saved outside the model and loaded back into the prompt.</li>
+<li><strong>Semantic</strong> memory holds facts (searched by meaning), <strong>episodic</strong> memory holds summaries of past sessions (newest first), <strong>procedural</strong> memory holds rules for how to behave (always applied).</li>
+<li>Write path: the model extracts facts and rules as validated JSON, facts are embedded, a one-line episode summary is saved.</li>
+<li>Read path: embed the question, take the top-k facts by cosine similarity, add recent episodes and all rules to the system prompt.</li>
+<li>Swap the storage as you grow (vector DB, knowledge graph), and plan for updates, privacy, consent and a reset button.</li>
+</ul>
+</div>
+
+<nav class="pager">
+<a class="prev" href="40-w7d4.html"><small>← Previous · Step 40</small>Week 7 · Bonus 4 — Agentic RAG and Multi-Agent RAG</a>
+<a class="next" href="42-w7d6.html"><small>Next · Step 42 →</small>Week 7 · Bonus 6 — Evaluating Agents: Response, Step and Trajectory</a>
+</nav>
+</main>
+</body>
+</html>

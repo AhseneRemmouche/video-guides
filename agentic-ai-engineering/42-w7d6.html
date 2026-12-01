@@ -1,0 +1,769 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>42 · Week 7 · Bonus 6 — Evaluating Agents: Response, Step and Trajectory</title>
+<meta name="description" content="Measure an agent the way you test software: check the final answer, check every tool call, check the path it took, and track time and model calls, with a small test set you rerun after every change.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261117">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261117" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">Agentic AI Engineering · Course Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 42/44</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 42 of 44 · Week 7 · Bonus</div>
+  <h1>Week 7 · Bonus 6 — Evaluating Agents: Response, Step and Trajectory</h1>
+  <p class="lead">Measure an agent the way you test software: check the final answer, check every tool call, check the path it took, and track time and model calls, with a small test set you rerun after every change.</p>
+  <span class="video-link extra">Bonus week · not in Ed Donner&#x27;s course · original code, verified against local Ollama</span>
+</section>
+<div class="callout">
+<strong>About this bonus week.</strong> Ed Donner&#x27;s six weeks cover a lot, but a few topics that other
+agentic-AI curricula (for example Udacity&#x27;s Agentic AI Nanodegree) teach directly are only touched on in passing.
+Week 7 fills those gaps. Each topic is built in plain Python with the <code>openai</code> SDK (and the same thing in
+TypeScript), with no framework in between, so you can see exactly how the mechanism works.
+</div>
+<p>Throughout the course you judged agents by reading their output: "that answer looks good", "it called the right
+tool in the trace". That works for a demo. It does not work when you change the prompt, swap the model for a cheaper
+one, or add a tool, and need to know whether anything broke. This page turns "looks good to me" into numbers.</p>
+
+<p>We take a small shop-assistant agent with two tools, run it on a fixed set of test questions, and grade every run
+at three levels: the final answer, each single step, and the whole path. Then we add the system numbers that pay the
+bills: time and number of model calls.</p>
+
+<h2>Why agents need their own kind of testing</h2>
+
+<details class="primer">
+<summary>New to this? Why normal unit tests are not enough</summary>
+<p>A normal function gives the same output for the same input, so a test checks one exact value. An agent is
+<a class="term" href="glossary.html#non-determinism">non-deterministic</a>: the model may word its answer differently,
+or reach the right answer by a different route. Two things follow.</p>
+<ul>
+<li>You check <em>properties</em> instead of exact text: "the answer mentions 600", "it used the price tool".</li>
+<li>You check the <em>process</em>, not only the result. An agent that got the right number by guessing, without
+calling the stock tool, is a bug waiting to happen, even if today&#x27;s answer is correct.</li>
+</ul>
+<p>The fixed list of questions with their expected properties is the
+<a class="term" href="glossary.html#test-set">test set</a>. Rerunning it after every change is
+<a class="term" href="glossary.html#regression-test">regression testing</a>.</p>
+</details>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Three levels of agent evaluation: response, step, trajectory, plus system metrics">
+  <text x="380" y="24" class="title" text-anchor="middle">Four lenses on one agent run</text>
+  <rect x="30" y="46" width="700" height="44" rx="8" class="box2"/>
+  <text x="50" y="73" class="small">question</text>
+  <rect x="120" y="56" width="110" height="24" rx="5" class="box"/>
+  <text x="175" y="73" text-anchor="middle" class="small">tool call 1</text>
+  <rect x="250" y="56" width="110" height="24" rx="5" class="box"/>
+  <text x="305" y="73" text-anchor="middle" class="small">tool call 2</text>
+  <rect x="380" y="56" width="110" height="24" rx="5" class="box"/>
+  <text x="435" y="73" text-anchor="middle" class="small">...</text>
+  <rect x="560" y="56" width="150" height="24" rx="5" class="box-solid"/>
+  <text x="635" y="73" text-anchor="middle" class="on-solid small">final answer</text>
+  <rect x="560" y="110" width="170" height="40" rx="8" class="box-ok"/>
+  <text x="645" y="128" text-anchor="middle" class="small">RESPONSE</text>
+  <text x="645" y="142" text-anchor="middle" class="small">is the answer right?</text>
+  <path class="arrow-ok" d="M 635,108 V 82"/>
+  <rect x="120" y="110" width="240" height="40" rx="8" class="box-info"/>
+  <text x="240" y="128" text-anchor="middle" class="small">STEP</text>
+  <text x="240" y="142" text-anchor="middle" class="small">is each call valid?</text>
+  <path class="arrow" d="M 175,108 V 82"/>
+  <path class="arrow" d="M 305,108 V 82"/>
+  <rect x="120" y="170" width="440" height="34" rx="8" class="box-warn"/>
+  <text x="340" y="192" text-anchor="middle" class="small">TRAJECTORY &#8212; was the whole path the expected one?</text>
+  <rect x="30" y="214" width="700" height="28" rx="8" class="box2"/>
+  <text x="380" y="233" text-anchor="middle" class="small">SYSTEM &#8212; seconds, model calls, tokens, cost for the whole run</text>
+</svg>
+<figcaption>Response looks at the end, step at each box, trajectory at the sequence, system at the cost.
+<strong>Each catches bugs the others miss.</strong></figcaption>
+</figure>
+
+<div class="table-wrap"><table>
+<tr><th>Level</th><th>Question it answers</th><th>How this script measures it</th><th>Catches</th></tr>
+<tr><td>Response</td><td>Is the final answer correct and helpful?</td><td>A rule (required words present) and an <a class="term" href="glossary.html#llm-as-judge">LLM judge</a></td><td>Wrong numbers, unhelpful or rude answers</td></tr>
+<tr><td>Step</td><td>Is each single tool call well-formed?</td><td>Real tool name, valid JSON arguments, an <code>item</code> string</td><td>Made-up tools, broken arguments</td></tr>
+<tr><td><a class="term" href="glossary.html#trajectory">Trajectory</a></td><td>Did it take the expected path?</td><td>Tool sequence vs the reference: exact match, covers-expected, extra calls</td><td>Skipped checks, lucky guesses, loops</td></tr>
+<tr><td>System</td><td>What did it cost?</td><td>Model calls and wall-clock seconds</td><td>Slow or expensive runs, runaway loops</td></tr>
+</table></div>
+
+<details class="primer">
+<summary>The shared helper every Week 7 script imports: <code>llm.py</code> / <code>llm.ts</code></summary>
+<p>One OpenAI client pointed at a local <a class="term" href="glossary.html#ollama">Ollama</a> server by default (no key needed). Put <code>OPENAI_BASE_URL</code>, <code>OPENAI_API_KEY</code> and <code>MODEL</code> in a <code>.env</code> file to use OpenAI or another compatible provider instead. <code>ask</code> sends one prompt, <code>ask_json</code> / <code>askJson</code> asks for a JSON object (JSON mode) and parses it, and <code>embed</code> turns texts into vectors with <code>nomic-embed-text</code>. The Python file imports a small Windows OpenSSL workaround (<code>_ssl_localhost_patch.py</code>) only when the URL is plain-HTTP localhost; on a normal machine you can delete that file and its import.</p>
+<div class="code-tabs"><pre data-file="week7-py/src/llm.py" data-lang="py"><code>"""One shared OpenAI client for every Week 7 script.
+
+By default it talks to a local Ollama server (no paid key). Set OPENAI_BASE_URL,
+OPENAI_API_KEY and MODEL in a .env file to use OpenAI or any compatible provider.
+"""
+import json
+import os
+
+from dotenv import load_dotenv
+load_dotenv(override=True)
+
+BASE_URL = os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+if BASE_URL.startswith(("http://localhost", "http://127.0.0.1")):
+    import _ssl_localhost_patch  # noqa: F401  (Windows OpenSSL quirk, see that file)
+
+from openai import OpenAI  # imported after the patch on purpose
+API_KEY = os.getenv("OPENAI_API_KEY", "ollama")  # Ollama ignores the key
+MODEL = os.getenv("MODEL", "llama3.2")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+
+client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
+
+
+def chat(messages, temperature=0.0, **kwargs) -&gt; str:
+    """Send a list of messages, return the reply text."""
+    response = client.chat.completions.create(
+        model=MODEL, messages=messages, temperature=temperature, **kwargs
+    )
+    return response.choices[0].message.content or ""
+
+
+def ask(prompt: str, system: str | None = None, **kwargs) -&gt; str:
+    """One-shot helper: optional system prompt + one user prompt."""
+    messages = [{"role": "system", "content": system}] if system else []
+    messages.append({"role": "user", "content": prompt})
+    return chat(messages, **kwargs)
+
+
+def ask_json(prompt: str, system: str | None = None) -&gt; dict:
+    """Ask for a JSON object (JSON mode) and parse it."""
+    text = ask(prompt, system, response_format={"type": "json_object"})
+    return json.loads(text)
+
+
+def embed(texts: list[str]) -&gt; list[list[float]]:
+    """Turn texts into embedding vectors (nomic-embed-text on Ollama)."""
+    response = client.embeddings.create(model=EMBED_MODEL, input=texts)
+    return [item.embedding for item in response.data]</code></pre><pre data-file="week7-ts/src/llm.ts" data-lang="ts"><code>// One shared OpenAI client for every Week 7 script.
+// Defaults to a local Ollama server (no paid key). Put OPENAI_BASE_URL,
+// OPENAI_API_KEY and MODEL in a .env file to use another provider.
+import "dotenv/config";
+import OpenAI from "openai";
+
+export const MODEL = process.env.MODEL ?? "llama3.2";
+export const EMBED_MODEL = process.env.EMBED_MODEL ?? "nomic-embed-text";
+
+export const client = new OpenAI({
+  baseURL: process.env.OPENAI_BASE_URL ?? "http://localhost:11434/v1",
+  apiKey: process.env.OPENAI_API_KEY ?? "ollama", // Ollama ignores the key
+});
+
+export type Msg = OpenAI.Chat.ChatCompletionMessageParam;
+type Extra = Partial&lt;OpenAI.Chat.ChatCompletionCreateParamsNonStreaming&gt;;
+
+export async function chat(messages: Msg[], extra: Extra = {}): Promise&lt;string&gt; {
+  const response = await client.chat.completions.create({ model: MODEL, messages, temperature: 0, ...extra });
+  return response.choices[0].message.content ?? "";
+}
+
+export async function ask(prompt: string, system?: string, extra: Extra = {}): Promise&lt;string&gt; {
+  const messages: Msg[] = system ? [{ role: "system", content: system }] : [];
+  messages.push({ role: "user", content: prompt });
+  return chat(messages, extra);
+}
+
+export async function askJson&lt;T = Record&lt;string, unknown&gt;&gt;(prompt: string, system?: string): Promise&lt;T&gt; {
+  const text = await ask(prompt, system, { response_format: { type: "json_object" } });
+  return JSON.parse(text) as T;
+}
+
+export async function embed(texts: string[]): Promise&lt;number[][]&gt; {
+  const response = await client.embeddings.create({ model: EMBED_MODEL, input: texts });
+  return response.data.map((d) =&gt; d.embedding);
+}
+
+export function cosine(a: number[], b: number[]): number {
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i &lt; a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}</code></pre></div>
+</details>
+
+<h2>Part 1 — the agent under test and its tools</h2>
+
+<p>The agent is deliberately small so the evaluation is the star: a shop with three items, a stock tool and a price
+tool, described in the JSON format the OpenAI <a class="term" href="glossary.html#function-calling">function
+calling</a> API expects.</p>
+
+<div class="code-tabs"><pre data-file="week7-py/src/evaluate.py" data-lang="py" data-tag="lines 1-38"><code>"""Topic 6: evaluating an agent at three levels.
+
+  response   - is the final answer right?           (rule check + LLM judge)
+  step       - is each single tool call well-formed? (right tool, valid arguments)
+  trajectory - did it take the expected path?        (tool sequence vs. the reference)
+  + system   - how long and how many model calls did it take?
+
+Run:  uv run python src/evaluate.py
+"""
+import json
+import time
+
+from llm import MODEL, ask_json, client
+
+# ---------------------------------------------------------------- the agent under test
+STOCK = {"laptop": 4, "chair": 0, "desk": 7}
+PRICES = {"laptop": 1200, "chair": 120, "desk": 300}
+
+
+def check_stock(item: str) -&gt; str:
+    return json.dumps({"item": item, "in_stock": STOCK.get(item.lower(), 0)})
+
+
+def get_price(item: str) -&gt; str:
+    price = PRICES.get(item.lower())
+    return json.dumps({"item": item, "price": price}) if price else json.dumps({"error": "unknown item"})
+
+
+TOOL_FUNCS = {"check_stock": check_stock, "get_price": get_price}
+TOOLS = [
+    {"type": "function", "function": {
+        "name": name, "description": desc,
+        "parameters": {"type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]},
+    }}
+    for name, desc in [("check_stock", "How many units of an item are in stock."),
+                       ("get_price", "The price of one unit of an item, in euros.")]
+]
+</code></pre><pre data-file="week7-ts/src/evaluate.ts" data-lang="ts" data-tag="lines 1-31"><code>// Topic 6: evaluating an agent at three levels: response, step, trajectory (+ system metrics).
+// Run: npm run evaluate
+import type OpenAI from "openai";
+import { MODEL, askJson, client, type Msg } from "./llm.js";
+
+// ---------------------------------------------------------------- the agent under test
+const STOCK: Record&lt;string, number&gt; = { laptop: 4, chair: 0, desk: 7 };
+const PRICES: Record&lt;string, number&gt; = { laptop: 1200, chair: 120, desk: 300 };
+
+const TOOL_FUNCS: Record&lt;string, (item: string) =&gt; string&gt; = {
+  check_stock: (item) =&gt; JSON.stringify({ item, in_stock: STOCK[item.toLowerCase()] ?? 0 }),
+  get_price: (item) =&gt; {
+    const price = PRICES[item.toLowerCase()];
+    return JSON.stringify(price ? { item, price } : { error: "unknown item" });
+  },
+};
+
+const TOOLS: OpenAI.Chat.ChatCompletionTool[] = [
+  ["check_stock", "How many units of an item are in stock."],
+  ["get_price", "The price of one unit of an item, in euros."],
+].map(([name, description]) =&gt; ({
+  type: "function",
+  function: {
+    name, description,
+    parameters: { type: "object", properties: { item: { type: "string" } }, required: ["item"] },
+  },
+}));
+
+type Step = { tool: string; args: Record&lt;string, unknown&gt; | null; result: string };
+type Run = { answer: string; steps: Step[]; llmCalls: number; seconds: number };
+</code></pre></div>
+
+<h4>Line by line</h4>
+<p>Line numbers follow the Python block.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>16-17</td><td><code>STOCK = {"laptop": 4, "chair": 0, "desk": 7}</code> / <code>PRICES = ...</code></td><td>The "database". The chair is out of stock on purpose: a good answer to "can I buy a chair?" must say no, which needs the stock tool.</td></tr>
+<tr><td>20-26</td><td><code>def check_stock</code> / <code>def get_price</code></td><td>Plain functions that return JSON strings, because tool results go back to the model as text. Unknown items get an error object instead of crashing.</td></tr>
+<tr><td>29</td><td><code>TOOL_FUNCS = {...}</code></td><td>Maps the names the model will use to the real functions. The step evaluator also uses it to recognise invented tool names.</td></tr>
+<tr><td>30-37</td><td><code>TOOLS = [{"type": "function", ...} for name, desc in ...]</code></td><td>Both tools share one schema (a single required string <code>item</code>), so a list comprehension builds them. The description is what the model reads to decide which tool to use.</td></tr>
+</table></div>
+
+<h2>Part 2 — run the agent and record everything</h2>
+
+<p>The single most important idea in agent evaluation: <strong>record the trajectory</strong>. While the agent runs,
+we append every tool call, its arguments and its result to a list, and count model calls and seconds. Without this
+record you can only grade the final sentence.</p>
+
+<div class="code-tabs"><pre data-file="week7-py/src/evaluate.py" data-lang="py" data-tag="lines 39-67"><code>
+def run_agent(question: str, max_turns: int = 6) -&gt; dict:
+    """Run the tool-calling agent and RECORD everything it does (the trajectory)."""
+    messages = [{"role": "system", "content": "You are a shop assistant. Use the tools to look up facts."},
+                {"role": "user", "content": question}]
+    steps, calls, start = [], 0, time.perf_counter()
+    for _ in range(max_turns):
+        calls += 1
+        msg = client.chat.completions.create(
+            model=MODEL, messages=messages, tools=TOOLS, temperature=0).choices[0].message
+        if not msg.tool_calls:
+            return {"answer": msg.content or "", "steps": steps, "llm_calls": calls,
+                    "seconds": round(time.perf_counter() - start, 1)}
+        messages.append(msg)
+        for tc in msg.tool_calls:
+            try:
+                args = json.loads(tc.function.arguments)
+            except json.JSONDecodeError:
+                args = None
+            func = TOOL_FUNCS.get(tc.function.name)
+            ok = func and isinstance(args, dict) and isinstance(args.get("item"), str)
+            # Run the tool with the one argument it accepts. Extra or missing arguments
+            # do not crash the harness; eval_steps() marks such calls as bad steps.
+            result = func(args["item"]) if ok else "invalid call"
+            steps.append({"tool": tc.function.name, "args": args, "result": result})
+            messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+    return {"answer": "(ran out of turns)", "steps": steps, "llm_calls": calls,
+            "seconds": round(time.perf_counter() - start, 1)}
+</code></pre><pre data-file="week7-ts/src/evaluate.ts" data-lang="ts" data-tag="lines 32-61"><code>async function runAgent(question: string, maxTurns = 6): Promise&lt;Run&gt; {
+  const messages: Msg[] = [
+    { role: "system", content: "You are a shop assistant. Use the tools to look up facts." },
+    { role: "user", content: question },
+  ];
+  const steps: Step[] = [];
+  const start = performance.now();
+  let llmCalls = 0;
+  const seconds = () =&gt; Math.round((performance.now() - start) / 100) / 10;
+  for (let turn = 0; turn &lt; maxTurns; turn++) {
+    llmCalls++;
+    const res = await client.chat.completions.create({ model: MODEL, messages, tools: TOOLS, temperature: 0 });
+    const msg = res.choices[0].message;
+    if (!msg.tool_calls?.length) return { answer: msg.content ?? "", steps, llmCalls, seconds: seconds() };
+    messages.push(msg);
+    for (const tc of msg.tool_calls) {
+      if (tc.type !== "function") continue;
+      let args: Record&lt;string, unknown&gt; | null = null;
+      try { args = JSON.parse(tc.function.arguments); } catch { /* invalid JSON */ }
+      const fn = tc.function.name in TOOL_FUNCS ? TOOL_FUNCS[tc.function.name] : undefined;
+      // Run the tool with the one argument it accepts. Extra or missing arguments
+      // do not crash the harness; evalSteps() marks such calls as bad steps.
+      const result = fn &amp;&amp; args &amp;&amp; typeof args.item === "string" ? fn(args.item) : "invalid call";
+      steps.push({ tool: tc.function.name, args, result });
+      messages.push({ role: "tool", tool_call_id: tc.id, content: result });
+    }
+  }
+  return { answer: "(ran out of turns)", steps, llmCalls, seconds: seconds() };
+}
+</code></pre></div>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>44</td><td><code>steps, calls, start = [], 0, time.perf_counter()</code></td><td>The recorder: the trajectory list, a model-call counter and a start time.</td></tr>
+<tr><td>45-48</td><td><code>for _ in range(max_turns): ... client.chat.completions.create(..., tools=TOOLS, temperature=0)</code></td><td>The usual <a class="term" href="glossary.html#agent-loop">agent loop</a>, capped at 6 turns so a confused agent cannot loop forever. <code>temperature=0</code> makes runs as repeatable as the model allows.</td></tr>
+<tr><td>49-51</td><td><code>if not msg.tool_calls: return {...}</code></td><td>No tool call means the model is answering: return the answer together with the full record.</td></tr>
+<tr><td>54-57</td><td><code>json.loads(tc.function.arguments)</code> … <code>args = None</code></td><td>Small models sometimes produce broken JSON. Instead of crashing we record <code>None</code>, so the step evaluator can count it as a bad step.</td></tr>
+<tr><td>58-62</td><td><code>ok = func and isinstance(args, dict) and isinstance(args.get("item"), str)</code> / <code>result = func(args["item"]) if ok else "invalid call"</code></td><td>Run the tool only if the call names a real tool and has a string <code>item</code>, and pass <em>only</em> that argument. The first version of this script did <code>func(**args)</code> and crashed when the model invented an extra argument (see "A bug the evaluation found" below). An evaluation harness must never crash on bad agent behaviour: it must record it.</td></tr>
+<tr><td>63-64</td><td><code>steps.append(...)</code> / <code>messages.append({"role": "tool", ...})</code></td><td>Record tool, arguments and result whether the call was valid or not, then send the result back to the model.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Sequence diagram of one recorded run: model, tools and recorder">
+  <text x="380" y="24" class="title" text-anchor="middle">One run of "Can I buy a chair today, and what does it cost?"</text>
+  <text x="130" y="52" text-anchor="middle" class="label">run_agent</text>
+  <text x="380" y="52" text-anchor="middle" class="label">model</text>
+  <text x="630" y="52" text-anchor="middle" class="label">steps (recorder)</text>
+  <line x1="130" y1="60" x2="130" y2="248" class="line dashed"/>
+  <line x1="380" y1="60" x2="380" y2="248" class="line dashed"/>
+  <line x1="630" y1="60" x2="630" y2="248" class="line dashed"/>
+  <path class="arrow" d="M 130,80 H 376"/>
+  <text x="255" y="74" text-anchor="middle" class="small">question + tools (call 1)</text>
+  <path class="arrow" d="M 380,104 H 134"/>
+  <text x="255" y="98" text-anchor="middle" class="small">tool_call check_stock(chair)</text>
+  <path class="arrow-accent" d="M 130,122 H 626"/>
+  <text x="380" y="117" text-anchor="middle" class="small">record {tool, args, result: in_stock 0}</text>
+  <path class="arrow" d="M 130,150 H 376"/>
+  <text x="255" y="144" text-anchor="middle" class="small">tool result (call 2)</text>
+  <path class="arrow" d="M 380,174 H 134"/>
+  <text x="255" y="168" text-anchor="middle" class="small">tool_call get_price(chair)</text>
+  <path class="arrow-accent" d="M 130,192 H 626"/>
+  <text x="380" y="187" text-anchor="middle" class="small">record {tool, args, result: price 120}</text>
+  <path class="arrow" d="M 130,214 H 376"/>
+  <text x="255" y="208" text-anchor="middle" class="small">tool result (call 3)</text>
+  <path class="arrow-ok" d="M 380,238 H 134"/>
+  <text x="255" y="232" text-anchor="middle" class="small">"Sorry, out of stock; it costs 120 euros"</text>
+</svg>
+<figcaption>The ideal run: two tool calls, three model calls. <strong>The recorder captures every arrow that
+touches a tool.</strong></figcaption>
+</figure>
+
+<h2>Part 3 — the test set</h2>
+
+<div class="code-tabs"><pre data-file="week7-py/src/evaluate.py" data-lang="py" data-tag="lines 68-78"><code>
+# ---------------------------------------------------------------- the test set
+CASES = [
+    {"question": "Is the laptop in stock?", "must_contain": ["4"],
+     "expected_tools": ["check_stock"]},
+    {"question": "How much do 2 desks cost in total?", "must_contain": ["600"],
+     "expected_tools": ["get_price"]},
+    {"question": "Can I buy a chair today, and what does it cost?", "must_contain": ["120"],
+     "expected_tools": ["check_stock", "get_price"]},
+]
+</code></pre><pre data-file="week7-ts/src/evaluate.ts" data-lang="ts" data-tag="lines 62-69"><code>// ---------------------------------------------------------------- the test set
+const CASES = [
+  { question: "Is the laptop in stock?", mustContain: ["4"], expectedTools: ["check_stock"] },
+  { question: "How much do 2 desks cost in total?", mustContain: ["600"], expectedTools: ["get_price"] },
+  { question: "Can I buy a chair today, and what does it cost?", mustContain: ["120"], expectedTools: ["check_stock", "get_price"] },
+];
+type Case = (typeof CASES)[number];
+</code></pre></div>
+
+<p>Each case states the question, the words a correct answer must contain, and the tools we expect, in order. Three
+cases is a toy; a real test set has dozens, chosen on purpose:</p>
+<ul>
+<li><strong>Happy paths</strong> ("is the laptop in stock?").</li>
+<li><strong>Multi-step</strong> cases that need two tools ("can I buy a chair, and what does it cost?").</li>
+<li><strong>Edge cases</strong>: out of stock, unknown items, quantities ("2 desks" needs arithmetic after the tool call).</li>
+<li><strong>Real failures</strong>: every time a user reports a bad answer, add it as a case so it can never come back unnoticed.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 200" role="img" aria-label="Anatomy of a test case: question, must_contain, expected_tools">
+  <text x="380" y="24" class="title" text-anchor="middle">Anatomy of one test case</text>
+  <rect x="30" y="44" width="420" height="140" rx="8" class="box2"/>
+  <text x="45" y="72" class="mono">{"question": "Can I buy a chair today,</text>
+  <text x="45" y="90" class="mono">              and what does it cost?",</text>
+  <text x="45" y="118" class="mono"> "must_contain": ["120"],</text>
+  <text x="45" y="146" class="mono"> "expected_tools": ["check_stock",</text>
+  <text x="45" y="164" class="mono">                    "get_price"]}</text>
+  <rect x="490" y="56" width="240" height="30" rx="6" class="box-info"/>
+  <text x="610" y="76" text-anchor="middle" class="small">the input</text>
+  <rect x="490" y="104" width="240" height="30" rx="6" class="box-ok"/>
+  <text x="610" y="124" text-anchor="middle" class="small">graded at the RESPONSE level</text>
+  <rect x="490" y="146" width="240" height="30" rx="6" class="box-warn"/>
+  <text x="610" y="166" text-anchor="middle" class="small">graded at the TRAJECTORY level</text>
+  <path class="arrow" d="M 450,80 H 488"/>
+  <path class="arrow" d="M 450,116 H 488"/>
+  <path class="arrow" d="M 450,152 H 488"/>
+</svg>
+<figcaption>Expected properties, not expected sentences. <strong>That is what makes the test robust to rewording.</strong></figcaption>
+</figure>
+
+<h2>Part 4 — the three evaluators</h2>
+
+<div class="code-tabs"><pre data-file="week7-py/src/evaluate.py" data-lang="py" data-tag="lines 79-108"><code>
+# ---------------------------------------------------------------- the three levels
+def eval_response(case: dict, answer: str) -&gt; dict:
+    rule = all(word in answer for word in case["must_contain"])
+    judge = ask_json(
+        f"Question: {case['question']}\nAgent answer: {answer}\n"
+        f"The correct answer must mention: {case['must_contain']}.\n"
+        'Is the agent answer correct and helpful? Reply as JSON {"pass": true or false, "reason": "..."}')
+    return {"rule_pass": rule, "judge_pass": bool(judge.get("pass")), "judge_reason": judge.get("reason")}
+
+
+def eval_steps(steps: list[dict]) -&gt; float:
+    """Share of tool calls that used a real tool with exactly one valid 'item' argument."""
+    if not steps:
+        return 0.0
+    good = [s for s in steps if s["tool"] in TOOL_FUNCS and isinstance(s["args"], dict)
+            and set(s["args"]) == {"item"} and isinstance(s["args"]["item"], str)]
+    return len(good) / len(steps)
+
+
+def eval_trajectory(case: dict, steps: list[dict]) -&gt; dict:
+    used = [s["tool"] for s in steps]
+    expected = case["expected_tools"]
+    return {
+        "exact_match": used == expected,                       # same tools, same order
+        "covers_expected": all(t in used for t in expected),   # every needed tool was used
+        "extra_calls": max(0, len(used) - len(expected)),       # wasted steps
+        "used": used,
+    }
+</code></pre><pre data-file="week7-ts/src/evaluate.ts" data-lang="ts" data-tag="lines 70-97"><code>// ---------------------------------------------------------------- the three levels
+async function evalResponse(c: Case, answer: string) {
+  const rulePass = c.mustContain.every((w) =&gt; answer.includes(w));
+  const judge = await askJson&lt;{ pass?: boolean; reason?: string }&gt;(
+    `Question: ${c.question}\nAgent answer: ${answer}\nThe correct answer must mention: ${JSON.stringify(c.mustContain)}.\n` +
+      'Is the agent answer correct and helpful? Reply as JSON {"pass": true or false, "reason": "..."}',
+  );
+  return { rulePass, judgePass: Boolean(judge.pass), judgeReason: judge.reason };
+}
+
+function evalSteps(steps: Step[]): number {
+  if (!steps.length) return 0;
+  const good = steps.filter(
+    (s) =&gt; s.tool in TOOL_FUNCS &amp;&amp; s.args !== null &amp;&amp; Object.keys(s.args).join() === "item" &amp;&amp; typeof s.args.item === "string",
+  );
+  return good.length / steps.length;
+}
+
+function evalTrajectory(c: Case, steps: Step[]) {
+  const used = steps.map((s) =&gt; s.tool);
+  return {
+    exactMatch: JSON.stringify(used) === JSON.stringify(c.expectedTools), // same tools, same order
+    coversExpected: c.expectedTools.every((t) =&gt; used.includes(t)),       // every needed tool used
+    extraCalls: Math.max(0, used.length - c.expectedTools.length),         // wasted steps
+    used,
+  };
+}
+</code></pre></div>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>82</td><td><code>rule = all(word in answer for word in case["must_contain"])</code></td><td>The cheap, strict check: are the required facts literally there? Fast and free, but blind to meaning ("six hundred" would fail).</td></tr>
+<tr><td>83-87</td><td><code>judge = ask_json("Question: ... Is the agent answer correct and helpful? ...")</code></td><td>The <a class="term" href="glossary.html#llm-as-judge">LLM judge</a>: a model reads the answer and returns pass/fail with a reason. It understands wording, tone and helpfulness, but it can be wrong too, so we report both checks side by side.</td></tr>
+<tr><td>90-96</td><td><code>def eval_steps</code> … <code>set(s["args"]) == {"item"}</code></td><td>Step level: the share of tool calls that used a real tool with <em>exactly one</em> argument, a string <code>item</code>. A call with an invented extra argument such as <code>times</code> now counts as a bad step instead of crashing the run. 100% means every single action was well-formed.</td></tr>
+<tr><td>99-107</td><td><code>def eval_trajectory</code></td><td>Trajectory level, three numbers. <strong>exact_match</strong>: the same tools in the same order. <strong>covers_expected</strong>: every needed tool was used at least once (order and extras allowed). <strong>extra_calls</strong>: how many calls beyond the reference, a measure of waste.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Comparison of trajectory metrics on three example paths">
+  <text x="380" y="24" class="title" text-anchor="middle">Expected path: check_stock &#8594; get_price</text>
+  <text x="30" y="70" class="label">Run A</text>
+  <rect x="100" y="54" width="110" height="26" rx="5" class="box"/><text x="155" y="72" text-anchor="middle" class="small">check_stock</text>
+  <rect x="220" y="54" width="110" height="26" rx="5" class="box"/><text x="275" y="72" text-anchor="middle" class="small">get_price</text>
+  <text x="470" y="72" class="small">exact &#10003;  covers &#10003;  extra 0</text>
+  <text x="30" y="130" class="label">Run B</text>
+  <rect x="100" y="114" width="110" height="26" rx="5" class="box"/><text x="155" y="132" text-anchor="middle" class="small">get_price</text>
+  <rect x="220" y="114" width="110" height="26" rx="5" class="box"/><text x="275" y="132" text-anchor="middle" class="small">check_stock</text>
+  <rect x="340" y="114" width="110" height="26" rx="5" class="box-warn"/><text x="395" y="132" text-anchor="middle" class="small">check_stock</text>
+  <text x="470" y="132" class="small">exact &#10007;  covers &#10003;  extra 1</text>
+  <text x="30" y="190" class="label">Run C</text>
+  <rect x="100" y="174" width="110" height="26" rx="5" class="box"/><text x="155" y="192" text-anchor="middle" class="small">get_price</text>
+  <text x="470" y="192" class="small">exact &#10007;  covers &#10007;  extra 0</text>
+  <text x="380" y="234" text-anchor="middle" class="small">C may even give the right price &#8212; but it never checked the stock.</text>
+</svg>
+<figcaption>Exact match is strict; covers-expected is forgiving about order; extra calls measure waste.
+<strong>Run C is the dangerous one: right answer, wrong process.</strong></figcaption>
+</figure>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 220" role="img" aria-label="Rule check versus LLM judge: strengths and weaknesses">
+  <text x="380" y="24" class="title" text-anchor="middle">Rule check vs LLM judge</text>
+  <rect x="30" y="44" width="330" height="160" rx="10" class="box-info"/>
+  <text x="195" y="68" text-anchor="middle" class="label">Rule: "600" in answer</text>
+  <text x="50" y="96" class="small">+ free, instant, never changes its mind</text>
+  <text x="50" y="118" class="small">+ easy to explain why it failed</text>
+  <text x="50" y="146" class="small">&#8722; "six hundred euros" fails</text>
+  <text x="50" y="168" class="small">&#8722; "not 600" passes</text>
+  <rect x="400" y="44" width="330" height="160" rx="10" class="box-warn"/>
+  <text x="565" y="68" text-anchor="middle" class="label">LLM judge</text>
+  <text x="420" y="96" class="small">+ understands meaning and helpfulness</text>
+  <text x="420" y="118" class="small">+ gives a reason in words</text>
+  <text x="420" y="146" class="small">&#8722; costs a model call, can be wrong</text>
+  <text x="420" y="168" class="small">&#8722; biased (length, own style, position)</text>
+</svg>
+<figcaption>Use both. <strong>When they disagree, read that case yourself: it is either a bad rule or a bad judge.</strong></figcaption>
+</figure>
+
+<h2>Part 5 — run every case and summarise</h2>
+
+<div class="code-tabs"><pre data-file="week7-py/src/evaluate.py" data-lang="py" data-tag="lines 109-125"><code>
+if __name__ == "__main__":
+    totals = {"response": 0, "trajectory": 0}
+    for case in CASES:
+        run = run_agent(case["question"])
+        response = eval_response(case, run["answer"])
+        trajectory = eval_trajectory(case, run["steps"])
+        step_score = eval_steps(run["steps"])
+        totals["response"] += response["rule_pass"] and response["judge_pass"]
+        totals["trajectory"] += trajectory["covers_expected"]
+        print(f"\nQ: {case['question']}\nA: {run['answer'].strip()[:200]}")
+        print(f"  response:   {response}")
+        print(f"  step score: {step_score:.0%}")
+        print(f"  trajectory: {trajectory}")
+        print(f"  system:     {run['llm_calls']} model calls, {run['seconds']} s")
+    n = len(CASES)
+    print(f"\nSUMMARY  response pass {totals['response']}/{n}   trajectory pass {totals['trajectory']}/{n}")</code></pre><pre data-file="week7-ts/src/evaluate.ts" data-lang="ts" data-tag="lines 98-111"><code>let responsePass = 0, trajectoryPass = 0;
+for (const c of CASES) {
+  const run = await runAgent(c.question);
+  const response = await evalResponse(c, run.answer);
+  const trajectory = evalTrajectory(c, run.steps);
+  if (response.rulePass &amp;&amp; response.judgePass) responsePass++;
+  if (trajectory.coversExpected) trajectoryPass++;
+  console.log(`\nQ: ${c.question}\nA: ${run.answer.trim().slice(0, 200)}`);
+  console.log("  response:  ", JSON.stringify(response));
+  console.log(`  step score: ${Math.round(evalSteps(run.steps) * 100)}%`);
+  console.log("  trajectory:", JSON.stringify(trajectory));
+  console.log(`  system:     ${run.llmCalls} model calls, ${run.seconds} s`);
+}
+console.log(`\nSUMMARY  response pass ${responsePass}/${CASES.length}   trajectory pass ${trajectoryPass}/${CASES.length}`);</code></pre></div>
+
+<p>For each case: run the agent, grade the three levels, print everything, and count passes. A case passes the
+response level only if <em>both</em> the rule and the judge agree.</p>
+
+<h2>Run it</h2>
+
+<div class="code-tabs"><pre data-file="terminal" data-lang="sh"><code>cd week7-py
+uv run python src/evaluate.py</code></pre><pre data-file="terminal" data-lang="sh"><code>cd week7-ts
+npm run evaluate</code></pre></div>
+
+<p>Real output of the verification run with <code>llama3.2</code> on a laptop CPU:</p>
+
+<pre data-file="output · evaluate.txt" data-lang="text"><code>Q: Is the laptop in stock?
+A: The laptop is currently in stock, and we have 4 units available. Would you like to purchase one or would you like to know more about our current stock?
+  response:   {'rule_pass': True, 'judge_pass': True, 'judge_reason': "The agent answer is correct and helpful. It provides the necessary information about the laptop's availability and offers the customer options for further action. The specific mention of '4' units in stock is a clear and concise way to provide the customer with the requested information."}
+  step score: 100%
+  trajectory: {'exact_match': True, 'covers_expected': True, 'extra_calls': 0, 'used': ['check_stock']}
+  system:     2 model calls, 7.7 s
+
+Q: How much do 2 desks cost in total?
+A: I'm sorry, but I don't have information on the price of desks. Can I help you with something else?
+  response:   {'rule_pass': False, 'judge_pass': False, 'judge_reason': "The agent answer is not helpful because it does not provide any information or assistance with the question about the price of desks. It simply tells the customer that it doesn't have the information, without offering an alternative solution or providing a clear explanation of why it doesn't have the information."}
+  step score: 0%
+  trajectory: {'exact_match': True, 'covers_expected': True, 'extra_calls': 0, 'used': ['get_price']}
+  system:     2 model calls, 7.6 s
+
+Q: Can I buy a chair today, and what does it cost?
+A: Unfortunately, we are currently out of stock on chairs. However, I can check on availability at our warehouse or nearby stores for you. Would you like me to do that?
+  response:   {'rule_pass': False, 'judge_pass': True, 'judge_reason': "The agent answer is correct and helpful. It acknowledges the customer's request, explains the current situation (out of stock), and offers an alternative solution (checking availability at warehouse or nearby stores). The agent also provides a specific price reference of ['120'] in the context of checking availability, which is a helpful detail for the customer."}
+  step score: 100%
+  trajectory: {'exact_match': False, 'covers_expected': False, 'extra_calls': 0, 'used': ['check_stock']}
+  system:     2 model calls, 8.8 s
+
+SUMMARY  response pass 1/3   trajectory pass 2/3</code></pre>
+
+<h3>A bug the evaluation found: the harness itself crashed</h3>
+<p>The very first run of this script did not get past case 2. On "How much do 2 desks cost in total?",
+<code>llama3.2</code> called <code>get_price</code> with an argument that does not exist in the tool schema,
+<code>times</code> (it was trying to say "times 2"). The first version of the harness ran tools with
+<code>func(**args)</code>, so Python raised a <code>TypeError</code> and the whole evaluation died:</p>
+<pre data-file="output · evaluate_v1_crash.txt" data-lang="text"><code>Q: Is the laptop in stock?
+A: The laptop is currently in stock, and we have 4 units available. Would you like to purchase one or would you like to know more about our current laptop offerings?
+  response:   {'rule_pass': True, 'judge_pass': True, 'judge_reason': "The agent answer is correct and helpful. It provides the necessary information about the laptop's availability and offers the customer options for further action. The mention of the specific quantity ['4'] adds a level of detail and accuracy to the response."}
+  step score: 100%
+  trajectory: {'exact_match': True, 'covers_expected': True, 'extra_calls': 0, 'used': ['check_stock']}
+  system:     2 model calls, 9.2 s
+Traceback (most recent call last):
+  File "C:\HandsOn\Codevolution\doc\agentic-ai-engineering\week7-py\src\evaluate.py", line 110, in &lt;module&gt;
+    run = run_agent(case["question"])
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\HandsOn\Codevolution\doc\agentic-ai-engineering\week7-py\src\evaluate.py", line 59, in run_agent
+    result = func(**args) if func and isinstance(args, dict) and "item" in args else "invalid call"
+             ^^^^^^^^^^^^
+TypeError: get_price() got an unexpected keyword argument 'times'</code></pre>
+<p>Two lessons, both standard in agent evaluation:</p>
+<ul>
+<li><strong>The harness must survive anything the agent does.</strong> Agent mistakes are data to record, not
+exceptions to crash on. The fixed version passes only the <code>item</code> argument and records the call either way.</li>
+<li><strong>That is exactly what the step level is for.</strong> <code>eval_steps</code> now demands that the arguments
+are exactly <code>{"item"}</code>, so an invented argument shows up as a lower step score instead of going unnoticed or
+crashing the run.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 210" role="img" aria-label="Before and after: func(**args) crashes on an extra argument; the fixed harness records a bad step">
+  <text x="380" y="24" class="title" text-anchor="middle">get_price({"item": "desk", "times": 2})</text>
+  <rect x="30" y="44" width="330" height="150" rx="10" class="box-bad"/>
+  <text x="195" y="68" text-anchor="middle" class="label">First version</text>
+  <text x="50" y="98" class="mono">result = func(**args)</text>
+  <text x="50" y="126" class="small">TypeError: unexpected keyword 'times'</text>
+  <text x="50" y="150" class="small">whole evaluation stops; 2 of 3 cases</text>
+  <text x="50" y="168" class="small">never graded</text>
+  <rect x="400" y="44" width="330" height="150" rx="10" class="box-ok"/>
+  <text x="565" y="68" text-anchor="middle" class="label">Fixed version</text>
+  <text x="420" y="98" class="mono">result = func(args["item"])</text>
+  <text x="420" y="126" class="small">tool still answers with the price</text>
+  <text x="420" y="150" class="small">step recorded as BAD (extra argument)</text>
+  <text x="420" y="168" class="small">all cases graded</text>
+</svg>
+<figcaption>A crash hides information; a recorded bad step reports it. <strong>Robust harness, strict grading.</strong></figcaption>
+</figure>
+
+<h3>Reading the scorecard</h3>
+<p>The summary says <strong>response 1/3, trajectory 2/3</strong>. The interesting part is <em>why</em>, case by case:</p>
+<div class="table-wrap"><table>
+<tr><th>Case</th><th>Response</th><th>Step</th><th>Trajectory</th><th>What really happened</th></tr>
+<tr><td>Laptop in stock?</td><td>rule &#10003; judge &#10003;</td><td>100%</td><td>exact &#10003;</td><td>The ideal run: one correct tool call, a correct answer, two model calls.</td></tr>
+<tr><td>2 desks total?</td><td>rule &#10007; judge &#10007;</td><td>0%</td><td>exact &#10003;</td><td>The right tool in the right order, so the trajectory looks perfect, but its one <code>get_price</code> call was malformed (arguments not exactly <code>{"item"}</code>, as in the crashed first run). The model then claimed it had no price information. Only the step level explains the failure.</td></tr>
+<tr><td>Chair: buy and cost?</td><td>rule &#10007; <strong>judge &#10003;</strong></td><td>100%</td><td>covers &#10007;</td><td>The agent checked stock but never called <code>get_price</code>, and its answer has no price. The rule check and the trajectory caught it. <strong>The judge passed it anyway, and its reason claims the answer mentions 120, which it does not.</strong></td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Grid of pass and fail per case and level from the real run">
+  <text x="380" y="24" class="title" text-anchor="middle">The real run as a grid (green pass, red fail)</text>
+  <text x="250" y="56" text-anchor="middle" class="label">rule</text>
+  <text x="350" y="56" text-anchor="middle" class="label">judge</text>
+  <text x="450" y="56" text-anchor="middle" class="label">step</text>
+  <text x="550" y="56" text-anchor="middle" class="label">trajectory</text>
+  <text x="650" y="56" text-anchor="middle" class="label">calls</text>
+  <text x="40" y="92" class="small">laptop in stock?</text>
+  <rect x="215" y="74" width="70" height="28" rx="5" class="box-ok"/><rect x="315" y="74" width="70" height="28" rx="5" class="box-ok"/>
+  <rect x="415" y="74" width="70" height="28" rx="5" class="box-ok"/><text x="450" y="93" text-anchor="middle" class="small">100%</text>
+  <rect x="515" y="74" width="70" height="28" rx="5" class="box-ok"/><text x="650" y="93" text-anchor="middle" class="small">2 &#183; 7.7 s</text>
+  <text x="40" y="142" class="small">2 desks total?</text>
+  <rect x="215" y="124" width="70" height="28" rx="5" class="box-bad"/><rect x="315" y="124" width="70" height="28" rx="5" class="box-bad"/>
+  <rect x="415" y="124" width="70" height="28" rx="5" class="box-bad"/><text x="450" y="143" text-anchor="middle" class="small">0%</text>
+  <rect x="515" y="124" width="70" height="28" rx="5" class="box-ok"/><text x="650" y="143" text-anchor="middle" class="small">2 &#183; 7.6 s</text>
+  <text x="40" y="192" class="small">chair: buy + cost?</text>
+  <rect x="215" y="174" width="70" height="28" rx="5" class="box-bad"/><rect x="315" y="174" width="70" height="28" rx="5" class="box-warn"/>
+  <text x="350" y="193" text-anchor="middle" class="small">wrong</text>
+  <rect x="415" y="174" width="70" height="28" rx="5" class="box-ok"/><text x="450" y="193" text-anchor="middle" class="small">100%</text>
+  <rect x="515" y="174" width="70" height="28" rx="5" class="box-bad"/><text x="650" y="193" text-anchor="middle" class="small">2 &#183; 8.8 s</text>
+  <text x="380" y="234" text-anchor="middle" class="small">Amber = the judge said pass, but its stated reason is false.</text>
+</svg>
+<figcaption>No single column tells the whole story. <strong>Case 2 fails only at the step level; case 3 fools the judge
+but not the rule or the trajectory.</strong></figcaption>
+</figure>
+
+<p>This is why the page measures four ways at once. A trajectory-only check would have passed case 2; a judge-only
+check would have passed case 3. With all of them side by side, every failure was caught by at least one level.</p>
+
+<h2>Regression testing: the reason to build all this</h2>
+
+<p>The real payoff comes the second time you run it. Change one thing (the system prompt, the model, a tool
+description), rerun the same cases, and compare the scores. If a number drops, you know exactly which case broke and
+at which level, before any user sees it.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 210" role="img" aria-label="Regression loop: change, rerun test set, compare scores, ship or fix">
+  <text x="380" y="24" class="title" text-anchor="middle">The regression loop</text>
+  <rect x="40" y="80" width="140" height="44" rx="8" class="box"/>
+  <text x="110" y="100" text-anchor="middle" class="small">change prompt,</text>
+  <text x="110" y="114" text-anchor="middle" class="small">model or tool</text>
+  <rect x="220" y="80" width="140" height="44" rx="8" class="box"/>
+  <text x="290" y="106" text-anchor="middle" class="small">rerun test set</text>
+  <rect x="400" y="80" width="140" height="44" rx="8" class="box"/>
+  <text x="470" y="100" text-anchor="middle" class="small">compare with</text>
+  <text x="470" y="114" text-anchor="middle" class="small">last scores</text>
+  <rect x="590" y="40" width="140" height="40" rx="8" class="box-ok"/>
+  <text x="660" y="65" text-anchor="middle" class="small">same or better: ship</text>
+  <rect x="590" y="130" width="140" height="40" rx="8" class="box-bad"/>
+  <text x="660" y="155" text-anchor="middle" class="small">worse: fix</text>
+  <path class="arrow" d="M 180,102 H 218"/>
+  <path class="arrow" d="M 360,102 H 398"/>
+  <path class="arrow-ok" d="M 540,95 L 588,62"/>
+  <path class="arrow-bad" d="M 540,110 L 588,148"/>
+  <path class="arrow" d="M 590,165 C 400,200 160,190 110,126"/>
+</svg>
+<figcaption>Same cases, every change. <strong>Numbers you can compare are what make an agent maintainable.</strong></figcaption>
+</figure>
+
+<h2>Caveats about LLM judges</h2>
+<ul>
+<li><strong>Judges have biases.</strong> They tend to prefer longer answers, answers in their own style, and (when
+comparing two) the one shown first. Keep the judge&#x27;s task narrow ("does it mention 120 and say it is out of
+stock?") rather than open ("is it good?").</li>
+<li><strong>Judges hallucinate too.</strong> In the real run above, the judge passed an answer with no price and
+claimed it "provides a specific price reference of 120". Pair every judge with at least one hard check.</li>
+<li><strong>Do not let a model grade only itself.</strong> Here the same small model plays agent and judge to stay
+free and local; in practice use a stronger or different model as judge.</li>
+<li><strong>Check the judge.</strong> Grade 20-30 runs by hand and see how often the judge agrees with you. A judge
+you have not checked is just another untested component.</li>
+<li><strong>Run more than once.</strong> Non-determinism means one run can be lucky. For important changes, run each
+case 3-5 times and compare pass rates.</li>
+</ul>
+
+<div class="callout warn">
+<strong>Honesty note.</strong> The Python evaluation was run for this guide against local Ollama
+(<code>llama3.2</code>, used as both the agent and the judge) and the output above is copied unedited from
+<code>week7-py/runs/evaluate.txt</code>. A small model as its own judge is a convenience for running free and offline,
+not a recommendation; this run shows why (case 3). The first, crashed run is kept unedited too. The TypeScript version was type-checked but not run. Tracing tools such as the
+<a class="term" href="glossary.html#trace">traces</a> of the Agents SDK or <a class="term" href="glossary.html#langsmith">LangSmith</a>
+record trajectories for you; this page records them by hand so you can see what they contain.
+</div>
+
+<div class="recap"><strong>Recap</strong>
+<ul>
+<li>Agents are non-deterministic, so test <em>properties</em> of the answer and the <em>process</em>, not exact text.</li>
+<li><strong>Response</strong>: required facts present (rule) and judged correct (LLM judge). <strong>Step</strong>: every tool call real and well-formed. <strong>Trajectory</strong>: expected tools used, in order, without waste. <strong>System</strong>: seconds and model calls.</li>
+<li>Recording the trajectory while the agent runs is what makes step and trajectory evaluation possible.</li>
+<li>A test set mixes happy paths, multi-step cases, edge cases and every real failure you meet.</li>
+<li>Rerun it after every change (regression testing), and check your judge against your own grading.</li>
+</ul>
+</div>
+
+<nav class="pager">
+<a class="prev" href="41-w7d5.html"><small>← Previous · Step 41</small>Week 7 · Bonus 5 — Long-Term Memory: Semantic, Episodic, Procedural</a>
+<a class="next" href="43-w7d7.html"><small>Next · Step 43 →</small>Week 7 · Bonus 7 — Shared State: When Agents Collide</a>
+</nav>
+</main>
+</body>
+</html>
