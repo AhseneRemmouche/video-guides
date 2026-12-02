@@ -1,0 +1,960 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>40 · Week 7 · Bonus 4 — Agentic RAG and Multi-Agent RAG</title>
+<meta name="description" content="Make retrieval smarter: an agent that grades what it retrieved, rewrites its own query and retries, then a team of specialist retriever agents with a synthesizer that combines their findings into one decision. ChromaDB and local embeddings.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/w7/style.css?v=20261201">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/w7/app.js?v=20261201" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">Agentic AI Engineering · Course Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 34/38</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 34 of 38 · Week 7 · Bonus 4</div>
+  <h1>Week 7 · Bonus 4 — Agentic RAG and Multi-Agent RAG</h1>
+  <p class="lead">Make retrieval smarter: an agent that grades what it retrieved, rewrites its own query and retries, then a team of specialist retriever agents with a synthesizer that combines their findings into one decision. ChromaDB and local embeddings.</p>
+  <span class="video-link extra">Bonus week · not in Ed Donner's course · original code, verified against local Ollama</span>
+</section>
+
+<div class="callout">
+<strong>About this bonus week.</strong> Ed Donner's course teaches agents through frameworks (the Agents SDK, CrewAI,
+LangGraph, AutoGen, MCP). Some topics that other agentic-AI curricula cover — for example Udacity's Agentic AI
+Nanodegree — are not taught there directly. Week 7 fills those gaps. Every script is plain Python with the
+<code>openai</code> SDK (plus a TypeScript version), so no framework hides the mechanism, and each one was run
+against a free local <a class="term" href="glossary.html#ollama">Ollama</a> model.
+</div>
+
+<p><a class="term" href="glossary.html#rag">RAG</a> (retrieval-augmented generation) is the standard way to let a model
+answer from <em>your</em> documents: find the passages closest to the question, paste them into the prompt, and ask
+the model to answer from them. Plain RAG has one weakness: it retrieves <strong>once</strong> and trusts whatever came
+back. If the search missed, the model answers from the wrong text — or makes something up.</p>
+
+<p>This page adds agent behaviour on top of retrieval, in two steps:</p>
+<ul>
+<li><a class="term" href="glossary.html#agentic-rag">Agentic RAG</a>: after retrieving, the agent <strong>checks</strong>
+whether the passages really answer the question. If not, it <strong>rewrites its own search query</strong> and tries
+again — and if it still fails, it says so honestly.</li>
+<li><a class="term" href="glossary.html#multi-agent-rag">Multi-agent RAG</a>: several <strong>specialist</strong> agents
+each search their own source (store policies, product catalogue), and a
+<a class="term" href="glossary.html#synthesizer-agent">synthesizer</a> combines their reports into one judgment.</li>
+</ul>
+
+<p>The real run below works well for the first and fails instructively for the second — and the failure teaches the
+most important design rule of multi-agent RAG.</p>
+
+<h2>Plain RAG in one picture</h2>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Plain RAG: documents are embedded into a vector store once; each question is embedded, the closest chunks are retrieved and given to the LLM">
+  <text x="380" y="22" class="title" text-anchor="middle">Plain RAG: retrieve once, then answer</text>
+  <text x="20" y="54" class="small">once, at start-up</text>
+  <rect x="20" y="62" width="130" height="46" rx="8" class="box2"/>
+  <text x="85" y="90" text-anchor="middle" class="label">Documents</text>
+  <rect x="200" y="62" width="130" height="46" rx="8" class="box-info"/>
+  <text x="265" y="82" text-anchor="middle" class="label">Embed</text>
+  <text x="265" y="99" text-anchor="middle" class="small">nomic-embed-text</text>
+  <rect x="380" y="62" width="150" height="46" rx="8" class="box"/>
+  <text x="455" y="82" text-anchor="middle" class="label">Vector store</text>
+  <text x="455" y="99" text-anchor="middle" class="small">ChromaDB</text>
+  <text x="20" y="150" class="small">every question</text>
+  <rect x="20" y="158" width="130" height="46" rx="8" class="box2"/>
+  <text x="85" y="186" text-anchor="middle" class="label">Question</text>
+  <rect x="200" y="158" width="130" height="46" rx="8" class="box-info"/>
+  <text x="265" y="186" text-anchor="middle" class="label">Embed</text>
+  <rect x="380" y="158" width="150" height="46" rx="8" class="box"/>
+  <text x="455" y="178" text-anchor="middle" class="label">Top-k closest</text>
+  <text x="455" y="195" text-anchor="middle" class="small">k = 2 chunks</text>
+  <rect x="580" y="158" width="160" height="46" rx="8" class="box-solid"/>
+  <text x="660" y="178" text-anchor="middle" class="on-solid">LLM answers</text>
+  <text x="660" y="195" text-anchor="middle" class="on-solid small">from the chunks</text>
+  <path class="arrow" d="M 150,85 H 198"/>
+  <path class="arrow" d="M 330,85 H 378"/>
+  <path class="arrow" d="M 150,181 H 198"/>
+  <path class="arrow" d="M 330,181 H 378"/>
+  <path class="arrow" d="M 455,108 V 156"/>
+  <path class="arrow" d="M 530,181 H 578"/>
+  <text x="380" y="236" text-anchor="middle" class="bad">No check: if the top-k chunks are wrong, the answer is wrong.</text>
+</svg>
+<figcaption>Plain RAG is a fixed pipeline. <strong>Agentic RAG inserts a decision between "retrieve" and
+"answer".</strong></figcaption>
+</figure>
+
+<details class="primer">
+<summary>New to this? Embeddings, cosine similarity and vector stores</summary>
+<ul>
+<li>An <a class="term" href="glossary.html#embedding">embedding</a> is a list of numbers (here 768 of them, from the
+<code>nomic-embed-text</code> model) that represents what a piece of text <em>means</em>. Texts with similar meaning
+get similar lists, even with different words: "send them back" lands near "return".</li>
+<li><a class="term" href="glossary.html#cosine-similarity">Cosine similarity</a> compares two embeddings by the
+<em>angle</em> between them: 1 means same direction (same meaning), 0 means unrelated. The formula is the dot product
+divided by both lengths — you can read it in <code>cosine()</code> in <code>llm.ts</code> below.</li>
+<li>A <a class="term" href="glossary.html#vector-database">vector store</a> keeps texts with their embeddings and quickly
+returns the <em>k</em> closest ones to a query embedding. <a class="term" href="glossary.html#chromadb">ChromaDB</a> is a
+popular open-source one that runs inside your Python process.</li>
+</ul>
+</details>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Cosine similarity: a small angle between vectors means similar meaning">
+  <text x="380" y="22" class="title" text-anchor="middle">Cosine similarity: meaning as direction</text>
+  <line x1="120" y1="220" x2="420" y2="220" class="line"/>
+  <line x1="120" y1="220" x2="120" y2="40" class="line"/>
+  <path class="arrow-accent" d="M 120,220 L 360,80"/>
+  <text x="366" y="76" class="accent">"return opened electronics"</text>
+  <path class="arrow-ok" d="M 120,220 L 380,110"/>
+  <text x="386" y="116" class="ok">"send my headphones back"</text>
+  <path class="arrow-bad" d="M 120,220 L 170,52"/>
+  <text x="176" y="50" class="bad">"warranty against defects"</text>
+  <text x="200" y="196" class="label">small angle</text>
+  <text x="200" y="212" class="small">cosine &#8776; 0.8 &#8594; similar</text>
+  <rect x="520" y="70" width="220" height="130" rx="8" class="box2"/>
+  <text x="630" y="96" text-anchor="middle" class="title">cos = (a &#183; b) / (|a| |b|)</text>
+  <text x="540" y="124" class="small">1.0 &#8594; same direction</text>
+  <text x="540" y="146" class="small">0.0 &#8594; unrelated</text>
+  <text x="540" y="168" class="small">only the angle counts,</text>
+  <text x="540" y="186" class="small">not the length of the text</text>
+</svg>
+<figcaption>Drawn in 2 dimensions; real embeddings have 768. The numbers are illustrative. <strong>Retrieval returns
+the documents whose arrows point most nearly the same way as the question's.</strong></figcaption>
+</figure>
+
+<h2>1. Two sources in ChromaDB</h2>
+
+<p>The demo has two small knowledge sources: five <strong>store policy</strong> sentences and four <strong>product
+catalogue</strong> sentences. Each goes into its own Chroma collection, so a specialist agent can later search only
+its own source. We compute the embeddings ourselves with <code>nomic-embed-text</code> on Ollama and hand them to
+Chroma.</p>
+
+<div class="code-tabs"><pre data-file="week7-py/src/agentic_rag.py" data-lang="py" data-tag="lines 1–41" data-start="1"><code>"""Topic 4: agentic RAG (grade, rewrite the query, retry) and multi-agent RAG
+(specialist retriever agents + a synthesizer), with ChromaDB and local embeddings.
+
+Run:  uv run python src/agentic_rag.py
+"""
+import chromadb
+
+from llm import ask, ask_json, embed
+
+POLICY_DOCS = [
+    "Returns: customers may return any item within 30 days of delivery for a full refund.",
+    "Opened electronics can be returned within 14 days, minus a 10% restocking fee.",
+    "Refunds are paid to the original payment method within 5 business days.",
+    "Furniture over 25 kg is collected from the customer's home for a 40 euro fee.",
+    "Warranty: all products carry a 2-year manufacturer warranty against defects.",
+]
+PRODUCT_DOCS = [
+    "The Aero laptop weighs 1.2 kg, has 16 GB RAM and a 14-inch screen. Price 1200 euros.",
+    "The Studio headphones offer noise cancelling and 30 hours of battery. Price 150 euros.",
+    "The Oak desk weighs 32 kg and measures 140 x 70 cm. Price 300 euros.",
+    "The Flex chair weighs 12 kg, has adjustable arms and lumbar support. Price 120 euros.",
+]
+
+db = chromadb.EphemeralClient()  # in memory; use PersistentClient(path=...) to keep it
+
+
+def make_collection(name: str, docs: list[str]):
+    # embedding_function=None: we pass our own vectors (nomic-embed-text via Ollama).
+    collection = db.get_or_create_collection(name, embedding_function=None)
+    collection.add(ids=[f"{name}-{i}" for i in range(len(docs))],
+                   documents=docs, embeddings=embed(docs))
+    return collection
+
+
+policies = make_collection("policies", POLICY_DOCS)
+products = make_collection("products", PRODUCT_DOCS)
+
+
+def retrieve(collection, query: str, k: int = 2) -&gt; list[str]:
+    result = collection.query(query_embeddings=embed([query]), n_results=k)
+    return result["documents"][0]</code></pre><pre data-file="week7-ts/src/agenticRag.ts" data-lang="ts" data-tag="lines 1–37" data-start="1"><code>// Topic 4: agentic RAG (grade, rewrite the query, retry) and multi-agent RAG
+// (specialist retriever agents + a synthesizer). Python uses ChromaDB; here a tiny
+// in-memory vector store does the same job so the script needs no database server.
+// Run: npm run rag
+import { ask, askJson, cosine, embed } from "./llm.js";
+
+const POLICY_DOCS = [
+  "Returns: customers may return any item within 30 days of delivery for a full refund.",
+  "Opened electronics can be returned within 14 days, minus a 10% restocking fee.",
+  "Refunds are paid to the original payment method within 5 business days.",
+  "Furniture over 25 kg is collected from the customer's home for a 40 euro fee.",
+  "Warranty: all products carry a 2-year manufacturer warranty against defects.",
+];
+const PRODUCT_DOCS = [
+  "The Aero laptop weighs 1.2 kg, has 16 GB RAM and a 14-inch screen. Price 1200 euros.",
+  "The Studio headphones offer noise cancelling and 30 hours of battery. Price 150 euros.",
+  "The Oak desk weighs 32 kg and measures 140 x 70 cm. Price 300 euros.",
+  "The Flex chair weighs 12 kg, has adjustable arms and lumbar support. Price 120 euros.",
+];
+
+type Collection = { docs: string[]; vectors: number[][] };
+
+async function makeCollection(docs: string[]): Promise&lt;Collection&gt; {
+  return { docs, vectors: await embed(docs) };
+}
+
+async function retrieve(c: Collection, query: string, k = 2): Promise&lt;string[]&gt; {
+  const [q] = await embed([query]);
+  return c.docs
+    .map((doc, i) =&gt; ({ doc, score: cosine(q, c.vectors[i]) }))
+    .sort((a, b) =&gt; b.score - a.score)
+    .slice(0, k)
+    .map((x) =&gt; x.doc);
+}
+
+const policies = await makeCollection(POLICY_DOCS);
+const products = await makeCollection(PRODUCT_DOCS);</code></pre></div>
+
+<h4>Line by line</h4>
+<p>Line numbers follow the <strong>Python</strong> block.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>8</td><td><code>from llm import ask, ask_json, embed</code></td><td>Three helpers from <code>llm.py</code> (shown at the bottom): plain text reply, JSON-mode reply, and embeddings.</td></tr>
+<tr><td>10-22</td><td><code>POLICY_DOCS = [...]</code> / <code>PRODUCT_DOCS = [...]</code></td><td>Tiny on purpose, so you can check every answer by hand. Note the two facts that must be combined later: furniture over 25 kg costs 40 euros to collect, and the Oak desk weighs 32 kg.</td></tr>
+<tr><td>24</td><td><code>db = chromadb.EphemeralClient()</code></td><td>An in-memory Chroma database: fast, nothing written to disk, gone when the script ends. <code>chromadb.PersistentClient(path="chroma")</code> would keep it in a folder between runs.</td></tr>
+<tr><td>29</td><td><code>db.get_or_create_collection(name, embedding_function=None)</code></td><td>A collection is like a table of documents. <code>embedding_function=None</code> tells Chroma not to download and run its own default embedding model — we supply vectors ourselves, so the same local model embeds documents and questions.</td></tr>
+<tr><td>30-31</td><td><code>collection.add(ids=..., documents=docs, embeddings=embed(docs))</code></td><td>Each document needs a unique id. One <code>embed()</code> call turns all documents into vectors in a single request.</td></tr>
+<tr><td>39-41</td><td><code>collection.query(query_embeddings=embed([query]), n_results=k)</code></td><td>Embed the query, ask Chroma for the <code>k</code> nearest documents. Chroma returns lists per query (you can send several), hence <code>["documents"][0]</code>.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 210" role="img" aria-label="EphemeralClient keeps vectors in memory; PersistentClient saves them in a folder">
+  <text x="380" y="22" class="title" text-anchor="middle">Chroma clients: in memory or on disk</text>
+  <rect x="30" y="44" width="330" height="140" rx="10" class="box"/>
+  <text x="195" y="70" text-anchor="middle" class="title">EphemeralClient() &#8212; used here</text>
+  <text x="50" y="98" class="small">lives in RAM, inside the Python process</text>
+  <text x="50" y="120" class="small">rebuilt (re-embedded) on every run</text>
+  <text x="50" y="142" class="small">perfect for demos and tests</text>
+  <text x="50" y="166" class="ok">9 documents &#8594; a fraction of a second</text>
+  <rect x="400" y="44" width="330" height="140" rx="10" class="box-info"/>
+  <text x="565" y="70" text-anchor="middle" class="title">PersistentClient(path="chroma")</text>
+  <text x="420" y="98" class="small">saved in a folder on disk</text>
+  <text x="420" y="120" class="small">embed once, reuse across runs</text>
+  <text x="420" y="142" class="small">what you want for thousands of documents</text>
+  <text x="420" y="166" class="accent">same .add() / .query() API</text>
+</svg>
+<figcaption>Switching is a one-line change. <strong>Embedding is the slow, costly part</strong>, so persist it once
+the document set grows.</figcaption>
+</figure>
+
+<h2>2. The agent's two new skills: grade and rewrite</h2>
+
+<p>Agentic RAG needs two small model calls that plain RAG does not have.</p>
+<ul>
+<li><strong>Grade</strong> (<a class="term" href="glossary.html#relevance-grading">relevance grading</a>): show the model
+the question and the retrieved text and ask "does this contain the facts needed?" This is
+<a class="term" href="glossary.html#llm-as-judge">LLM-as-a-judge</a> applied to retrieval. The reply comes back in
+<a class="term" href="glossary.html#json-mode">JSON mode</a>, so code can read <code>relevant</code> as a true/false
+value instead of parsing prose.</li>
+<li><strong>Rewrite</strong> (<a class="term" href="glossary.html#query-rewriting">query rewriting</a>): if the grade is
+"no", ask the model to rephrase the search in the words a policy document would use. Customers say "send it back";
+documents say "returns" and "restocking fee".</li>
+</ul>
+
+<div class="code-tabs"><pre data-file="week7-py/src/agentic_rag.py" data-lang="py" data-tag="lines 44–62" data-start="44"><code># ---------------------------------------------------------------- agentic RAG
+def grade(question: str, chunks: list[str]) -&gt; bool:
+    """Ask the model: do these chunks actually contain the answer?"""
+    verdict = ask_json(
+        f"Question: {question}\nRetrieved text:\n" + "\n".join(chunks)
+        + '\nDoes the retrieved text contain the facts needed to answer? '
+          'Reply as JSON: {"relevant": true or false, "reason": "..."}'
+    )
+    print(f"    grade: {verdict}")
+    return bool(verdict.get("relevant"))
+
+
+def rewrite(question: str, chunks: list[str]) -&gt; str:
+    return ask(
+        f"This search query did not find the answer: {question}\n"
+        f"It found only: {chunks}\n"
+        "Rewrite it as a short search query using the words a store policy document "
+        "would use. Reply with the new query only."
+    ).strip().strip('"')</code></pre><pre data-file="week7-ts/src/agenticRag.ts" data-lang="ts" data-tag="lines 39–55" data-start="39"><code>// ---------------------------------------------------------------- agentic RAG
+async function grade(question: string, chunks: string[]): Promise&lt;boolean&gt; {
+  const verdict = await askJson&lt;{ relevant?: boolean; reason?: string }&gt;(
+    `Question: ${question}\nRetrieved text:\n${chunks.join("\n")}\n` +
+      'Does the retrieved text contain the facts needed to answer? Reply as JSON: {"relevant": true or false, "reason": "..."}',
+  );
+  console.log("    grade:", JSON.stringify(verdict));
+  return Boolean(verdict.relevant);
+}
+
+async function rewrite(question: string, chunks: string[]): Promise&lt;string&gt; {
+  const q = await ask(
+    `This search query did not find the answer: ${question}\nIt found only: ${JSON.stringify(chunks)}\n` +
+      "Rewrite it as a short search query using the words a store policy document would use. Reply with the new query only.",
+  );
+  return q.trim().replace(/^"|"$/g, "");
+}</code></pre></div>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>47-51</td><td><code>verdict = ask_json(f"Question: ...Retrieved text:...Reply as JSON: {"relevant": true or false, "reason": "..."}")</code></td><td>The judge prompt. Asking for a <code>reason</code> as well as the verdict makes the model explain itself — it tends to judge more carefully, and the reason is printed so you can audit it.</td></tr>
+<tr><td>53</td><td><code>return bool(verdict.get("relevant"))</code></td><td><code>.get</code> instead of <code>["relevant"]</code>: if the model forgets the key, we treat it as "not relevant" instead of crashing.</td></tr>
+<tr><td>56-62</td><td><code>def rewrite(question, chunks): ...</code></td><td>The model sees the failed query <em>and</em> what it found, so it can steer away from it. <code>.strip().strip('"')</code> removes the quotes small models like to add.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 240" role="img" aria-label="The grader receives question and chunks and returns JSON with relevant and reason">
+  <text x="380" y="22" class="title" text-anchor="middle">Grading = a small LLM-as-a-judge call in JSON mode</text>
+  <rect x="20" y="50" width="250" height="150" rx="8" class="box2"/>
+  <text x="145" y="74" text-anchor="middle" class="title">Input</text>
+  <text x="36" y="100" class="small">Question: I opened my headphones...</text>
+  <text x="36" y="124" class="small">Retrieved text:</text>
+  <text x="36" y="144" class="small">- Opened electronics ... 14 days ...</text>
+  <text x="36" y="164" class="small">- Returns: ... within 30 days ...</text>
+  <text x="36" y="186" class="small">Does it contain the facts? JSON please.</text>
+  <rect x="320" y="96" width="120" height="58" rx="8" class="box-solid"/>
+  <text x="380" y="121" text-anchor="middle" class="on-solid">LLM judge</text>
+  <text x="380" y="139" text-anchor="middle" class="on-solid small">JSON mode</text>
+  <rect x="490" y="50" width="250" height="150" rx="8" class="box-ok"/>
+  <text x="615" y="74" text-anchor="middle" class="title">Output (real run)</text>
+  <text x="506" y="104" class="mono">{"relevant": true,</text>
+  <text x="506" y="124" class="mono"> "reason": "The retrieved</text>
+  <text x="506" y="144" class="mono">  text provides specific</text>
+  <text x="506" y="164" class="mono">  timeframes for returns..."}</text>
+  <text x="506" y="188" class="small">code reads verdict["relevant"]</text>
+  <path class="arrow" d="M 270,125 H 318"/>
+  <path class="arrow" d="M 440,125 H 488"/>
+</svg>
+<figcaption>JSON mode turns the judge's opinion into a value your code can branch on.
+<strong>The reason field is your audit trail</strong> when a grade looks wrong.</figcaption>
+</figure>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 200" role="img" aria-label="Query rewriting turns customer words into document words">
+  <text x="380" y="22" class="title" text-anchor="middle">Query rewriting: from the customer's words to the document's words</text>
+  <rect x="20" y="56" width="290" height="96" rx="8" class="box-bad"/>
+  <text x="165" y="80" text-anchor="middle" class="bad">Before (missed)</text>
+  <text x="36" y="108" class="small">"my stuff came broken, can I get</text>
+  <text x="36" y="126" class="small">my money back?"</text>
+  <rect x="340" y="80" width="90" height="46" rx="8" class="box-solid"/>
+  <text x="385" y="108" text-anchor="middle" class="on-solid">rewrite</text>
+  <rect x="460" y="56" width="280" height="96" rx="8" class="box-ok"/>
+  <text x="600" y="80" text-anchor="middle" class="ok">After (closer to the policy text)</text>
+  <text x="476" y="108" class="small">"refund policy defective item</text>
+  <text x="476" y="126" class="small">warranty"</text>
+  <path class="arrow" d="M 310,104 H 338"/>
+  <path class="arrow" d="M 430,104 H 458"/>
+  <text x="380" y="186" text-anchor="middle" class="small">Illustrative example &#8212; in this page's real run the first search already succeeded.</text>
+</svg>
+<figcaption>The rewrite does not change the <em>question</em> the final answer must address — only the
+<strong>search query</strong>. The grader always grades against the original question.</figcaption>
+</figure>
+
+<h2>3. The agentic RAG loop</h2>
+
+<p>Now the two skills go into a loop: retrieve, grade, and either answer or rewrite and retry. After three tries the
+agent stops and says it could not find the answer — far better than inventing one.</p>
+
+<div class="code-tabs"><pre data-file="week7-py/src/agentic_rag.py" data-lang="py" data-tag="lines 65–74" data-start="65"><code>def agentic_rag(question: str, max_tries: int = 3) -&gt; str:
+    query = question
+    for attempt in range(1, max_tries + 1):
+        chunks = retrieve(policies, query)
+        print(f"  try {attempt} query={query!r}\n    got: {chunks}")
+        if grade(question, chunks):
+            return ask(f"Answer using only this text:\n{chunks}\n\nQuestion: {question}")
+        if attempt &lt; max_tries:
+            query = rewrite(query, chunks)  # reflect, reformulate, retry
+    return "I could not find this in the documents."</code></pre><pre data-file="week7-ts/src/agenticRag.ts" data-lang="ts" data-tag="lines 57–68" data-start="57"><code>async function agenticRag(question: string, maxTries = 3): Promise&lt;string&gt; {
+  let query = question;
+  for (let attempt = 1; attempt &lt;= maxTries; attempt++) {
+    const chunks = await retrieve(policies, query);
+    console.log(`  try ${attempt} query=${JSON.stringify(query)}\n    got: ${JSON.stringify(chunks)}`);
+    if (await grade(question, chunks)) {
+      return ask(`Answer using only this text:\n${JSON.stringify(chunks)}\n\nQuestion: ${question}`);
+    }
+    if (attempt &lt; maxTries) query = await rewrite(query, chunks); // reflect, reformulate, retry
+  }
+  return "I could not find this in the documents.";
+}</code></pre></div>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>66</td><td><code>query = question</code></td><td>The first search uses the customer's own words.</td></tr>
+<tr><td>68</td><td><code>chunks = retrieve(policies, query)</code></td><td>Search the policy collection with the <em>current</em> query (which may be a rewrite).</td></tr>
+<tr><td>70-71</td><td><code>if grade(question, chunks): return ask(f"Answer using only this text:...")</code></td><td>Grade against the <em>original</em> question. If relevant, answer — and "using only this text" keeps the model inside the retrieved facts.</td></tr>
+<tr><td>72-73</td><td><code>if attempt &lt; max_tries: query = rewrite(query, chunks)</code></td><td>Not relevant: reflect on what was found, write a better query, go round again. The <code>if</code> skips the rewrite after the last try &#8212; a rewrite nobody would use is a wasted model call.</td></tr>
+<tr><td>74</td><td><code>return "I could not find this in the documents."</code></td><td>The honest exit after <code>max_tries</code>. Saying "I don't know" is a feature.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Agentic RAG loop: retrieve, grade, answer if relevant, otherwise rewrite and retry up to three times, then give up">
+  <text x="380" y="22" class="title" text-anchor="middle">Agentic RAG: retrieve &#8594; grade &#8594; answer or rewrite and retry</text>
+  <rect x="20" y="96" width="110" height="50" rx="8" class="box2"/>
+  <text x="75" y="126" text-anchor="middle" class="label">Question</text>
+  <rect x="170" y="96" width="120" height="50" rx="8" class="box"/>
+  <text x="230" y="118" text-anchor="middle" class="label">Retrieve</text>
+  <text x="230" y="135" text-anchor="middle" class="small">top-2 policies</text>
+  <rect x="330" y="96" width="120" height="50" rx="8" class="box-warn"/>
+  <text x="390" y="118" text-anchor="middle" class="label">Grade</text>
+  <text x="390" y="135" text-anchor="middle" class="small">relevant?</text>
+  <rect x="510" y="40" width="220" height="50" rx="8" class="box-ok"/>
+  <text x="620" y="62" text-anchor="middle" class="label">Answer from the chunks</text>
+  <text x="620" y="79" text-anchor="middle" class="small">"using only this text"</text>
+  <rect x="510" y="150" width="220" height="50" rx="8" class="box-info"/>
+  <text x="620" y="172" text-anchor="middle" class="label">Rewrite the query</text>
+  <text x="620" y="189" text-anchor="middle" class="small">try count &lt; 3</text>
+  <rect x="510" y="214" width="220" height="38" rx="8" class="box-bad"/>
+  <text x="620" y="238" text-anchor="middle" class="label">3 misses &#8594; "I could not find this"</text>
+  <path class="arrow" d="M 130,121 H 168"/>
+  <path class="arrow" d="M 290,121 H 328"/>
+  <path class="arrow-ok" d="M 450,110 L 508,70"/>
+  <text x="470" y="84" class="ok">yes</text>
+  <path class="arrow-bad" d="M 450,132 L 508,170"/>
+  <text x="470" y="166" class="bad">no</text>
+  <path class="arrow-accent" d="M 510,180 C 300,200 230,190 230,148"/>
+  <text x="330" y="208" class="accent">retry with the new query</text>
+</svg>
+<figcaption>This is the evaluator-optimizer pattern from Week 1 applied to search: <strong>a generator (retrieval)
+and a critic (the grader) in a loop</strong>, with a hard stop.</figcaption>
+</figure>
+
+<h2>4. Multi-agent RAG: specialists plus a synthesizer</h2>
+
+<p>Some questions need facts from <strong>several sources</strong>. "Will I pay a collection fee for the Oak desk?"
+needs the policy (furniture over 25 kg costs 40 euros to collect) <em>and</em> the product catalogue (the desk weighs
+32 kg). One search over a mixed pile might return only one of the two facts. Multi-agent RAG gives each source its own
+specialist agent and lets a synthesizer combine their reports and make the judgment.</p>
+
+<p>Each specialist gets a <strong>focus brief</strong>: a one-line job description saying which facts it must report.
+This is the second version of the code. The first version gave both specialists the same vague task ("write the
+facts relevant to the question; if nothing is relevant, say so"). The run section below shows what that did, and what
+the briefs fixed and did not fix.</p>
+
+<div class="code-tabs"><pre data-file="week7-py/src/agentic_rag.py" data-lang="py" data-tag="lines 77–102" data-start="77"><code># ---------------------------------------------------------------- multi-agent RAG
+def retriever_agent(name: str, focus: str, collection, question: str) -&gt; str:
+    """A specialist: searches only its own source and reports what it found."""
+    chunks = retrieve(collection, question, k=2)
+    report = ask(
+        f"You are the {name} specialist. Your job: {focus}\n"
+        f"Using only these documents:\n{chunks}\n"
+        f"Report every fact from them that touches this question, with exact numbers: {question}"
+    )
+    print(f"  [{name} agent] {report.strip()[:220]}")
+    return report
+
+
+def multi_agent_rag(question: str) -&gt; str:
+    reports = {
+        "policy": retriever_agent("store policy", "report the return rules, time limits and fees.",
+                                  policies, question),
+        "product": retriever_agent("product catalogue", "report the product's specifications "
+                                   "(weight, size, price), even if they seem unrelated.", products, question),
+    }
+    return ask(
+        "You are the synthesizer. Combine the specialists' reports into one decision. "
+        "Apply each policy rule to the product facts (for example compare weights to limits).\n"
+        + "\n".join(f"{k} report: {v}" for k, v in reports.items())
+        + f"\n\nQuestion: {question}\nGive the decision and the reasons in 2-3 sentences."
+    )</code></pre><pre data-file="week7-ts/src/agenticRag.ts" data-lang="ts" data-tag="lines 70–94" data-start="70"><code>// ---------------------------------------------------------------- multi-agent RAG
+async function retrieverAgent(name: string, focus: string, c: Collection, question: string): Promise&lt;string&gt; {
+  const chunks = await retrieve(c, question, 2);
+  const report = await ask(
+    `You are the ${name} specialist. Your job: ${focus}\n` +
+      `Using only these documents:\n${JSON.stringify(chunks)}\n` +
+      `Report every fact from them that touches this question, with exact numbers: ${question}`,
+  );
+  console.log(`  [${name} agent] ${report.trim().slice(0, 220)}`);
+  return report;
+}
+
+async function multiAgentRag(question: string): Promise&lt;string&gt; {
+  // The two specialists work in parallel.
+  const [policy, product] = await Promise.all([
+    retrieverAgent("store policy", "report the return rules, time limits and fees.", policies, question),
+    retrieverAgent("product catalogue", "report the product's specifications (weight, size, price), even if they seem unrelated.", products, question),
+  ]);
+  return ask(
+    "You are the synthesizer. Combine the specialists' reports into one decision. " +
+      "Apply each policy rule to the product facts (for example compare weights to limits).\n" +
+      `policy report: ${policy}\nproduct report: ${product}\n\n` +
+      `Question: ${question}\nGive the decision and the reasons in 2-3 sentences.`,
+  );
+}</code></pre></div>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>78-80</td><td><code>def retriever_agent(name, focus, collection, question): chunks = retrieve(collection, question, k=2)</code></td><td>A specialist searches <em>only</em> its own collection, top 2 chunks. Smaller, focused sources mean cleaner retrieval &#8212; but <code>k=2</code> also means a third relevant chunk is never seen.</td></tr>
+<tr><td>81-85</td><td><code>ask(f"You are the {name} specialist. Your job: {focus}\n...Report every fact from them that touches this question, with exact numbers: {question}")</code></td><td>The brief says <em>what to report</em>, and "every fact &#8230; with exact numbers" stops the specialist from deciding a number is irrelevant. It reports facts; judging is the synthesizer's job.</td></tr>
+<tr><td>86</td><td><code>print(f"  [{name} agent] {report.strip()[:220]}")</code></td><td>Prints only the first 220 characters of each report, which is why the reports in the output are cut off. The synthesizer receives the full text.</td></tr>
+<tr><td>91-96</td><td><code>"policy": retriever_agent("store policy", "report the return rules, time limits and fees.", ...)</code> / <code>"product": retriever_agent("product catalogue", "report the product's specifications (weight, size, price), even if they seem unrelated.", ...)</code></td><td>One brief per source. "Even if they seem unrelated" aims at exactly the v1 failure: the product agent thought a weight had nothing to do with a fee. Python runs the two one after the other; TypeScript runs them in parallel with <code>Promise.all</code>.</td></tr>
+<tr><td>97-102</td><td><code>ask("You are the synthesizer. ... Apply each policy rule to the product facts (for example compare weights to limits)..."</code></td><td>The synthesizer is told to <em>do</em> the cross-source reasoning, not just summarise. It still never sees the documents &#8212; only the reports.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Multi-agent RAG: a question fans out to a policy specialist and a product specialist, each with its own collection, and a synthesizer combines their reports">
+  <text x="380" y="22" class="title" text-anchor="middle">Multi-agent RAG: fan out to specialists, fan in to a synthesizer</text>
+  <rect x="20" y="104" width="120" height="50" rx="8" class="box2"/>
+  <text x="80" y="126" text-anchor="middle" class="label">Question</text>
+  <text x="80" y="143" text-anchor="middle" class="small">Oak desk fee?</text>
+  <rect x="200" y="44" width="170" height="56" rx="8" class="box-info"/>
+  <text x="285" y="68" text-anchor="middle" class="label">Policy specialist</text>
+  <text x="285" y="86" text-anchor="middle" class="small">searches policies only</text>
+  <rect x="200" y="158" width="170" height="56" rx="8" class="box-info"/>
+  <text x="285" y="182" text-anchor="middle" class="label">Product specialist</text>
+  <text x="285" y="200" text-anchor="middle" class="small">searches catalogue only</text>
+  <rect x="410" y="52" width="110" height="40" rx="8" class="box"/>
+  <text x="465" y="77" text-anchor="middle" class="small">policies (5)</text>
+  <rect x="410" y="166" width="110" height="40" rx="8" class="box"/>
+  <text x="465" y="191" text-anchor="middle" class="small">products (4)</text>
+  <rect x="570" y="100" width="170" height="58" rx="8" class="box-solid"/>
+  <text x="655" y="124" text-anchor="middle" class="on-solid">Synthesizer</text>
+  <text x="655" y="142" text-anchor="middle" class="on-solid small">one decision + reasons</text>
+  <path class="arrow" d="M 140,120 L 198,76"/>
+  <path class="arrow" d="M 140,138 L 198,182"/>
+  <path class="line dashed" d="M 370,72 H 410"/>
+  <path class="line dashed" d="M 370,186 H 410"/>
+  <path class="arrow" d="M 370,92 C 470,110 520,118 568,122"/>
+  <path class="arrow" d="M 370,166 C 470,150 520,140 568,136"/>
+  <text x="470" y="245" text-anchor="middle" class="small">dashed = each specialist's own collection &#183; arrows = reports</text>
+</svg>
+<figcaption>Each specialist is small and focused; the synthesizer does the reasoning across sources.
+<strong>The quality of the decision depends on what the reports contain</strong> — keep that in mind for the run.</figcaption>
+</figure>
+
+<h2>5. Run both</h2>
+
+<div class="code-tabs"><pre data-file="week7-py/src/agentic_rag.py" data-lang="py" data-tag="lines 105–114" data-start="105"><code>if __name__ == "__main__":
+    print("########## Agentic RAG ##########")
+    q = "I opened my headphones last week and don't like them. Can I send them back, and what does it cost?"
+    print("Q:", q)
+    print("A:", agentic_rag(q))
+
+    print("\n########## Multi-agent RAG ##########")
+    q = "I want to return the Oak desk I bought 10 days ago. Will I pay a collection fee?"
+    print("Q:", q)
+    print("A:", multi_agent_rag(q))</code></pre><pre data-file="week7-ts/src/agenticRag.ts" data-lang="ts" data-tag="lines 96–104" data-start="96"><code>console.log("########## Agentic RAG ##########");
+let q = "I opened my headphones last week and don't like them. Can I send them back, and what does it cost?";
+console.log("Q:", q);
+console.log("A:", await agenticRag(q));
+
+console.log("\n########## Multi-agent RAG ##########");
+q = "I want to return the Oak desk I bought 10 days ago. Will I pay a collection fee?";
+console.log("Q:", q);
+console.log("A:", await multiAgentRag(q));</code></pre></div>
+
+<h2>The real run</h2>
+
+<p>The script was run twice with <code>llama3.2</code> and <code>nomic-embed-text</code> on Ollama; both outputs are
+unedited. <strong>v1</strong> used the first version of the specialists (one vague task for both, no focus brief, and a
+synthesizer only told to "combine the reports"). <strong>v2</strong> is the code shown on this page. The agentic-RAG half
+is the same in both runs.</p>
+
+<h4>v1: vague brief &#8212; the product agent dropped the 32 kg (about 3 min 10 s)</h4>
+<pre data-file="output" data-lang="text"><code>########## Agentic RAG ##########
+Q: I opened my headphones last week and don't like them. Can I send them back, and what does it cost?
+  try 1 query="I opened my headphones last week and don't like them. Can I send them back, and what does it cost?"
+    got: ['Opened electronics can be returned within 14 days, minus a 10% restocking fee.', 'Returns: customers may return any item within 30 days of delivery for a full refund.']
+    grade: {'relevant': True, 'reason': "The retrieved text provides specific timeframes for returns (14 days minus 10% restocking fee and 30 days for full refund) and mentions the possibility of returning opened electronics, which addresses the user's concern about sending back headphones."}
+A: You can return your headphones within 14 days of opening them, but you'll need to pay a 10% restocking fee.
+
+########## Multi-agent RAG ##########
+Q: I want to return the Oak desk I bought 10 days ago. Will I pay a collection fee?
+  [store policy agent] Based on the provided documents, the relevant fact is:
+
+"Furniture over 25 kg is collected from the customer's home for a 40 euro fee."
+
+Since the Oak desk is likely to be over 25 kg (assuming it's a standard desk), you 
+  [product catalogue agent] There is no information in the provided documents about the return policy, collection fees, or any other relevant details related to returning the Oak desk.
+A: Decision: You will not be charged a collection fee for returning the Oak desk.
+
+Reasons: The policy report does not provide information on the return policy, and since you are returning the desk, it is likely that the collection fee will not be applicable. Additionally, the product report does not mention any collection fees for returns, further supporting this decision.</code></pre>
+
+<h4>v2: focused briefs (about 1 min 25 s)</h4>
+<pre data-file="output" data-lang="text"><code>########## Agentic RAG ##########
+Q: I opened my headphones last week and don't like them. Can I send them back, and what does it cost?
+  try 1 query="I opened my headphones last week and don't like them. Can I send them back, and what does it cost?"
+    got: ['Opened electronics can be returned within 14 days, minus a 10% restocking fee.', 'Returns: customers may return any item within 30 days of delivery for a full refund.']
+    grade: {'relevant': True, 'reason': "The retrieved text provides specific timeframes for returns (14 days minus 10% restocking fee and 30 days for full refund) and mentions the possibility of returning opened electronics, which addresses the user's concern about sending back headphones."}
+A: You can return your headphones within 14 days of opening them, but you'll need to pay a 10% restocking fee.
+
+########## Multi-agent RAG ##########
+Q: I want to return the Oak desk I bought 10 days ago. Will I pay a collection fee?
+  [store policy agent] Based on the provided documents, here are the facts related to returning the Oak desk:
+
+* The Oak desk was purchased 10 days ago, which is within the 30-day return window.
+* There is no mention of a collection fee for re
+  [product catalogue agent] Based on the provided documents, I can report the following facts that might be relevant to your question:
+
+* The Oak desk weighs 32 kg.
+* The Oak desk measures 140 x 70 cm.
+* The Oak desk costs 300 euros.
+
+As for the co
+A: Decision: You will not be charged a collection fee for returning the Oak desk.
+
+Reasons: The Oak desk was purchased within the 30-day return window, and there is no indication that it weighs over 25 kg, so the policy rule about collection fees for furniture over 25 kg does not apply.</code></pre>
+
+<h3>Agentic RAG: right answer, first try</h3>
+
+<p>In both runs the first search already found the two right policies, the grader said <code>relevant: true</code> with a sensible
+reason, and the answer is correct: opened electronics, within 14 days, 10% restocking fee. Notice what did
+<strong>not</strong> happen: no rewrite and no retry. That is normal — a good first search makes the loop cost just
+one extra model call (the grade). The rewrite path only runs when the grader says no, so this run does not exercise
+it.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 220" role="img" aria-label="Real trace of the agentic RAG run: one retrieval, a positive grade and an answer">
+  <text x="380" y="22" class="title" text-anchor="middle">What the agentic loop actually did (real run)</text>
+  <rect x="20" y="70" width="150" height="60" rx="8" class="box"/>
+  <text x="95" y="94" text-anchor="middle" class="label">try 1: retrieve</text>
+  <text x="95" y="112" text-anchor="middle" class="small">customer's own words</text>
+  <rect x="210" y="70" width="150" height="60" rx="8" class="box-ok"/>
+  <text x="285" y="94" text-anchor="middle" class="label">grade: relevant</text>
+  <text x="285" y="112" text-anchor="middle" class="small">14-day + 30-day rules</text>
+  <rect x="400" y="70" width="150" height="60" rx="8" class="box-ok"/>
+  <text x="475" y="94" text-anchor="middle" class="label">answer</text>
+  <text x="475" y="112" text-anchor="middle" class="small">14 days, 10% fee</text>
+  <rect x="590" y="70" width="150" height="60" rx="8" class="box2"/>
+  <text x="665" y="94" text-anchor="middle" class="small">rewrite / retry</text>
+  <text x="665" y="112" text-anchor="middle" class="small">not needed</text>
+  <path class="arrow" d="M 170,100 H 208"/>
+  <path class="arrow" d="M 360,100 H 398"/>
+  <path class="line dashed" d="M 550,100 H 590"/>
+  <text x="380" y="176" text-anchor="middle" class="label">Cost: 2 embeddings + 2 chat calls (grade, answer)</text>
+  <text x="380" y="198" text-anchor="middle" class="small">plain RAG would have used 1 chat call &#8212; the grade is the price of the safety check</text>
+</svg>
+<figcaption>Agentic RAG costs little when retrieval is good and protects you when it is not.</figcaption>
+</figure>
+
+<h3>Multi-agent RAG, v1: a wrong decision &#8212; and why</h3>
+
+<p>The correct answer is: <strong>yes, a 40 euro collection fee</strong>, because the Oak desk weighs 32 kg (over the
+25 kg limit), and the return is within the 30-day window. In v1 the synthesizer said the opposite: "You will not be charged
+a collection fee." Follow the chain to see where it broke:</p>
+
+<ol>
+<li>The <strong>policy specialist</strong> found the right rule (furniture over 25 kg, 40 euro fee) but did not know the
+desk's weight, so it <em>guessed</em> ("likely to be over 25 kg, assuming it's a standard desk").</li>
+<li>The <strong>product specialist</strong> was asked (v1 prompt) for "facts relevant to" a question about returns and fees. Its
+documents are about weights and prices, so it decided nothing was relevant — and <strong>dropped the one fact that
+mattered: 32 kg</strong>.</li>
+<li>The <strong>synthesizer</strong> saw a hedged policy report and a "no information" product report, and reasoned
+its way to "no fee". It never saw the documents, so it could not catch the mistake.</li>
+</ol>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Expected chain of facts versus what happened: the product agent dropped the 32 kg fact">
+  <text x="380" y="22" class="title" text-anchor="middle">Where the v1 decision broke (real run)</text>
+  <text x="190" y="50" text-anchor="middle" class="ok">Expected</text>
+  <rect x="30" y="62" width="320" height="34" rx="6" class="box-ok"/>
+  <text x="190" y="84" text-anchor="middle" class="small">policy: furniture &gt; 25 kg &#8594; 40 euro fee</text>
+  <rect x="30" y="104" width="320" height="34" rx="6" class="box-ok"/>
+  <text x="190" y="126" text-anchor="middle" class="small">product: Oak desk weighs 32 kg</text>
+  <rect x="30" y="160" width="320" height="44" rx="6" class="box-ok"/>
+  <text x="190" y="180" text-anchor="middle" class="label">32 &gt; 25 &#8594; YES, 40 euro fee</text>
+  <text x="190" y="196" text-anchor="middle" class="small">and 10 days is within 30 days</text>
+  <path class="arrow-ok" d="M 190,138 V 158"/>
+  <text x="570" y="50" text-anchor="middle" class="bad">What happened</text>
+  <rect x="410" y="62" width="320" height="34" rx="6" class="box-warn"/>
+  <text x="570" y="84" text-anchor="middle" class="small">policy: rule found, weight guessed</text>
+  <rect x="410" y="104" width="320" height="34" rx="6" class="box-bad"/>
+  <text x="570" y="126" text-anchor="middle" class="small">product: "no relevant information" (32 kg dropped)</text>
+  <rect x="410" y="160" width="320" height="44" rx="6" class="box-bad"/>
+  <text x="570" y="180" text-anchor="middle" class="label">"You will not be charged"</text>
+  <text x="570" y="196" text-anchor="middle" class="small">synthesizer never saw the documents</text>
+  <path class="arrow-bad" d="M 570,138 V 158"/>
+  <text x="380" y="240" text-anchor="middle" class="label">The lost fact was retrieved correctly &#8212; it was filtered out by a specialist's judgment.</text>
+  <text x="380" y="258" text-anchor="middle" class="small">Retrieval worked; the hand-off between agents failed.</text>
+</svg>
+<figcaption>A classic multi-agent failure: <strong>information lost at a hand-off</strong>. Each agent acted reasonably
+on its narrow view; nobody had the full picture.</figcaption>
+</figure>
+
+<h3>Multi-agent RAG, v2: focused briefs &#8212; still wrong, for a new reason</h3>
+
+<p>The fix for v1 was to brief each specialist: the product agent must report weight, size and price "even if they
+seem unrelated", every agent must report "every fact &#8230; with exact numbers", and the synthesizer must "compare weights
+to limits". v2 shows the brief worked where it could:</p>
+
+<ul>
+<li><strong>Fixed:</strong> the product specialist now reports "The Oak desk weighs 32 kg", plus size and price.</li>
+<li><strong>New failure:</strong> the policy specialist says "There is no mention of a collection fee". Its top-2 search
+for the customer's sentence returned other policy chunks; the "Furniture over 25 kg &#8230; 40 euro fee" chunk was not
+among its two, so no brief could make it report that rule.</li>
+<li><strong>And the synthesizer:</strong> it still answered "no fee", and even claimed "there is no indication that it
+weighs over 25 kg", although the product report said 32 kg. A 3-billion-parameter model failed the comparison it was
+explicitly told to make.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 290" role="img" aria-label="v1 versus v2: the brief fixed the product report, but the policy retrieval missed the fee rule and the synthesizer still decided wrongly">
+  <text x="380" y="22" class="title" text-anchor="middle">v1 vs v2: what the focused briefs changed (real runs)</text>
+  <text x="200" y="50" text-anchor="middle" class="title">v1: vague brief</text>
+  <text x="560" y="50" text-anchor="middle" class="title">v2: focused briefs</text>
+  <text x="14" y="86" class="label">Policy</text>
+  <rect x="80" y="64" width="240" height="34" rx="6" class="box-warn"/>
+  <text x="200" y="86" text-anchor="middle" class="small">fee rule found, weight guessed</text>
+  <rect x="440" y="64" width="240" height="34" rx="6" class="box-bad"/>
+  <text x="560" y="86" text-anchor="middle" class="small">"no mention of a collection fee"</text>
+  <text x="14" y="136" class="label">Product</text>
+  <rect x="80" y="114" width="240" height="34" rx="6" class="box-bad"/>
+  <text x="200" y="136" text-anchor="middle" class="small">"nothing relevant" (32 kg dropped)</text>
+  <rect x="440" y="114" width="240" height="34" rx="6" class="box-ok"/>
+  <text x="560" y="136" text-anchor="middle" class="small">"The Oak desk weighs 32 kg"</text>
+  <text x="14" y="186" class="label">Decision</text>
+  <rect x="80" y="164" width="240" height="34" rx="6" class="box-bad"/>
+  <text x="200" y="186" text-anchor="middle" class="small">"no collection fee"</text>
+  <rect x="440" y="164" width="240" height="34" rx="6" class="box-bad"/>
+  <text x="560" y="186" text-anchor="middle" class="small">"no fee" + "no indication of &gt; 25 kg"</text>
+  <path class="arrow-ok" d="M 322,131 H 438"/>
+  <text x="380" y="124" text-anchor="middle" class="ok">brief fixed</text>
+  <path class="arrow-bad" d="M 322,81 H 438"/>
+  <text x="380" y="74" text-anchor="middle" class="bad">retrieval missed</text>
+  <text x="380" y="236" text-anchor="middle" class="label">A brief fixes what a specialist REPORTS, not what it RETRIEVES.</text>
+  <text x="380" y="258" text-anchor="middle" class="small">The policy agent can only report the 2 chunks its search returned.</text>
+  <text x="380" y="278" text-anchor="middle" class="small">Correct answer: yes, 40 euro fee (32 kg &gt; 25 kg, within 30 days).</text>
+</svg>
+<figcaption>One failure fixed, another revealed. <strong>Multi-agent systems can fail at every link</strong>: retrieval,
+reporting and reasoning each need their own safeguard.</figcaption>
+</figure>
+
+<p>The lesson: <strong>a brief fixes what a specialist reports, not what it retrieves</strong>. And telling a small model
+to compare numbers does not guarantee it will. Next fixes, from cheapest to strongest (suggestions, not part of the
+verified runs):</p>
+<ul>
+<li><strong>Retrieve more.</strong> Raise <code>k</code> from 2 to 4 for the policy specialist. Five policy sentences is a
+tiny source; reading most of it costs almost nothing.</li>
+<li><strong>Put the agentic loop inside each specialist.</strong> Grade the specialist's chunks against its brief ("do these
+contain the fees?") and rewrite-and-retry when they do not &#8212; exactly the <code>agentic_rag()</code> loop from the first
+half of this page. Agentic RAG and multi-agent RAG combine naturally.</li>
+<li><strong>Give each specialist its own sub-question.</strong> Search the policy source for "fees for returning heavy
+furniture" instead of the customer's whole sentence (the orchestrator-workers pattern: decompose first).</li>
+<li><strong>Check the rule in code.</strong> If the specialists return structured facts (<code>{"weight_kg": 32}</code>,
+<code>{"limit_kg": 25, "fee_eur": 40}</code>), plain Python can compare 32 &gt; 25. No model reasoning is needed for the part
+that must be exact.</li>
+<li><strong>Use a stronger model.</strong> llama3.2 is a 3B model and weak at multi-step reasoning; larger models make the
+comparison mistake far less often. The design fixes still matter, because they make failure less likely for any model.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Sturdier design: each specialist grades and retries its own retrieval, returns structured facts, and a code-level rule check makes the comparison">
+  <text x="380" y="22" class="title" text-anchor="middle">A sturdier design: check every link</text>
+  <rect x="20" y="104" width="110" height="50" rx="8" class="box2"/>
+  <text x="75" y="126" text-anchor="middle" class="label">Question</text>
+  <text x="75" y="143" text-anchor="middle" class="small">Oak desk fee?</text>
+  <rect x="170" y="40" width="240" height="64" rx="8" class="box-info"/>
+  <text x="290" y="62" text-anchor="middle" class="label">Policy specialist</text>
+  <text x="290" y="80" text-anchor="middle" class="small">k=4 &#183; grade chunks &#183; retry</text>
+  <text x="290" y="96" text-anchor="middle" class="mono">{"limit_kg": 25, "fee_eur": 40}</text>
+  <rect x="170" y="156" width="240" height="64" rx="8" class="box-info"/>
+  <text x="290" y="178" text-anchor="middle" class="label">Product specialist</text>
+  <text x="290" y="196" text-anchor="middle" class="small">focused brief (works in v2)</text>
+  <text x="290" y="212" text-anchor="middle" class="mono">{"weight_kg": 32}</text>
+  <rect x="460" y="98" width="130" height="62" rx="8" class="box-warn"/>
+  <text x="525" y="122" text-anchor="middle" class="label">Rule check</text>
+  <text x="525" y="140" text-anchor="middle" class="small">plain code: 32 &gt; 25</text>
+  <rect x="620" y="98" width="120" height="62" rx="8" class="box-ok"/>
+  <text x="680" y="122" text-anchor="middle" class="label">Synthesizer</text>
+  <text x="680" y="140" text-anchor="middle" class="small">explains it</text>
+  <path class="arrow" d="M 130,120 L 168,76"/>
+  <path class="arrow" d="M 130,138 L 168,186"/>
+  <path class="arrow-ok" d="M 410,76 L 458,118"/>
+  <path class="arrow-ok" d="M 410,186 L 458,142"/>
+  <path class="arrow" d="M 590,129 H 618"/>
+  <text x="380" y="248" text-anchor="middle" class="small">Suggested improvement &#8212; not run for this page.</text>
+</svg>
+<figcaption>Retrieval gets its own grade-and-retry, facts come back structured, and the exact comparison happens in
+code. <strong>Use the model for language and judgment; use code for arithmetic and rules.</strong></figcaption>
+</figure>
+
+<h2>Plain, agentic or multi-agent RAG?</h2>
+
+<div class="table-wrap"><table>
+<tr><th></th><th>Plain RAG</th><th>Agentic RAG</th><th>Multi-agent RAG</th></tr>
+<tr><td>Retrieval</td><td>Once</td><td>Graded, rewritten, retried</td><td>One specialist per source</td></tr>
+<tr><td>Who decides</td><td>Your fixed code</td><td>The grader (an LLM judge)</td><td>A synthesizer combining reports</td></tr>
+<tr><td>Chat calls per question</td><td>1</td><td>2 when the first search works (this run), up to 6 with 3 tries</td><td>3 (two specialists + synthesizer)</td></tr>
+<tr><td>Best for</td><td>One clean source, simple questions</td><td>Vague questions, wording mismatch</td><td>Answers that need facts from several sources</td></tr>
+<tr><td>Main failure</td><td>Answers from the wrong passage</td><td>Grader wrongly says "relevant"</td><td>Facts lost at hand-offs, or a specialist retrieving the wrong chunks (both seen above)</td></tr>
+<tr><td>Can say "I don't know"</td><td>Only if the prompt allows it</td><td>Yes, built into the loop</td><td>Only if the synthesizer is told to</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Bar chart of chat calls per question: plain RAG 1, agentic RAG this run 2, agentic worst case 6, multi-agent RAG 3">
+  <text x="380" y="22" class="title" text-anchor="middle">Cost in chat calls per question</text>
+  <line x1="230" y1="40" x2="230" y2="216" class="line"/>
+  <line x1="230" y1="216" x2="720" y2="216" class="line"/>
+  <text x="220" y="66" text-anchor="end" class="label">Plain RAG</text>
+  <rect x="230" y="48" width="80" height="28" class="box2"/>
+  <text x="318" y="67" class="label">1</text>
+  <text x="220" y="106" text-anchor="end" class="label">Agentic (this run)</text>
+  <rect x="230" y="88" width="160" height="28" class="box-ok"/>
+  <text x="398" y="107" class="label">2 &#8212; grade + answer</text>
+  <text x="220" y="146" text-anchor="end" class="label">Agentic (worst case)</text>
+  <rect x="230" y="128" width="480" height="28" class="box-warn"/>
+  <text x="700" y="147" text-anchor="end" class="label">6 &#8212; 3 grades + 2 rewrites + 1 answer*</text>
+  <text x="220" y="186" text-anchor="end" class="label">Multi-agent (this run)</text>
+  <rect x="230" y="168" width="240" height="28" class="box-info"/>
+  <text x="478" y="187" class="label">3 &#8212; 2 specialists + synthesizer</text>
+  <text x="475" y="246" text-anchor="middle" class="small">*if the third grade passes. With 3 failed grades it is 5 (3 grades + 2 rewrites), then it gives up. Embeddings not counted.</text>
+</svg>
+<figcaption>Counted from the code paths, with the "this run" bars matching the real output.
+<strong>Smarter retrieval costs extra model calls</strong> — pay for it where questions are hard.</figcaption>
+</figure>
+
+<h2>The shared helper: llm.py</h2>
+
+<details class="primer">
+<summary>Show llm.py (Python and TypeScript) — the client every Week 7 script imports</summary>
+<p>This page uses <code>ask()</code>, <code>ask_json()</code> (<code>askJson</code> in TypeScript, which sets
+<code>response_format: {"type": "json_object"}</code> — JSON mode) and <code>embed()</code>. The TypeScript file also has
+<code>cosine()</code>, used by its in-memory vector store. Both default to a local Ollama server unless a
+<code>.env</code> file sets <code>OPENAI_BASE_URL</code>, <code>OPENAI_API_KEY</code>, <code>MODEL</code> and
+<code>EMBED_MODEL</code>. The Python file loads a small Windows workaround (<code>_ssl_localhost_patch.py</code>) only
+for plain-HTTP localhost URLs.</p>
+<div class="code-tabs"><pre data-file="week7-py/src/llm.py" data-lang="py" data-tag="full file" data-start="1"><code>"""One shared OpenAI client for every Week 7 script.
+
+By default it talks to a local Ollama server (no paid key). Set OPENAI_BASE_URL,
+OPENAI_API_KEY and MODEL in a .env file to use OpenAI or any compatible provider.
+"""
+import json
+import os
+
+from dotenv import load_dotenv
+load_dotenv(override=True)
+
+BASE_URL = os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+if BASE_URL.startswith(("http://localhost", "http://127.0.0.1")):
+    import _ssl_localhost_patch  # noqa: F401  (Windows OpenSSL quirk, see that file)
+
+from openai import OpenAI  # imported after the patch on purpose
+API_KEY = os.getenv("OPENAI_API_KEY", "ollama")  # Ollama ignores the key
+MODEL = os.getenv("MODEL", "llama3.2")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+
+client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
+
+
+def chat(messages, temperature=0.0, **kwargs) -&gt; str:
+    """Send a list of messages, return the reply text."""
+    response = client.chat.completions.create(
+        model=MODEL, messages=messages, temperature=temperature, **kwargs
+    )
+    return response.choices[0].message.content or ""
+
+
+def ask(prompt: str, system: str | None = None, **kwargs) -&gt; str:
+    """One-shot helper: optional system prompt + one user prompt."""
+    messages = [{"role": "system", "content": system}] if system else []
+    messages.append({"role": "user", "content": prompt})
+    return chat(messages, **kwargs)
+
+
+def ask_json(prompt: str, system: str | None = None) -&gt; dict:
+    """Ask for a JSON object (JSON mode) and parse it."""
+    text = ask(prompt, system, response_format={"type": "json_object"})
+    return json.loads(text)
+
+
+def embed(texts: list[str]) -&gt; list[list[float]]:
+    """Turn texts into embedding vectors (nomic-embed-text on Ollama)."""
+    response = client.embeddings.create(model=EMBED_MODEL, input=texts)
+    return [item.embedding for item in response.data]</code></pre><pre data-file="week7-ts/src/llm.ts" data-lang="ts" data-tag="full file" data-start="1"><code>// One shared OpenAI client for every Week 7 script.
+// Defaults to a local Ollama server (no paid key). Put OPENAI_BASE_URL,
+// OPENAI_API_KEY and MODEL in a .env file to use another provider.
+import "dotenv/config";
+import OpenAI from "openai";
+
+export const MODEL = process.env.MODEL ?? "llama3.2";
+export const EMBED_MODEL = process.env.EMBED_MODEL ?? "nomic-embed-text";
+
+export const client = new OpenAI({
+  baseURL: process.env.OPENAI_BASE_URL ?? "http://localhost:11434/v1",
+  apiKey: process.env.OPENAI_API_KEY ?? "ollama", // Ollama ignores the key
+});
+
+export type Msg = OpenAI.Chat.ChatCompletionMessageParam;
+type Extra = Partial&lt;OpenAI.Chat.ChatCompletionCreateParamsNonStreaming&gt;;
+
+export async function chat(messages: Msg[], extra: Extra = {}): Promise&lt;string&gt; {
+  const response = await client.chat.completions.create({ model: MODEL, messages, temperature: 0, ...extra });
+  return response.choices[0].message.content ?? "";
+}
+
+export async function ask(prompt: string, system?: string, extra: Extra = {}): Promise&lt;string&gt; {
+  const messages: Msg[] = system ? [{ role: "system", content: system }] : [];
+  messages.push({ role: "user", content: prompt });
+  return chat(messages, extra);
+}
+
+export async function askJson&lt;T = Record&lt;string, unknown&gt;&gt;(prompt: string, system?: string): Promise&lt;T&gt; {
+  const text = await ask(prompt, system, { response_format: { type: "json_object" } });
+  return JSON.parse(text) as T;
+}
+
+export async function embed(texts: string[]): Promise&lt;number[][]&gt; {
+  const response = await client.embeddings.create({ model: EMBED_MODEL, input: texts });
+  return response.data.map((d) =&gt; d.embedding);
+}
+
+export function cosine(a: number[], b: number[]): number {
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i &lt; a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}</code></pre></div>
+</details>
+
+<h2>Run it yourself</h2>
+
+<div data-only="py"><pre data-file="terminal · Python" data-lang="sh"><code>cd week7-py
+ollama pull llama3.2
+ollama pull nomic-embed-text   # the embedding model
+UV_NATIVE_TLS=1 uv sync        # UV_NATIVE_TLS=1 only behind a corporate TLS proxy
+uv run python src/agentic_rag.py</code></pre></div>
+<div data-only="ts"><pre data-file="terminal · TypeScript" data-lang="sh"><code>cd week7-ts
+ollama pull llama3.2
+ollama pull nomic-embed-text
+npm install
+npm run rag</code></pre></div>
+
+<div class="callout">
+<strong>Python vs TypeScript.</strong> The Python version stores vectors in <a class="term" href="glossary.html#chromadb">ChromaDB</a>.
+The TypeScript version uses a tiny in-memory vector store instead — an array of documents and their vectors, sorted by
+<code>cosine()</code> — so it needs no database server (Chroma's JavaScript client talks to a separate Chroma server).
+For nine documents the two behave the same. The other difference: TypeScript runs the two specialists in parallel with
+<code>Promise.all</code>; Python runs them one after the other.
+</div>
+
+<div class="callout">
+<strong>Honesty note.</strong> The Python script was run end to end against <code>llama3.2</code> and
+<code>nomic-embed-text</code> on a local Ollama server; the output above is unedited. In that run the agentic loop
+succeeded on its first search (in both runs), so the rewrite-and-retry path was not exercised. The multi-agent
+synthesizer reached a <strong>wrong</strong> decision in both runs: in v1 because the product specialist dropped the
+weight, in v2 (the code on this page) because the policy specialist's top-2 retrieval missed the fee rule and the
+synthesizer failed the weight comparison. The v1 prompt is described in prose, not shown as code, because the file was
+updated after that run. The query-rewrite example and the sturdier-design diagram are illustrations and suggestions,
+not captured output. The cosine numbers in the primer diagram are illustrative. The
+TypeScript version was type-checked (<code>tsc --noEmit</code>) but not run for this page.
+</div>
+
+<div class="recap"><strong>Recap</strong>
+<ul>
+<li>Plain RAG retrieves once and trusts the result. <strong>Agentic RAG</strong> grades the retrieved text, rewrites the query when it missed, retries a few times, and admits defeat honestly.</li>
+<li>The grader is an <strong>LLM-as-a-judge</strong> call in <strong>JSON mode</strong>: <code>{"relevant": true/false, "reason": "..."}</code> — a value your code can branch on, plus an audit trail.</li>
+<li>Chroma: one collection per source, <code>embedding_function=None</code> with our own <code>nomic-embed-text</code> vectors; <code>EphemeralClient</code> in memory, <code>PersistentClient</code> on disk.</li>
+<li><strong>Multi-agent RAG</strong> gives each source a specialist and lets a synthesizer combine their reports into a decision.</li>
+<li>Real runs: v1 lost the 32 kg at a hand-off; v2's focused briefs fixed that, but the policy search missed the fee rule and the 3B synthesizer still decided wrongly. <strong>A brief fixes what a specialist reports, not what it retrieves.</strong></li>
+<li>Next fixes: a bigger <code>k</code>, the grade-and-retry loop inside each specialist, structured facts with a rule check in code, or a stronger model.</li>
+</ul>
+</div>
+
+<nav class="pager">
+<a class="prev" href="33-w7d3.html"><small>← Previous · Step 33</small>Week 7 · Bonus 3 — Database Agents: Text-to-SQL</a>
+<a class="next" href="35-w7d5.html"><small>Next · Step 35 →</small>Week 7 · Bonus 5 — Long-Term Memory: Semantic, Episodic, Procedural</a>
+</nav>
+</main>
+</body>
+</html>

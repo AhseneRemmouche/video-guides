@@ -1,0 +1,962 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>37 · Week 7 · Bonus 1 — Reasoning Prompts: Chain-of-Thought, ReAct and Prompt Refinement</title>
+<meta name="description" content="Make a model show its working, let it reason and act with tools in a hand-written ReAct loop, and improve a prompt one measured change at a time.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/w7/style.css?v=20261201">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/w7/app.js?v=20261201" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">Agentic AI Engineering · Course Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 31/38</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 31 of 38 · Week 7 · Bonus</div>
+  <h1>Week 7 · Bonus 1 — Reasoning Prompts: Chain-of-Thought, ReAct and Prompt Refinement</h1>
+  <p class="lead">Make a model show its working, let it reason and act with tools in a hand-written ReAct loop, and improve a prompt one measured change at a time.</p>
+  <span class="video-link extra">Bonus week · not in Ed Donner&#x27;s course · original code, verified against local Ollama</span>
+</section>
+<div class="callout">
+<strong>About this bonus week.</strong> Week 7 fills the gaps between Ed Donner&#x27;s course and other agentic-AI
+curricula, such as Udacity&#x27;s Agentic AI Nanodegree. It is built in plain Python with the <code>openai</code> SDK
+(plus a TypeScript twin of every script), with no framework hiding the mechanism, so you can see exactly how each idea works.
+Every script runs free against a local model.
+</div>
+
+<p>Ed&#x27;s course goes straight to tools and frameworks. This page goes one level lower, to the three
+prompting techniques underneath every agent: <a class="term" href="glossary.html#chain-of-thought">Chain-of-Thought</a>
+(make the model show its working), <a class="term" href="glossary.html#react-pattern">ReAct</a> (let the model alternate
+reasoning with tool use), and <a class="term" href="glossary.html#prompt-refinement">systematic prompt refinement</a>
+(improve a prompt one measured change at a time). All three live in one script, <code>reasoning.py</code>
+(and its twin <code>reasoning.ts</code>), built around a tiny retail-analytics question: which sales region earned
+the most net revenue?</p>
+
+<details class="primer">
+<summary>The shared helper every Week 7 script imports: <code>llm.py</code> / <code>llm.ts</code></summary>
+<p>Each script starts with <code>from llm import ...</code> (Python) or <code>import ... from "./llm.js"</code> (TypeScript). This small module creates one OpenAI client pointed at a local <a class="term" href="glossary.html#ollama">Ollama</a> server by default, and offers four helpers: <code>chat</code> (send messages, get text), <code>ask</code> (one prompt plus an optional system prompt), <code>ask_json</code> (JSON mode, parsed) and <code>embed</code> (vectors). Put <code>OPENAI_BASE_URL</code>, <code>OPENAI_API_KEY</code> and <code>MODEL</code> in a <code>.env</code> file to switch to OpenAI or any <a class="term" href="glossary.html#openai-compatible">OpenAI-compatible</a> provider. The Python version imports <code>_ssl_localhost_patch.py</code> only for plain-HTTP localhost URLs: a workaround for an OpenSSL crash in some Windows Python builds (shown in the third tab; delete it on a normal machine).</p>
+<div class="code-tabs"><pre data-file="week7-py/src/llm.py" data-lang="py"><code>"""One shared OpenAI client for every Week 7 script.
+
+By default it talks to a local Ollama server (no paid key). Set OPENAI_BASE_URL,
+OPENAI_API_KEY and MODEL in a .env file to use OpenAI or any compatible provider.
+"""
+import json
+import os
+
+from dotenv import load_dotenv
+load_dotenv(override=True)
+
+BASE_URL = os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+if BASE_URL.startswith(("http://localhost", "http://127.0.0.1")):
+    import _ssl_localhost_patch  # noqa: F401  (Windows OpenSSL quirk, see that file)
+
+from openai import OpenAI  # imported after the patch on purpose
+API_KEY = os.getenv("OPENAI_API_KEY", "ollama")  # Ollama ignores the key
+MODEL = os.getenv("MODEL", "llama3.2")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+
+client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
+
+
+def chat(messages, temperature=0.0, **kwargs) -&gt; str:
+    """Send a list of messages, return the reply text."""
+    response = client.chat.completions.create(
+        model=MODEL, messages=messages, temperature=temperature, **kwargs
+    )
+    return response.choices[0].message.content or ""
+
+
+def ask(prompt: str, system: str | None = None, **kwargs) -&gt; str:
+    """One-shot helper: optional system prompt + one user prompt."""
+    messages = [{"role": "system", "content": system}] if system else []
+    messages.append({"role": "user", "content": prompt})
+    return chat(messages, **kwargs)
+
+
+def ask_json(prompt: str, system: str | None = None) -&gt; dict:
+    """Ask for a JSON object (JSON mode) and parse it."""
+    text = ask(prompt, system, response_format={"type": "json_object"})
+    return json.loads(text)
+
+
+def embed(texts: list[str]) -&gt; list[list[float]]:
+    """Turn texts into embedding vectors (nomic-embed-text on Ollama)."""
+    response = client.embeddings.create(model=EMBED_MODEL, input=texts)
+    return [item.embedding for item in response.data]</code></pre><pre data-file="week7-ts/src/llm.ts" data-lang="ts"><code>// One shared OpenAI client for every Week 7 script.
+// Defaults to a local Ollama server (no paid key). Put OPENAI_BASE_URL,
+// OPENAI_API_KEY and MODEL in a .env file to use another provider.
+import "dotenv/config";
+import OpenAI from "openai";
+
+export const MODEL = process.env.MODEL ?? "llama3.2";
+export const EMBED_MODEL = process.env.EMBED_MODEL ?? "nomic-embed-text";
+
+export const client = new OpenAI({
+  baseURL: process.env.OPENAI_BASE_URL ?? "http://localhost:11434/v1",
+  apiKey: process.env.OPENAI_API_KEY ?? "ollama", // Ollama ignores the key
+});
+
+export type Msg = OpenAI.Chat.ChatCompletionMessageParam;
+type Extra = Partial&lt;OpenAI.Chat.ChatCompletionCreateParamsNonStreaming&gt;;
+
+export async function chat(messages: Msg[], extra: Extra = {}): Promise&lt;string&gt; {
+  const response = await client.chat.completions.create({ model: MODEL, messages, temperature: 0, ...extra });
+  return response.choices[0].message.content ?? "";
+}
+
+export async function ask(prompt: string, system?: string, extra: Extra = {}): Promise&lt;string&gt; {
+  const messages: Msg[] = system ? [{ role: "system", content: system }] : [];
+  messages.push({ role: "user", content: prompt });
+  return chat(messages, extra);
+}
+
+export async function askJson&lt;T = Record&lt;string, unknown&gt;&gt;(prompt: string, system?: string): Promise&lt;T&gt; {
+  const text = await ask(prompt, system, { response_format: { type: "json_object" } });
+  return JSON.parse(text) as T;
+}
+
+export async function embed(texts: string[]): Promise&lt;number[][]&gt; {
+  const response = await client.embeddings.create({ model: EMBED_MODEL, input: texts });
+  return response.data.map((d) =&gt; d.embedding);
+}
+
+export function cosine(a: number[], b: number[]): number {
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i &lt; a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}</code></pre></div>
+<div class="code-tabs"><pre data-file="week7-py/src/_ssl_localhost_patch.py" data-lang="py"><code>"""Windows/uv workaround used only when the model server is plain-HTTP localhost.
+
+Some uv-managed CPython builds on Windows abort with
+"OPENSSL_Uplink ... no OPENSSL_Applink" the moment anything loads CA
+certificates (httpx does this when the OpenAI client is created). Ollama on
+http://localhost never uses TLS, so we switch certificate loading off.
+llm.py imports this module ONLY for http://localhost URLs; with a real https
+provider nothing is patched. On a normal machine you can delete this file.
+"""
+import ssl
+
+
+def _noop(*args, **kwargs):
+    return None
+
+
+ssl.SSLContext.load_default_certs = _noop
+ssl.SSLContext.load_verify_locations = _noop
+ssl.SSLContext.set_default_verify_paths = _noop
+
+
+def _plain_context(*args, **kwargs):
+    # A bare client context. It is never used for a real handshake here,
+    # because every request goes to plain-HTTP localhost.
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+ssl.create_default_context = _plain_context
+ssl._create_default_https_context = _plain_context</code></pre></div>
+</details>
+
+<h2>The data and the question</h2>
+<p>The script starts with a three-region sales table and a question that needs a little arithmetic. Because the data
+is in code, we can compute the right answer ourselves and check the model, which is the habit this whole page builds.</p>
+<div class="code-tabs"><pre data-file="week7-py/src/reasoning.py" data-lang="py" data-tag="lines 1–25" data-start="1"><code>"""Topic 1: Chain-of-Thought, ReAct and systematic prompt refinement.
+
+Run:  uv run python src/reasoning.py
+"""
+import json
+import re
+
+from pydantic import BaseModel, ValidationError
+
+from llm import ask, chat
+
+# A tiny "retail analytics" dataset the agent can look things up in.
+SALES = {
+    "north": {"units": 1200, "price": 25.0, "returns": 60},
+    "south": {"units": 900, "price": 30.0, "returns": 18},
+    "west": {"units": 1500, "price": 20.0, "returns": 150},
+}
+
+QUESTION = (
+    "Which region earned the most net revenue? Net revenue = (units - returns) x price. "
+    "Data: north 1200 units, 60 returns, $25; south 900 units, 18 returns, $30; "
+    "west 1500 units, 150 returns, $20."
+)
+
+</code></pre><pre data-file="week7-ts/src/reasoning.ts" data-lang="ts" data-tag="lines 1–15" data-start="1"><code>// Topic 1: Chain-of-Thought, ReAct and systematic prompt refinement.
+// Run: npm run reasoning
+import { z } from "zod";
+import { ask, chat, type Msg } from "./llm.js";
+
+const SALES: Record&lt;string, { units: number; price: number; returns: number }&gt; = {
+  north: { units: 1200, price: 25, returns: 60 },
+  south: { units: 900, price: 30, returns: 18 },
+  west: { units: 1500, price: 20, returns: 150 },
+};
+
+const QUESTION =
+  "Which region earned the most net revenue? Net revenue = (units - returns) x price. " +
+  "Data: north 1200 units, 60 returns, $25; south 900 units, 18 returns, $30; west 1500 units, 150 returns, $20.";
+</code></pre></div>
+<h4>Line by line</h4>
+<p>Line numbers follow the <strong>Python</strong> tab.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>13-17</td><td><code>SALES = {"north": {...}, ...}</code></td><td>The facts. ReAct will look these up with a tool; the Chain-of-Thought demo gets them pasted into the question.</td></tr>
+<tr><td>19-23</td><td><code>QUESTION = ("Which region earned the most net revenue? ..."</code></td><td>One question with the formula and all the data inside it, so the model has everything it needs in one prompt.</td></tr>
+</table></div>
+
+<h2>1 · Chain-of-Thought: make the model show its working</h2>
+<details class="primer">
+<summary>New to this? What Chain-of-Thought is</summary>
+<p>A language model writes one <a class="term" href="glossary.html#token">token</a> at a time. If you ask for "the
+region name only", it has to commit to an answer at once, with no room to work it out. If you ask it to "think step by
+step" and write each calculation, the earlier lines become notes it can build on. That is Chain-of-Thought (CoT). It is
+just a prompt; nothing else changes.</p>
+<p>The second benefit is for you: the working is visible, so you (or your code) can check each step.</p>
+</details>
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="A direct answer jumps to a result; chain-of-thought writes each step so you can check it">
+  <text x="380" y="22" class="title" text-anchor="middle">Direct answer vs Chain-of-Thought</text>
+  <text x="190" y="50" text-anchor="middle" class="label">Direct</text>
+  <rect x="40" y="62" width="120" height="44" rx="8" class="box"/>
+  <text x="100" y="89" text-anchor="middle" class="small">question</text>
+  <rect x="230" y="62" width="110" height="44" rx="8" class="box-bad"/>
+  <text x="285" y="89" text-anchor="middle" class="small">"West" (wrong)</text>
+  <path class="arrow" d="M 160,84 H 228"/>
+  <text x="190" y="130" text-anchor="middle" class="small">no working shown &#8212; nothing to check</text>
+  <text x="570" y="50" text-anchor="middle" class="label">Chain-of-Thought</text>
+  <rect x="410" y="62" width="100" height="44" rx="8" class="box"/>
+  <text x="460" y="89" text-anchor="middle" class="small">question</text>
+  <rect x="540" y="56" width="180" height="26" rx="6" class="box-info"/>
+  <text x="630" y="74" text-anchor="middle" class="small">step 1: north = ...</text>
+  <rect x="540" y="88" width="180" height="26" rx="6" class="box-info"/>
+  <text x="630" y="106" text-anchor="middle" class="small">step 2: south = ...</text>
+  <rect x="540" y="120" width="180" height="26" rx="6" class="box-info"/>
+  <text x="630" y="138" text-anchor="middle" class="small">step 3: west = ...</text>
+  <rect x="540" y="160" width="180" height="32" rx="6" class="box-ok"/>
+  <text x="630" y="181" text-anchor="middle" class="small">ANSWER: North</text>
+  <path class="arrow" d="M 510,84 H 538"/>
+  <path class="arrow" d="M 630,146 V 158"/>
+  <text x="570" y="215" text-anchor="middle" class="small">every line can be checked, by you or by code</text>
+</svg>
+<figcaption>In the latest real run the direct answer was <em>wrong</em> (West) while Chain-of-Thought reached north. <strong>Writing the steps out gives the model room to reason, and gives you something to check.</strong></figcaption>
+</figure>
+<div class="code-tabs"><pre data-file="week7-py/src/reasoning.py" data-lang="py" data-tag="lines 26–40" data-start="26"><code># ---------------------------------------------------------------- 1. Chain-of-Thought
+def chain_of_thought_demo() -&gt; None:
+    direct = ask(QUESTION + "\nAnswer with the region name only.")
+    cot = ask(
+        QUESTION
+        + "\nThink step by step. For each region, write the calculation on its own line."
+        + " Then write the final line as: ANSWER: &lt;region&gt;"
+    )
+    print("=== Direct answer ===\n", direct.strip())
+    print("\n=== Chain-of-Thought answer ===\n", cot.strip())
+    # The right answer, computed in plain Python so we can check the model:
+    best = max(SALES, key=lambda r: (SALES[r]["units"] - SALES[r]["returns"]) * SALES[r]["price"])
+    print("\n(check in Python: the correct region is", best + ")")
+
+</code></pre><pre data-file="week7-ts/src/reasoning.ts" data-lang="ts" data-tag="lines 16–29" data-start="16"><code>// ---------------------------------------------------------------- 1. Chain-of-Thought
+async function chainOfThoughtDemo() {
+  const direct = await ask(QUESTION + "\nAnswer with the region name only.");
+  const cot = await ask(
+    QUESTION + "\nThink step by step. For each region, write the calculation on its own line." +
+      " Then write the final line as: ANSWER: &lt;region&gt;",
+  );
+  console.log("=== Direct answer ===\n", direct.trim());
+  console.log("\n=== Chain-of-Thought answer ===\n", cot.trim());
+  const net = (r: string) =&gt; (SALES[r].units - SALES[r].returns) * SALES[r].price;
+  const best = Object.keys(SALES).reduce((a, b) =&gt; (net(a) &gt;= net(b) ? a : b));
+  console.log(`\n(check in code: the correct region is ${best})`);
+}
+</code></pre></div>
+<h4>Line by line</h4>
+<p>Line numbers follow the <strong>Python</strong> tab.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>28</td><td><code>direct = ask(QUESTION + "\nAnswer with the region name only.")</code></td><td>The baseline: no room to reason.</td></tr>
+<tr><td>29-33</td><td><code>cot = ask(QUESTION + "\nThink step by step. ... ANSWER: &lt;region&gt;")</code></td><td>The CoT prompt: one calculation per line, then a fixed final line. The fixed <code>ANSWER:</code> format makes the answer easy for code to find.</td></tr>
+<tr><td>37</td><td><code>best = max(SALES, key=lambda r: ...)</code></td><td>The check. Python computes the true answer so we never have to trust the model blindly.</td></tr>
+</table></div>
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Bar chart: the model's chain-of-thought numbers versus the correct net revenue per region">
+  <text x="380" y="22" class="title" text-anchor="middle">Real run: the model's working vs the truth (net revenue, $)</text>
+  <line class="line" x1="80" y1="220" x2="720" y2="220"/>
+  <text x="70" y="224" text-anchor="end" class="small">0</text>
+  <line class="line dashed" x1="80" y1="49" x2="720" y2="49"/>
+  <text x="70" y="53" text-anchor="end" class="small">30,000</text>
+  <rect x="120" y="58" width="60" height="162" class="box-ok"/>
+  <text x="150" y="52" text-anchor="middle" class="small">28,500</text>
+  <rect x="185" y="66" width="60" height="154" class="box-warn"/>
+  <text x="215" y="62" text-anchor="middle" class="small">27,000</text>
+  <text x="182" y="242" text-anchor="middle" class="label">north</text>
+  <rect x="330" y="69" width="60" height="151" class="box-ok"/>
+  <text x="360" y="63" text-anchor="middle" class="small">26,460</text>
+  <rect x="395" y="72" width="60" height="148" class="box-warn"/>
+  <text x="425" y="68" text-anchor="middle" class="small">25,920</text>
+  <text x="392" y="242" text-anchor="middle" class="label">south</text>
+  <rect x="540" y="66" width="60" height="154" class="box-ok"/>
+  <text x="570" y="60" text-anchor="middle" class="small">27,000</text>
+  <rect x="605" y="83" width="60" height="137" class="box-warn"/>
+  <text x="635" y="79" text-anchor="middle" class="small">24,000</text>
+  <text x="602" y="242" text-anchor="middle" class="label">west</text>
+  <rect x="200" y="252" width="14" height="10" class="box-ok"/>
+  <text x="220" y="261" class="small">correct: (units &#8722; returns) &#215; price</text>
+  <rect x="460" y="252" width="14" height="10" class="box-warn"/>
+  <text x="480" y="261" class="small">llama3.2 chain-of-thought</text>
+</svg>
+<figcaption>From the real run: the model subtracted the returns <em>twice</em> in every region, so all three of its numbers are wrong, yet the final answer (north) is right. <strong>The visible steps are exactly what let us catch the mistake.</strong></figcaption>
+</figure>
+<div class="callout warn"><strong>Checking a chain of thought.</strong> CoT makes errors <em>visible</em>, not impossible.
+In our run every line had the same bug (returns subtracted twice). Check the working with code where you can, and use
+tools for exact maths, which is what ReAct does next.</div>
+
+<h2>2 · ReAct: reason, act, observe, repeat</h2>
+<details class="primer">
+<summary>New to this? What ReAct is</summary>
+<p>ReAct stands for <strong>Re</strong>ason + <strong>Act</strong>. Instead of answering in one go, the model works in
+turns. Each turn it writes a <em>Thought</em> (what it needs next) and an <em>Action</em> (a tool to call, with an
+input). Your code runs the tool and replies with an <em>Observation</em> (the result). The model reads it and decides the
+next step, until it writes <em>Final Answer</em>. It is the pattern behind every tool-using agent in this course.</p>
+</details>
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="The ReAct loop: Thought, Action, Observation, repeat until Final Answer">
+  <text x="380" y="22" class="title" text-anchor="middle">ReAct = Reason + Act, in a loop</text>
+  <rect x="300" y="44" width="160" height="44" rx="8" class="box-solid"/>
+  <text x="380" y="71" text-anchor="middle" class="on-solid">Thought</text>
+  <rect x="540" y="120" width="170" height="44" rx="8" class="box-info"/>
+  <text x="625" y="140" text-anchor="middle">Action</text>
+  <text x="625" y="156" text-anchor="middle" class="small">tool[input]</text>
+  <rect x="300" y="190" width="160" height="44" rx="8" class="box2"/>
+  <text x="380" y="210" text-anchor="middle">Observation</text>
+  <text x="380" y="226" text-anchor="middle" class="small">your code runs the tool</text>
+  <rect x="50" y="120" width="170" height="44" rx="8" class="box-ok"/>
+  <text x="135" y="140" text-anchor="middle">Final Answer</text>
+  <text x="135" y="156" text-anchor="middle" class="small">loop ends</text>
+  <path class="arrow" d="M 460,70 Q 610,70 620,118"/>
+  <path class="arrow" d="M 620,164 Q 610,212 462,212"/>
+  <path class="arrow" d="M 298,212 Q 250,212 260,150 Q 270,80 298,72"/>
+  <path class="arrow-ok" d="M 300,66 Q 150,60 140,118"/>
+  <text x="180" y="78" class="small">"I have the answer"</text>
+</svg>
+<figcaption>Each turn the model writes a <strong>Thought</strong> and an <strong>Action</strong>; your code runs the tool and sends back an <strong>Observation</strong>. The loop ends when the model writes <code>Final Answer:</code>.</figcaption>
+</figure>
+<div class="code-tabs"><pre data-file="week7-py/src/reasoning.py" data-lang="py" data-tag="lines 41–95" data-start="41"><code># ---------------------------------------------------------------- 2. ReAct
+def lookup_sales(region: str) -&gt; str:
+    data = SALES.get(region.strip().lower())
+    return json.dumps(data) if data else f"No data for region '{region}'."
+
+
+def calculate(expression: str) -&gt; str:
+    # Only digits, spaces and + - * / ( ) . are allowed, so eval cannot run code.
+    if not re.fullmatch(r"[\d\s+\-*/().]+", expression):
+        return "Error: only arithmetic is allowed."
+    return str(eval(expression))
+
+
+TOOLS = {"lookup_sales": lookup_sales, "calculate": calculate}
+
+REACT_SYSTEM = """You answer questions by reasoning and acting in a loop.
+Each turn, write exactly these two lines and then STOP:
+Thought: &lt;what you need to do next&gt;
+Action: &lt;tool&gt;[&lt;input&gt;]
+
+Tools:
+- lookup_sales[region]  returns units, price and returns for north, south or west
+- calculate[expression] evaluates arithmetic such as (1200-60)*25
+
+After you write an Action, I will reply with "Observation: &lt;result&gt;".
+When you know the answer, write:
+Thought: I have the answer.
+Final Answer: &lt;answer&gt;"""
+
+ACTION_RE = re.compile(r"Action:\s*(\w+)\[(.*?)\]")
+
+
+def react(question: str, max_steps: int = 12) -&gt; str:
+    messages = [
+        {"role": "system", "content": REACT_SYSTEM},
+        {"role": "user", "content": question},
+    ]
+    for step in range(1, max_steps + 1):
+        reply = chat(messages, stop=["Observation:"])
+        print(f"--- step {step} ---\n{reply.strip()}")
+        messages.append({"role": "assistant", "content": reply})
+        if "Final Answer:" in reply:
+            return reply.split("Final Answer:")[-1].strip()
+        match = ACTION_RE.search(reply)
+        if not match:
+            observation = "Use the format Action: tool[input]."
+        else:
+            name, arg = match.group(1), match.group(2)
+            tool = TOOLS.get(name)
+            observation = tool(arg) if tool else f"Unknown tool '{name}'."
+        print(f"Observation: {observation}")
+        messages.append({"role": "user", "content": f"Observation: {observation}"})
+    return "Stopped: too many steps."
+
+</code></pre><pre data-file="week7-ts/src/reasoning.ts" data-lang="ts" data-tag="lines 30–79" data-start="30"><code>// ---------------------------------------------------------------- 2. ReAct
+const TOOLS: Record&lt;string, (input: string) =&gt; string&gt; = {
+  lookup_sales: (region) =&gt; {
+    const data = SALES[region.trim().toLowerCase()];
+    return data ? JSON.stringify(data) : `No data for region '${region}'.`;
+  },
+  calculate: (expression) =&gt; {
+    // Only digits, spaces and + - * / ( ) . so Function() cannot run other code.
+    if (!/^[\d\s+\-*/().]+$/.test(expression)) return "Error: only arithmetic is allowed.";
+    return String(Function(`"use strict"; return (${expression});`)());
+  },
+};
+
+const REACT_SYSTEM = `You answer questions by reasoning and acting in a loop.
+Each turn, write exactly these two lines and then STOP:
+Thought: &lt;what you need to do next&gt;
+Action: &lt;tool&gt;[&lt;input&gt;]
+
+Tools:
+- lookup_sales[region]  returns units, price and returns for north, south or west
+- calculate[expression] evaluates arithmetic such as (1200-60)*25
+
+After you write an Action, I will reply with "Observation: &lt;result&gt;".
+When you know the answer, write:
+Thought: I have the answer.
+Final Answer: &lt;answer&gt;`;
+
+async function react(question: string, maxSteps = 12): Promise&lt;string&gt; {
+  const messages: Msg[] = [
+    { role: "system", content: REACT_SYSTEM },
+    { role: "user", content: question },
+  ];
+  for (let step = 1; step &lt;= maxSteps; step++) {
+    const reply = await chat(messages, { stop: ["Observation:"] });
+    console.log(`--- step ${step} ---\n${reply.trim()}`);
+    messages.push({ role: "assistant", content: reply });
+    if (reply.includes("Final Answer:")) return reply.split("Final Answer:").pop()!.trim();
+    const match = reply.match(/Action:\s*(\w+)\[(.*?)\]/);
+    let observation: string;
+    if (!match) observation = "Use the format Action: tool[input].";
+    else {
+      const tool = TOOLS[match[1]];
+      observation = tool ? tool(match[2]) : `Unknown tool '${match[1]}'.`;
+    }
+    console.log(`Observation: ${observation}`);
+    messages.push({ role: "user", content: `Observation: ${observation}` });
+  }
+  return "Stopped: too many steps.";
+}
+</code></pre></div>
+<h4>Line by line</h4>
+<p>Line numbers follow the <strong>Python</strong> tab.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>42-45</td><td><code>def lookup_sales(region: str) -&gt; str:</code></td><td>Tool 1: look up one region. It returns a friendly error string instead of crashing, so the model can recover.</td></tr>
+<tr><td>47-51</td><td><code>if not re.fullmatch(r"[\d\s+\-*/().]+", expression):</code></td><td>Tool 2: a <strong>safe</strong> calculator. <code>eval</code> on model output is dangerous, so a regex first allows only digits and arithmetic symbols.</td></tr>
+<tr><td>54</td><td><code>TOOLS = {"lookup_sales": lookup_sales, "calculate": calculate}</code></td><td>The tool registry: a name-to-function dictionary. The loop uses it to find the function the model asked for.</td></tr>
+<tr><td>56-68</td><td><code>REACT_SYSTEM = """You answer questions by reasoning and acting in a loop. ..."""</code></td><td>The system prompt teaches the protocol: the exact line format, the tools and their inputs, and how to finish.</td></tr>
+<tr><td>70</td><td><code>ACTION_RE = re.compile(r"Action:\s*(\w+)\[(.*?)\]")</code></td><td>A regex that pulls the tool name and input out of a line like <code>Action: calculate[(1200-60)*25]</code>.</td></tr>
+<tr><td>73</td><td><code>def react(question: str, max_steps: int = 12) -&gt; str:</code></td><td>The loop, with a hard step limit so a confused model cannot run forever.</td></tr>
+<tr><td>79</td><td><code>reply = chat(messages, stop=["Observation:"])</code></td><td>The key trick: a <a class="term" href="glossary.html#stop-sequence">stop sequence</a>. Generation halts when the model starts to write "Observation:", so it cannot make up a result.</td></tr>
+<tr><td>82-83</td><td><code>if "Final Answer:" in reply:</code></td><td>The exit: return whatever follows <code>Final Answer:</code>.</td></tr>
+<tr><td>84-90</td><td><code>match = ACTION_RE.search(reply) ...</code></td><td>Parse the action, run the tool, or explain the format again if the model broke it. Every path produces <em>some</em> observation, so the loop always moves on.</td></tr>
+<tr><td>92</td><td><code>messages.append({"role": "user", "content": f"Observation: {observation}"})</code></td><td>Send the real result back as the next user message. The growing message list is the agent&#x27;s working memory.</td></tr>
+</table></div>
+<figure class="diagram">
+<svg viewBox="0 0 760 330" role="img" aria-label="Sequence diagram of one ReAct step between your code, the model and a tool">
+  <text x="380" y="22" class="title" text-anchor="middle">One ReAct step, who does what</text>
+  <rect x="60" y="38" width="150" height="34" rx="6" class="box-solid"/>
+  <text x="135" y="60" text-anchor="middle" class="on-solid">your Python loop</text>
+  <rect x="310" y="38" width="150" height="34" rx="6" class="box-info"/>
+  <text x="385" y="60" text-anchor="middle">the model</text>
+  <rect x="560" y="38" width="150" height="34" rx="6" class="box2"/>
+  <text x="635" y="60" text-anchor="middle">tool function</text>
+  <line class="line dashed" x1="135" y1="72" x2="135" y2="315"/>
+  <line class="line dashed" x1="385" y1="72" x2="385" y2="315"/>
+  <line class="line dashed" x1="635" y1="72" x2="635" y2="315"/>
+  <path class="arrow" d="M 135,100 H 383"/>
+  <text x="260" y="94" text-anchor="middle" class="small">messages + stop=["Observation:"]</text>
+  <path class="arrow" d="M 385,140 H 137"/>
+  <text x="260" y="134" text-anchor="middle" class="small">Thought: ... Action: calculate[(1200-60)*25]</text>
+  <rect x="40" y="152" width="190" height="30" rx="6" class="box-warn"/>
+  <text x="135" y="171" text-anchor="middle" class="small">regex parses tool + input</text>
+  <path class="arrow" d="M 135,205 H 633"/>
+  <text x="385" y="199" text-anchor="middle" class="small">calculate("(1200-60)*25")</text>
+  <path class="arrow" d="M 635,240 H 137"/>
+  <text x="385" y="234" text-anchor="middle" class="small">"28500"</text>
+  <path class="arrow" d="M 135,280 H 383"/>
+  <text x="260" y="274" text-anchor="middle" class="small">"Observation: 28500" (next turn)</text>
+</svg>
+<figcaption>The <a class="term" href="glossary.html#stop-sequence">stop sequence</a> stops the model before it can invent its own Observation. <strong>Only your code produces observations, so the facts are real.</strong></figcaption>
+</figure>
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Timeline of the real 8-step ReAct run with one wasted step at the start and a bad comparison at the end">
+  <text x="380" y="22" class="title" text-anchor="middle">Real run (first verification, max_steps=8): what each step did</text>
+  <rect x="20" y="50" width="84" height="56" rx="6" class="box-bad"/>
+  <text x="62" y="72" text-anchor="middle" class="small">1 lookup</text>
+  <text x="62" y="90" text-anchor="middle" class="small">"region"</text>
+  <rect x="112" y="50" width="84" height="56" rx="6" class="box-info"/>
+  <text x="154" y="72" text-anchor="middle" class="small">2 lookup</text>
+  <text x="154" y="90" text-anchor="middle" class="small">north</text>
+  <rect x="204" y="50" width="84" height="56" rx="6" class="box-ok"/>
+  <text x="246" y="72" text-anchor="middle" class="small">3 calc</text>
+  <text x="246" y="90" text-anchor="middle" class="small">28500</text>
+  <rect x="296" y="50" width="84" height="56" rx="6" class="box-info"/>
+  <text x="338" y="72" text-anchor="middle" class="small">4 lookup</text>
+  <text x="338" y="90" text-anchor="middle" class="small">south</text>
+  <rect x="388" y="50" width="84" height="56" rx="6" class="box-ok"/>
+  <text x="430" y="72" text-anchor="middle" class="small">5 calc</text>
+  <text x="430" y="90" text-anchor="middle" class="small">26460</text>
+  <rect x="480" y="50" width="84" height="56" rx="6" class="box-info"/>
+  <text x="522" y="72" text-anchor="middle" class="small">6 lookup</text>
+  <text x="522" y="90" text-anchor="middle" class="small">west</text>
+  <rect x="572" y="50" width="84" height="56" rx="6" class="box-ok"/>
+  <text x="614" y="72" text-anchor="middle" class="small">7 calc</text>
+  <text x="614" y="90" text-anchor="middle" class="small">27000</text>
+  <rect x="664" y="50" width="84" height="56" rx="6" class="box-bad"/>
+  <text x="706" y="72" text-anchor="middle" class="small">8 calc</text>
+  <text x="706" y="90" text-anchor="middle" class="small">a-b-c ?!</text>
+  <text x="62" y="130" text-anchor="middle" class="small">wasted:</text>
+  <text x="62" y="146" text-anchor="middle" class="small">copied the</text>
+  <text x="62" y="162" text-anchor="middle" class="small">placeholder</text>
+  <text x="430" y="138" text-anchor="middle" class="label">all three numbers exact, because a tool did the maths</text>
+  <text x="706" y="130" text-anchor="middle" class="small">nonsense</text>
+  <text x="706" y="146" text-anchor="middle" class="small">comparison,</text>
+  <text x="706" y="162" text-anchor="middle" class="small">then out of steps</text>
+  <rect x="200" y="190" width="360" height="40" rx="8" class="box-warn"/>
+  <text x="380" y="215" text-anchor="middle" class="small">fix applied: max_steps raised from 8 to 12</text>
+</svg>
+<figcaption>ReAct got every number <em>exactly</em> right (the calculator did the arithmetic), but the small model wasted step 1 and ran out of steps before writing a Final Answer. <strong>Step limits are a safety net; set them with room to spare.</strong></figcaption>
+</figure>
+
+<h2>3 · Systematic prompt refinement</h2>
+<details class="primer">
+<summary>New to this? Refining a prompt like an engineer</summary>
+<p>Most people tweak prompts by feel: change three things, look at one answer, decide it is "better". Systematic
+refinement treats it like an experiment. You split the prompt into its parts (Role, Task, Context, Examples, Output
+format), change <strong>one</strong> part per version, and measure every version with the same automatic check. Here the
+check is a <a class="term" href="glossary.html#pydantic">Pydantic</a> model: an answer either parses into the
+<code>DietReport</code> shape or it does not.</p>
+</details>
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="The five components of a prompt stacked: role, task, context, examples, output format">
+  <text x="380" y="22" class="title" text-anchor="middle">The five parts you can refine, one at a time</text>
+  <rect x="140" y="40" width="480" height="34" rx="6" class="box-solid"/>
+  <text x="380" y="62" text-anchor="middle" class="on-solid">Role &#8212; "You are a registered dietitian"</text>
+  <rect x="140" y="80" width="480" height="34" rx="6" class="box-info"/>
+  <text x="380" y="102" text-anchor="middle">Task &#8212; "Analyze this recipe"</text>
+  <rect x="140" y="120" width="480" height="34" rx="6" class="box2"/>
+  <text x="380" y="142" text-anchor="middle">Context &#8212; "a client who is allergic to gluten"</text>
+  <rect x="140" y="160" width="480" height="34" rx="6" class="box"/>
+  <text x="380" y="182" text-anchor="middle">Examples &#8212; one sample JSON answer (one-shot)</text>
+  <rect x="140" y="200" width="480" height="34" rx="6" class="box-ok"/>
+  <text x="380" y="222" text-anchor="middle">Output format &#8212; "reply ONLY with JSON in exactly this shape"</text>
+</svg>
+<figcaption>A prompt is made of parts. Systematic <a class="term" href="glossary.html#prompt-refinement">prompt refinement</a> changes <strong>one part per version</strong> and measures the result, so you know which change helped.</figcaption>
+</figure>
+<div class="code-tabs"><pre data-file="week7-py/src/reasoning.py" data-lang="py" data-tag="lines 96–140" data-start="96"><code># ---------------------------------------------------------------- 3. Prompt refinement
+class DietReport(BaseModel):
+    dish: str
+    calories_estimate: int
+    vegetarian: bool
+    allergens: list[str]
+    swap_suggestion: str
+
+
+RECIPE = "Pancakes: 2 eggs, 200 g wheat flour, 300 ml milk, 1 tbsp butter, maple syrup."
+
+# Each version changes ONE component (role, task, context, examples, output format).
+PROMPTS = {
+    "v1 bare task": "Analyze this recipe: {recipe}",
+    "v2 + role": "You are a registered dietitian. Analyze this recipe: {recipe}",
+    "v3 + output format": (
+        "You are a registered dietitian. Analyze this recipe and reply ONLY with JSON "
+        "with keys dish, calories_estimate, vegetarian, allergens, swap_suggestion.\n"
+        "Recipe: {recipe}"
+    ),
+    "v4 + context + example": (
+        "You are a registered dietitian advising a client who is allergic to gluten.\n"
+        "Analyze the recipe and reply ONLY with JSON in exactly this shape:\n"
+        '{{"dish": "Omelette", "calories_estimate": 320, "vegetarian": true, '
+        '"allergens": ["eggs", "milk"], "swap_suggestion": "Use olive oil instead of butter"}}\n'
+        "allergens lists every common allergen present (gluten, eggs, milk, nuts, soy...). "
+        "calories_estimate is a whole number for the full recipe. "
+        "swap_suggestion must address the client's gluten allergy.\n"
+        "Recipe: {recipe}"
+    ),
+}
+
+
+def refinement_demo() -&gt; None:
+    for name, template in PROMPTS.items():
+        reply = ask(template.format(recipe=RECIPE))
+        try:
+            report = DietReport.model_validate_json(reply.strip().strip("`").removeprefix("json"))
+            names = " ".join(report.allergens).lower()
+            verdict = f"VALID  gluten flagged={'gluten' in names or 'wheat' in names}"
+        except ValidationError:
+            verdict = "INVALID (not the JSON shape we need)"
+        print(f"\n=== {name} -&gt; {verdict}\n{reply.strip()[:300]}")
+
+</code></pre><pre data-file="week7-ts/src/reasoning.ts" data-lang="ts" data-tag="lines 80–123" data-start="80"><code>// ---------------------------------------------------------------- 3. Prompt refinement
+const DietReport = z.object({
+  dish: z.string(),
+  calories_estimate: z.number().int(),
+  vegetarian: z.boolean(),
+  allergens: z.array(z.string()),
+  swap_suggestion: z.string(),
+});
+
+const RECIPE = "Pancakes: 2 eggs, 200 g wheat flour, 300 ml milk, 1 tbsp butter, maple syrup.";
+
+// Each version changes ONE component (role, task, context, examples, output format).
+const PROMPTS: Record&lt;string, string&gt; = {
+  "v1 bare task": "Analyze this recipe: {recipe}",
+  "v2 + role": "You are a registered dietitian. Analyze this recipe: {recipe}",
+  "v3 + output format":
+    "You are a registered dietitian. Analyze this recipe and reply ONLY with JSON " +
+    "with keys dish, calories_estimate, vegetarian, allergens, swap_suggestion.\nRecipe: {recipe}",
+  "v4 + context + example":
+    "You are a registered dietitian advising a client who is allergic to gluten.\n" +
+    "Analyze the recipe and reply ONLY with JSON in exactly this shape:\n" +
+    '{"dish": "Omelette", "calories_estimate": 320, "vegetarian": true, ' +
+    '"allergens": ["eggs", "milk"], "swap_suggestion": "Use olive oil instead of butter"}\n' +
+    "allergens lists every common allergen present (gluten, eggs, milk, nuts, soy...). " +
+    "calories_estimate is a whole number for the full recipe. " +
+    "swap_suggestion must address the gluten allergy of the client.\nRecipe: {recipe}",
+};
+
+async function refinementDemo() {
+  for (const [name, template] of Object.entries(PROMPTS)) {
+    const reply = await ask(template.replace("{recipe}", RECIPE));
+    let verdict = "INVALID (not the JSON shape we need)";
+    try {
+      const cleaned = reply.trim().replace(/^```(json)?|```$/g, "");
+      const report = DietReport.parse(JSON.parse(cleaned));
+      const names = report.allergens.join(" ").toLowerCase();
+      verdict = `VALID  gluten flagged=${names.includes("gluten") || names.includes("wheat")}`;
+    } catch {
+      /* stays INVALID */
+    }
+    console.log(`\n=== ${name} -&gt; ${verdict}\n${reply.trim().slice(0, 300)}`);
+  }
+}
+</code></pre></div>
+<h4>Line by line</h4>
+<p>Line numbers follow the <strong>Python</strong> tab.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>97-102</td><td><code>class DietReport(BaseModel): ...</code></td><td>The target shape and the judge: five typed fields. In TypeScript the same job is done by a <code>zod</code> schema.</td></tr>
+<tr><td>108-126</td><td><code>"v1 bare task" ... "v4 + context + example"</code></td><td>Four versions. Each adds exactly one component: role, then output format, then context plus a one-shot example of the exact JSON.</td></tr>
+<tr><td>133</td><td><code>report = DietReport.model_validate_json(reply.strip().strip("`").removeprefix("json"))</code></td><td>Strip a possible Markdown fence, then validate. Any missing field or wrong type raises <code>ValidationError</code>.</td></tr>
+<tr><td>134-135</td><td><code>verdict = f"VALID  gluten flagged={...}"</code></td><td>A second, task-specific check: did the answer notice the gluten (wheat) in the recipe?</td></tr>
+</table></div>
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Chart of prompt versions v1 to v4: only v4 passes the Pydantic check">
+  <text x="380" y="22" class="title" text-anchor="middle">Real run: did each prompt version pass the Pydantic check?</text>
+  <line class="line" x1="90" y1="200" x2="720" y2="200"/>
+  <text x="80" y="204" text-anchor="end" class="small">fail</text>
+  <text x="80" y="64" text-anchor="end" class="small">pass</text>
+  <line class="line dashed" x1="90" y1="60" x2="720" y2="60"/>
+  <rect x="130" y="180" width="90" height="20" class="box-bad"/>
+  <text x="175" y="222" text-anchor="middle" class="label">v1 bare</text>
+  <text x="175" y="174" text-anchor="middle" class="small">prose</text>
+  <rect x="280" y="180" width="90" height="20" class="box-bad"/>
+  <text x="325" y="222" text-anchor="middle" class="label">v2 + role</text>
+  <text x="325" y="174" text-anchor="middle" class="small">nicer prose</text>
+  <rect x="430" y="130" width="90" height="70" class="box-warn"/>
+  <text x="475" y="222" text-anchor="middle" class="label">v3 + format</text>
+  <text x="475" y="118" text-anchor="middle" class="small">JSON, wrong type</text>
+  <text x="475" y="104" text-anchor="middle" class="small">(swap = object)</text>
+  <rect x="580" y="60" width="90" height="140" class="box-ok"/>
+  <text x="625" y="222" text-anchor="middle" class="label">v4 + context</text>
+  <text x="625" y="238" text-anchor="middle" class="label">+ example</text>
+  <text x="625" y="52" text-anchor="middle" class="small">valid JSON</text>
+</svg>
+<figcaption>Each version adds one component. The role made the tone better but not usable; the format request gave JSON with one wrong field type; the example finally fixed the shape. <strong>Numbers, not feelings, tell you a prompt improved.</strong></figcaption>
+</figure>
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Comparison of chain-of-thought, hand-written ReAct and API function calling">
+  <text x="380" y="22" class="title" text-anchor="middle">CoT vs ReAct vs function calling</text>
+  <rect x="20" y="40" width="230" height="190" rx="10" class="box"/>
+  <text x="135" y="64" text-anchor="middle" class="label">Chain-of-Thought</text>
+  <text x="135" y="94" text-anchor="middle" class="small">one call, reasoning only</text>
+  <text x="135" y="116" text-anchor="middle" class="small">no tools, no outside facts</text>
+  <text x="135" y="138" text-anchor="middle" class="small">arithmetic can be wrong</text>
+  <text x="135" y="176" text-anchor="middle" class="small">use for: logic, planning,</text>
+  <text x="135" y="196" text-anchor="middle" class="small">explaining a decision</text>
+  <rect x="265" y="40" width="230" height="190" rx="10" class="box-info"/>
+  <text x="380" y="64" text-anchor="middle" class="label">ReAct (by hand)</text>
+  <text x="380" y="94" text-anchor="middle" class="small">many calls, reason + act</text>
+  <text x="380" y="116" text-anchor="middle" class="small">tools give real facts</text>
+  <text x="380" y="138" text-anchor="middle" class="small">you parse plain text</text>
+  <text x="380" y="176" text-anchor="middle" class="small">use for: seeing the loop,</text>
+  <text x="380" y="196" text-anchor="middle" class="small">models without tool support</text>
+  <rect x="510" y="40" width="230" height="190" rx="10" class="box-ok"/>
+  <text x="625" y="64" text-anchor="middle" class="label">Function calling (Week 2)</text>
+  <text x="625" y="94" text-anchor="middle" class="small">the same loop, but the API</text>
+  <text x="625" y="116" text-anchor="middle" class="small">returns structured tool calls</text>
+  <text x="625" y="138" text-anchor="middle" class="small">no regex, fewer format errors</text>
+  <text x="625" y="176" text-anchor="middle" class="small">use for: production agents</text>
+  <text x="625" y="196" text-anchor="middle" class="small">(Agents SDK, LangGraph...)</text>
+</svg>
+<figcaption>The tool loops of Weeks 1&#8211;6 <em>are</em> ReAct: the API just formats the Action for you as a <a class="term" href="glossary.html#tool-call">tool call</a>. <strong>Writing it by hand once shows what the frameworks hide.</strong></figcaption>
+</figure>
+
+<h2>The main block</h2>
+<div class="code-tabs"><pre data-file="week7-py/src/reasoning.py" data-lang="py" data-tag="lines 141–148" data-start="141"><code>if __name__ == "__main__":
+    print("\n########## 1. Chain-of-Thought ##########")
+    chain_of_thought_demo()
+    print("\n########## 2. ReAct ##########")
+    answer = react("Which region has the highest net revenue, (units - returns) x price?")
+    print("\nFINAL:", answer)
+    print("\n########## 3. Prompt refinement ##########")
+    refinement_demo()</code></pre><pre data-file="week7-ts/src/reasoning.ts" data-lang="ts" data-tag="lines 124–129" data-start="124"><code>console.log("\n########## 1. Chain-of-Thought ##########");
+await chainOfThoughtDemo();
+console.log("\n########## 2. ReAct ##########");
+console.log("\nFINAL:", await react("Which region has the highest net revenue, (units - returns) x price?"));
+console.log("\n########## 3. Prompt refinement ##########");
+await refinementDemo();</code></pre></div>
+<p>Run it with <code>uv run python src/reasoning.py</code> (Python) or <code>npm run reasoning</code> (TypeScript),
+with Ollama running and <code>llama3.2</code> pulled.</p>
+
+<h2>The real output</h2>
+<p>This is the first verification run on a laptop CPU with <code>llama3.2</code> (about 9 minutes). At the time
+<code>max_steps</code> was 8 and the gluten check looked only for the word "gluten"; both were changed after this run
+(to 12, and to also accept "wheat"), so the current code would print <code>gluten flagged=True</code> for v4.</p>
+<pre data-file="output (first run)" data-lang="text"><code>########## 1. Chain-of-Thought ##########
+=== Direct answer ===
+ North
+
+=== Chain-of-Thought answer ===
+ To find the net revenue for each region, we need to calculate the units sold, returns, and then apply the formula: Net Revenue = (Units - Returns) x Price.
+
+North Region:
+Units sold = 1200 - 60 = 1140
+Net Revenue = (1140 - 60) x $25 = 1080 x $25 = $27,000
+
+South Region:
+Units sold = 900 - 18 = 882
+Net Revenue = (882 - 18) x $30 = 864 x $30 = $25,920
+
+West Region:
+Units sold = 1500 - 150 = 1350
+Net Revenue = (1350 - 150) x $20 = 1200 x $20 = $24,000
+
+ANSWER: North
+
+(check in Python: the correct region is north)
+
+########## 2. ReAct ##########
+--- step 1 ---
+Thought: Look up sales for each region to calculate net revenue.
+Action: lookup_sales[region]
+Observation: No data for region 'region'.
+--- step 2 ---
+Thought: Provide a default region to look up sales.
+Action: lookup_sales[north]
+Observation: {"units": 1200, "price": 25.0, "returns": 60}
+--- step 3 ---
+Thought: Calculate net revenue for the north region.
+Action: calculate[(1200-60)*25]
+Observation: 28500
+--- step 4 ---
+Thought: Look up sales for the south and west regions to calculate net revenue.
+Action: lookup_sales[south]
+Observation: {"units": 900, "price": 30.0, "returns": 18}
+--- step 5 ---
+Thought: Calculate net revenue for the south region.
+Action: calculate[(900-18)*30]
+Observation: 26460
+--- step 6 ---
+Thought: Look up sales for the west region to calculate net revenue.
+Action: lookup_sales[west]
+Observation: {"units": 1500, "price": 20.0, "returns": 150}
+--- step 7 ---
+Thought: Calculate net revenue for the west region.
+Action: calculate[(1500-150)*20]
+Observation: 27000
+--- step 8 ---
+Thought: Compare net revenues for each region to find the highest.
+Action: calculate[28500-26460-27000]
+Observation: -24960
+
+FINAL: Stopped: too many steps.
+
+########## 3. Prompt refinement ##########
+
+=== v1 bare task -&gt; INVALID (not the JSON shape we need)
+This recipe appears to be a basic pancake recipe. Here's a breakdown of the ingredients and their quantities:
+
+1. Eggs: 2 eggs are a standard amount for a pancake recipe, providing moisture, richness, and structure.
+2. Wheat flour: 200g is a relatively standard amount for a pancake recipe, which sho
+
+=== v2 + role -&gt; INVALID (not the JSON shape we need)
+As a registered dietitian, I'll analyze the recipe and provide some feedback on its nutritional content.
+
+**Positive aspects:**
+
+1. Eggs: Eggs are an excellent source of protein, which is essential for muscle growth and repair.
+2. Wheat flour: Whole wheat flour is a good source of fiber, vitamins, a
+
+=== v3 + output format -&gt; INVALID (not the JSON shape we need)
+{"dish": "Pancakes", "calories_estimate": 420, "vegetarian": true, "allergens": ["Eggs", "Dairy"], "swap_suggestion": {"Eggs": "Flaxseed eggs", "Dairy": "Non-dairy milk"}}
+
+=== v4 + context + example -&gt; VALID  gluten flagged=False
+{"dish": "Pancakes", "calories_estimate": 0, "vegetarian": false, "allergens": ["wheat", "eggs", "milk", "butter"], "swap_suggestion": "Use gluten-free flour instead of wheat flour"}</code></pre>
+<p>And the latest run of the current code (<code>max_steps=12</code>, wheat counts as gluten), about 4 minutes:</p>
+<pre data-file="output (latest run, week7-py/runs/reasoning.txt)" data-lang="text"><code>
+########## 1. Chain-of-Thought ##########
+=== Direct answer ===
+ West
+
+=== Chain-of-Thought answer ===
+ To find the net revenue for each region, we need to calculate the units sold, returns, and then apply the formula: Net Revenue = (Units - Returns) x Price.
+
+North Region:
+Units sold = 1200 - 60 = 1140
+Net Revenue = (1140 - 60) x $25 = 1080 x $25 = $27,000
+
+South Region:
+Units sold = 900 - 18 = 882
+Net Revenue = (882 - 18) x $30 = 864 x $30 = $25,920
+
+West Region:
+Units sold = 1500 - 150 = 1350
+Net Revenue = (1350 - 150) x $20 = 1200 x $20 = $24,000
+
+ANSWER: North
+
+(check in Python: the correct region is north)
+
+########## 2. ReAct ##########
+--- step 1 ---
+Thought: Calculate the net revenue for each region using the lookup_sales function.
+Action: lookup_sales[north]
+Observation: {"units": 1200, "price": 25.0, "returns": 60}
+--- step 2 ---
+Thought: Calculate the net revenue for the north region.
+Action: calculate[(1200-60)*25]
+Observation: 28500
+--- step 3 ---
+Thought: Calculate the net revenue for the south region.
+Action: lookup_sales[south]
+Observation: {"units": 900, "price": 30.0, "returns": 18}
+--- step 4 ---
+Thought: Calculate the net revenue for the south region.
+Action: calculate[(900-18)*30]
+Observation: 26460
+--- step 5 ---
+Thought: Calculate the net revenue for the west region.
+Action: lookup_sales[west]
+Observation: {"units": 1500, "price": 20.0, "returns": 150}
+--- step 6 ---
+Thought: Calculate the net revenue for the west region.
+Action: calculate[(1500-150)*20]
+Observation: 27000
+--- step 7 ---
+Thought: Compare the net revenues of each region to find the highest.
+Action: calculate[28500-26460+27000]
+Observation: 29040
+--- step 8 ---
+Thought: I have the answer.
+Final Answer: 29040
+
+FINAL: 29040
+
+########## 3. Prompt refinement ##########
+
+=== v1 bare task -&gt; INVALID (not the JSON shape we need)
+This recipe appears to be a basic pancake recipe. Here's a breakdown of the ingredients and their quantities:
+
+1. Eggs: 2 eggs are a standard amount for a pancake recipe, providing moisture, richness, and structure.
+2. Wheat flour: 200g is a relatively standard amount for a pancake recipe, which sho
+
+=== v2 + role -&gt; INVALID (not the JSON shape we need)
+As a registered dietitian, I'll analyze the recipe and provide some feedback on its nutritional content.
+
+**Positive aspects:**
+
+1. Eggs: Eggs are an excellent source of protein, which is essential for muscle growth and repair.
+2. Wheat flour: Whole wheat flour is a good source of fiber, vitamins, a
+
+=== v3 + output format -&gt; INVALID (not the JSON shape we need)
+{"dish": "Pancakes", "calories_estimate": 420, "vegetarian": true, "allergens": ["Eggs", "Dairy"], "swap_suggestion": {"Eggs": "Flaxseed eggs", "Dairy": "Non-dairy milk"}}
+
+=== v4 + context + example -&gt; VALID  gluten flagged=True
+{"dish": "Pancakes", "calories_estimate": 0, "vegetarian": false, "allergens": ["wheat", "eggs", "milk"], "swap_suggestion": "Use gluten-free flour instead of wheat flour"}
+
+real	4m21.743s
+user	0m0.000s
+sys	0m0.077s</code></pre>
+
+<h3>What the small model got wrong (and what that teaches)</h3>
+<ul>
+<li><strong>Direct answer:</strong> "North" in the first run, "West" (wrong) in the latest run. Without room to reason, the answer is a coin toss.</li>
+<li><strong>CoT arithmetic:</strong> right answer in both runs, wrong working: returns were subtracted twice. Visible steps let us catch it.</li>
+<li><strong>ReAct step 1:</strong> the model copied the placeholder word <code>region</code> from the tool description. The friendly error let it recover on step 2.</li>
+<li><strong>ReAct's last steps:</strong> both runs collected all three exact numbers (28500, 26460, 27000), then "compared" them with meaningless arithmetic. The first run ran out of steps; the latest run (12 steps allowed) even wrote <code>Final Answer: 29040</code>, a number that is not a region at all. Tools make the facts exact; the judgement is still the model&#x27;s job, so check final answers with code too (here: is it one of north, south, west?).</li>
+<li><strong>v4 calories = 0:</strong> the JSON was valid but the value is silly. A schema checks <em>shape</em>, not <em>sense</em>; add range checks (for example a Pydantic <code>Field(gt=0)</code>) when values matter.</li>
+</ul>
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Decision tree for choosing between a plain prompt, chain-of-thought and ReAct">
+  <text x="380" y="22" class="title" text-anchor="middle">Which technique should I reach for?</text>
+  <rect x="270" y="38" width="220" height="40" rx="8" class="box-solid"/>
+  <text x="380" y="63" text-anchor="middle" class="on-solid">Does it need outside facts or exact maths?</text>
+  <rect x="60" y="120" width="230" height="40" rx="8" class="box"/>
+  <text x="175" y="145" text-anchor="middle">Is it multi-step reasoning?</text>
+  <rect x="470" y="120" width="230" height="40" rx="8" class="box-ok"/>
+  <text x="585" y="140" text-anchor="middle">ReAct / function calling</text>
+  <text x="585" y="155" text-anchor="middle" class="small">tools fetch and compute</text>
+  <rect x="10" y="200" width="160" height="40" rx="8" class="box-info"/>
+  <text x="90" y="225" text-anchor="middle">Chain-of-Thought</text>
+  <rect x="190" y="200" width="160" height="40" rx="8" class="box2"/>
+  <text x="270" y="225" text-anchor="middle">plain prompt</text>
+  <path class="arrow" d="M 330,78 L 200,118"/>
+  <text x="240" y="96" class="small">no</text>
+  <path class="arrow-ok" d="M 430,78 L 560,118"/>
+  <text x="510" y="96" class="small">yes</text>
+  <path class="arrow" d="M 140,160 L 100,198"/>
+  <text x="100" y="182" class="small">yes</text>
+  <path class="arrow" d="M 210,160 L 255,198"/>
+  <text x="245" y="182" class="small">no</text>
+</svg>
+<figcaption>A quick rule of thumb. In every case, refine the prompt systematically and check the output with code.</figcaption>
+</figure>
+
+<div class="callout">
+<strong>Honesty note.</strong> The Python script was run against local Ollama (<code>llama3.2</code>) and the
+output above is real. The TypeScript version (<code>reasoning.ts</code>) was type-checked with <code>tsc</code> but not
+run for this guide. A stronger model (OpenAI, or a bigger local model via <code>MODEL=...</code> in <code>.env</code>)
+makes far fewer of the mistakes shown; the mechanism is the same.
+</div>
+
+<div class="recap"><strong>Recap</strong>
+<ul>
+<li><strong>Chain-of-Thought</strong> is a prompt that asks for step-by-step working; it helps the model reason and lets you check the steps.</li>
+<li><strong>ReAct</strong> alternates Thought, Action and Observation. Your code runs the tools; a <strong>stop sequence</strong> keeps the model from inventing observations; <code>max_steps</code> bounds the loop.</li>
+<li>Tools such as a (safe) calculator give exact facts where the model&#x27;s own arithmetic fails.</li>
+<li><strong>Refine prompts systematically:</strong> one component per version (Role, Task, Context, Examples, Output format), each measured by the same automatic check.</li>
+<li>Function calling in Weeks 1&#8211;6 is ReAct with the Action formatted by the API.</li>
+</ul>
+</div>
+
+<nav class="pager">
+<a class="prev" href="30-w6d5.html"><small>← Previous · Step 30</small>Week 6 Day 5 · The trading floor, and choosing a framework</a>
+<a class="next" href="32-w7d2.html"><small>Next · Step 32 →</small>Week 7 · Bonus 2 — Self-Fixing Code: the Unit-Test Feedback Loop</a>
+</nav>
+</main>
+</body>
+</html>
