@@ -66,6 +66,36 @@ The React app **never imports langchain** - it only `fetch`es the API - so the b
 bundle stays tiny and vite never tries to bundle the RAG stack. With no `OPENAI_API_KEY`
 the route returns a clear `400` JSON error instead of crashing.
 
+## Run with Claude + Gemini (no OpenAI key)
+
+A second version uses **Claude** (`claude-haiku-5-5`) to answer and a **local, free
+embedding model** (`Xenova/all-MiniLM-L6-v2`, run on your CPU by `@huggingface/transformers`)
+to embed. Claude has no embeddings API, so the embeddings stay on your machine (about 90 MB,
+downloaded once on the first run; 384 dimensions instead of text-embedding-3-small's 1,536).
+Week 5 makes no Gemini calls.
+
+```bash
+npm install
+cp .env.example .env     # then fill in ANTHROPIC_API_KEY=
+npm run ingest:claude    # no key needed: embeddings are local
+npm run ask:claude       # or: npm run ask:claude "How much is Carllm?"
+npm run api:claude       # the same /api/ask for the React app (npm run web), answered by Claude
+```
+
+- `src/ingest_claude.ts` - same as `ingest.ts`, with a small `LocalEmbeddings` class
+  (LangChain's `Embeddings` interface on top of a `feature-extraction` pipeline).
+- `src/rag_claude.ts` - same as `rag.ts`. The chat call uses `@anthropic-ai/sdk` directly,
+  because this project is on LangChain.js 0.3, and `@langchain/anthropic` 0.3 sends default
+  `temperature`/`top_p` values that current Claude models reject. (`@langchain/anthropic` 1.x,
+  with `@langchain/core` 1.x, works.)
+- `server/index_claude.ts` - same as `server/index.ts`, built on `rag_claude.ts`. The React app
+  does not change.
+
+`@langchain/community`'s `HuggingFaceTransformersEmbeddings` would also work, but its
+peer dependencies clash with this project's `dotenv` version, so the class is written out.
+If npm blocks the `onnxruntime-node` / `sharp` install scripts, the embeddings still run
+(the CPU binaries ship inside the package). See `RUN-NOTES-claude.md` for a real run.
+
 ## Build
 
 ```bash

@@ -6,9 +6,9 @@
 <title>34 · Week 6 · Day 4 — How Well Do Frontier Models Price?</title>
 <meta name="description" content="Test GPT-4o-mini and Claude on the pricing task out of the box, compare them with the baselines and with humans, and see where frontier models shine.">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
-<link rel="stylesheet" href="assets/style.css?v=20261117">
+<link rel="stylesheet" href="assets/style.css?v=20261215">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
-<script src="assets/app.js?v=20261117" defer></script>
+<script src="assets/app.js?v=20261215" defer></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
@@ -305,7 +305,8 @@ class Tester:
 
     @classmethod
     def test(cls, function, data):
-        cls(function, data).run()</code></pre></div><p>And in <code>day4.ipynb</code>:</p><div class="code-tabs"><pre data-file="week6/day4.ipynb" data-lang="py" data-tag="as in the video (still runs today)"><code># imports
+        cls(function, data).run()</code></pre></div><p>And in <code>day4.ipynb</code>:</p><div class="callout" data-prov="claude"><p><strong>Claude + Gemini version.</strong> The frontier models here are all Claude: <strong>Haiku</strong> stands in for gpt-4o-mini, <strong>Opus</strong> for the bigger GPT, and the course's own Claude call moves to the current <strong>Sonnet</strong>. Three differences matter for price estimates: the system prompt is a separate <code>system=</code> argument; current Claude models reject the pre-filled assistant message <code>"Price is $"</code>, so <code>messages_for</code> returns only the user message; and <code>max_tokens</code> is required and needs room (1000), because the models may think briefly before the number and thinking counts toward the limit. Claude has no <code>seed</code> or <code>temperature</code> option here, so repeated runs can differ slightly.</p></div>
+<div class="code-tabs"><pre data-file="week6/day4.ipynb" data-lang="py" data-tag="as in the video (still runs today)"><code># imports
 
 import os
 import re
@@ -341,6 +342,70 @@ login(hf_token, add_to_git_credential=True)
 
 openai = OpenAI()
 claude = Anthropic()
+
+%matplotlib inline
+
+# Let's avoid curating all our data again! Load in the pickle files:
+
+with open('train.pkl', 'rb') as file:
+    train = pickle.load(file)
+
+with open('test.pkl', 'rb') as file:
+    test = pickle.load(file)
+
+# Write the test set to a CSV
+
+import csv
+with open('human_input.csv', 'w') as csvfile:
+    writer = csv.writer(csvfile)
+    for t in test[:250]:
+        writer.writerow([t.test_prompt(), 0])
+
+# Read it back in
+
+human_predictions = []
+with open('human_output.csv', 'r') as csvfile:
+    reader = csv.reader(csvfile)
+    for row in reader:
+        human_predictions.append(float(row[1]))
+
+def human_pricer(item):
+    idx = test.index(item)
+    return human_predictions[idx]
+
+Tester.test(human_pricer, test)</code></pre><pre data-file="week6/day4.ipynb" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code># imports
+
+import os
+import re
+import math
+import json
+import random
+from dotenv import load_dotenv
+from huggingface_hub import login
+from items import Item
+import matplotlib.pyplot as plt
+import numpy as np
+import pickle
+from collections import Counter
+from anthropic import Anthropic
+
+# moved our Tester into a separate package
+# call it with Tester.test(function_name, test_dataset)
+
+from testing import Tester
+
+# environment
+
+load_dotenv()
+os.environ['ANTHROPIC_API_KEY'] = os.getenv('ANTHROPIC_API_KEY', 'your-key-if-not-using-env')
+os.environ['HF_TOKEN'] = os.getenv('HF_TOKEN', 'your-key-if-not-using-env')
+
+# Log in to HuggingFace
+
+hf_token = os.environ['HF_TOKEN']
+login(hf_token, add_to_git_credential=True)
+
+claude = Anthropic()  # reads ANTHROPIC_API_KEY; no OpenAI client
 
 %matplotlib inline
 
@@ -496,7 +561,53 @@ def gpt_4o_mini(item):
 
 test[0].price
 
-Tester.test(gpt_4o_mini, test)</code></pre></div>
+Tester.test(gpt_4o_mini, test)</code></pre><pre data-file="week6/day4.ipynb" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code># First let's work on a good prompt for a Frontier model
+# Notice that I'm removing the " to the nearest dollar"
+# When we train our own models, we'll need to make the problem as easy as possible, 
+# but a Frontier model needs no such simplification.
+
+# Claude takes the system prompt as a separate argument, and current Claude models
+# reject a pre-filled assistant message ("Price is $"), so messages_for returns
+# just the user message and the system prompt is a constant.
+
+system_message = "You estimate prices of items. Reply only with the price, no explanation"
+
+def messages_for(item):
+    user_prompt = item.test_prompt().replace(" to the nearest dollar","").replace("\n\nPrice is $","")
+    return [
+        {"role": "user", "content": user_prompt}
+    ]
+
+# Try this out
+
+messages_for(test[0])
+
+# A utility function to extract the price from a string
+
+def get_price(s):
+    s = s.replace('$','').replace(',','')
+    match = re.search(r"[-+]?\d*\.\d+|\d+", s)
+    return float(match.group()) if match else 0
+
+get_price("The price is roughly $99.99 because blah blah")
+
+# The small, cheap model (gpt-4o-mini in the video): Claude Haiku.
+# max_tokens is required; 1000 leaves room in case Haiku thinks briefly first
+# (thinking counts toward the limit). No seed and no temperature on Claude.
+
+def claude_haiku(item):
+    response = claude.messages.create(
+        model="claude-haiku-5-5",
+        max_tokens=1000,
+        system=system_message,
+        messages=messages_for(item)
+    )
+    reply = next(b.text for b in response.content if b.type == "text")
+    return get_price(reply)
+
+test[0].price
+
+Tester.test(claude_haiku, test)</code></pre></div>
 <div data-only="py">
 <h4>Line by line</h4>
 <p>Line numbers follow the <strong>As in the video</strong> block.</p>
@@ -621,7 +732,36 @@ def claude_3_point_5_sonnet(item):
     reply = response.content[0].text
     return get_price(reply)
 
-Tester.test(claude_3_point_5_sonnet, test)</code></pre></div>
+Tester.test(claude_3_point_5_sonnet, test)</code></pre><pre data-file="week6/day4.ipynb" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code># The bigger model (gpt-4o-2024-08-06 in the video): Claude Opus, the frontier Claude model.
+# Opus thinks briefly before it answers, so it returns a "thinking" block first: take the
+# text block, and leave max_tokens room for the thinking. No seed: Claude has no seed option.
+
+def claude_opus_frontier(item):
+    response = claude.messages.create(
+        model="claude-opus-5-5",
+        max_tokens=1000,
+        system=system_message,
+        messages=messages_for(item)
+    )
+    reply = next(b.text for b in response.content if b.type == "text")
+    return get_price(reply)
+
+Tester.test(claude_opus_frontier, test)
+
+# Claude Sonnet (claude-3-5-sonnet-20240620 in the video), the mid-size Claude model.
+# messages_for already returns only the user message (no prefill), so it is used as is.
+
+def claude_sonnet(item):
+    response = claude.messages.create(
+        model="claude-sonnet-5-5",
+        max_tokens=1000,
+        system=system_message,
+        messages=messages_for(item)
+    )
+    reply = next(b.text for b in response.content if b.type == "text")
+    return get_price(reply)
+
+Tester.test(claude_sonnet, test)</code></pre></div>
 <div data-only="py">
 <h4>Line by line</h4>
 <p>Line numbers follow the <strong>As in the video</strong> block.</p>

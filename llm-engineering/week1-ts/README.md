@@ -24,6 +24,26 @@ npm run day5          # Day 5: pick relevant links as JSON, then stream a compan
 `npm run day1 -- https://example.com` and `npm run day5 -- "Company" https://example.com` take arguments.
 Only `day4-tokens` runs without a network connection and an API key.
 
+## Run with Claude + Gemini (no OpenAI key)
+
+Each lab that calls a model has a `*_claude.ts` sibling (Anthropic SDK, model `claude-haiku-5-5`;
+Day 2 also calls Gemini through `@google/genai`), and `server/index_claude.ts` is the Claude
+version of the API behind the React page. Put `ANTHROPIC_API_KEY=sk-ant-...` (and optionally
+`GOOGLE_API_KEY=...`) in `.env`, then:
+
+```
+npm run day1:claude          # Day 1: website summarizer
+npm run day2:claude          # Day 2: raw HTTPS, the SDK, then Gemini and Ollama with their own APIs
+npm run day4-tokens:claude   # Day 4: token counts from Claude's (free) counting endpoint
+npm run day4-memory:claude   # Day 4: the illusion of memory
+npm run day5:claude          # Day 5: links as JSON, then a streamed brochure
+npm run api:claude           # the web app's API, backed by Claude (same routes, same React page)
+```
+
+The system prompt is a separate `system` field, `max_tokens` is required, the reply is in
+`response.content` blocks and there is no JSON-mode switch (the prompt asks for JSON only).
+Results of a real run are in `RUN-NOTES-claude.md`.
+
 ## The web app
 
 ```

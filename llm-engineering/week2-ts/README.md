@@ -52,3 +52,19 @@ npm run build       # tsc --noEmit && vite build  -> web/dist
 ```
 
 After `npm run build`, `npm run api` also serves the built app from `web/dist`.
+
+## Run with Claude + Gemini (no OpenAI key)
+
+Sibling files use Anthropic's Claude (`@anthropic-ai/sdk`, `claude-haiku-5-5`) for chat
+and tools, and Google's Gemini (`@google/genai`) for a second text model, speech and
+images. Put `ANTHROPIC_API_KEY` and `GOOGLE_API_KEY` in `.env`.
+
+| Script                | File                             | What it shows |
+|-----------------------|----------------------------------|---------------|
+| `npm run day1:claude` | `src/day1_apis_claude.ts`        | Claude Haiku + Sonnet, Gemini (native SDK), Claude streaming, Gemini-vs-Claude chat |
+| `npm run day3:claude` | `src/day3_chatbot_claude.ts`     | `chat()` / `chatStream()` with the system prompt as a top-level field |
+| `npm run day4:claude` | `src/day4_tools_claude.ts`       | `get_ticket_price` with Claude tool use (`input_schema`, `tool_result`) |
+| `npm run day5:claude` | `src/day5_multimodal_claude.ts`  | Claude tool loop, then Gemini TTS (WAV), transcription and image (image needs billing) |
+| `npm run api:claude`  | `server/index_claude.ts`         | the same `/api/chat` and `/api/price` routes on Claude, for the unchanged React page |
+
+Day 5 writes into `outputs/`. See `RUN-NOTES-claude.md` for the verified runs.

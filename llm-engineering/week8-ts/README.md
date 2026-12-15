@@ -57,3 +57,9 @@ npm run build       # typecheck + vite build
 
 All data is sample data, so the demo compiles, builds, and runs without any API keys or
 network access.
+
+## Claude + Gemini (no OpenAI key)
+
+Nothing changes here: this dashboard makes no model calls. In the Python project the
+agents have Claude siblings (`week8-py/src/*_claude.py`) that use `ANTHROPIC_API_KEY`
+instead of `OPENAI_API_KEY`.

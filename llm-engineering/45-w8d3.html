@@ -6,9 +6,9 @@
 <title>45 · Week 8 · Day 3 — Structured Outputs and the Scanner Agent</title>
 <meta name="description" content="Make the model return reliable typed data with structured outputs (Pydantic), then build the scanner agent that finds candidate deals and the messaging agent that sends alerts.">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
-<link rel="stylesheet" href="assets/style.css?v=20261117">
+<link rel="stylesheet" href="assets/style.css?v=20261215">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
-<script src="assets/app.js?v=20261117" defer></script>
+<script src="assets/app.js?v=20261215" defer></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
@@ -209,6 +209,7 @@ You develop a feel for which performs better with practice.</p></details>
 <p>The start of the notebook, and a tour of <code>agents/deals.py</code>: how deals are fetched from RSS
 feeds, and the three Pydantic classes that define the structured output. (On screen the system prompt still says
 <code>quality_deals</code>; Ed fixes it to <code>deals</code> to match the class before running it.)</p>
+<div class="callout" data-prov="claude"><p><strong>Claude + Gemini version.</strong> Claude has structured outputs too, with nearly the same shape: <code>claude.messages.parse(model=..., max_tokens=..., system=..., messages=[...], output_format=DealSelection)</code> takes the Pydantic class, constrains the reply to its JSON schema, and returns the validated object in <code>response.parsed_output</code> (OpenAI: <code>response_format=DealSelection</code> and <code>choices[0].message.parsed</code>). The system prompt moves to <code>system=</code> and <code>max_tokens</code> is required. Verified on 2026-12-15 with anthropic 2.21 and <code>claude-haiku-5-5</code>: the guide's <code>week8-py/src/scanner_agent_claude.py</code> got back a <code>DealSelection</code> with 3 valid deals.</p></div>
 <div class="code-tabs"><pre data-file="week8/day3.ipynb" data-lang="py" data-tag="as in the video" data-ver="video"><code># imports
 
 import os
@@ -242,6 +243,25 @@ load_dotenv()
 os.environ['OPENAI_API_KEY'] = os.getenv('OPENAI_API_KEY', 'your-key-if-not-using-env')
 MODEL = 'gpt-6-luna'  # gpt-4o-mini in the video (retired)
 openai = OpenAI()
+
+deals = ScrapedDeal.fetch(show_progress=True)
+
+len(deals)
+
+deals[44].describe()</code></pre><pre data-file="week8/day3.ipynb" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code># imports
+
+import os
+import json
+from dotenv import load_dotenv
+from anthropic import Anthropic
+from agents.deals import ScrapedDeal, DealSelection
+
+# Initialize and constants
+
+load_dotenv()
+os.environ['ANTHROPIC_API_KEY'] = os.getenv('ANTHROPIC_API_KEY', 'your-key-if-not-using-env')
+MODEL = 'claude-haiku-5-5'  # gpt-4o-mini in the video
+claude = Anthropic()
 
 deals = ScrapedDeal.fetch(show_progress=True)
 
@@ -487,6 +507,57 @@ from agents.scanner_agent import ScannerAgent
 agent = ScannerAgent()
 result = agent.scan()
 
+result</code></pre><pre data-file="week8/day3.ipynb" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code>system_prompt = """You identify and summarize the 5 most detailed deals from a list, by selecting deals that have the most detailed, high quality description and the most clear price.
+Respond strictly in JSON with no explanation, using this format. You should provide the price as a number derived from the description. If the price of a deal isn't clear, do not include that deal in your response.
+Most important is that you respond with the 5 deals that have the most detailed product description with price. It's not important to mention the terms of the deal; most important is a thorough description of the product.
+
+{"deals": [
+    {
+        "product_description": "Your clearly expressed summary of the product in 4-5 sentences. Details of the item are much more important than why it's a good deal. Avoid mentioning discounts and coupons; focus on the item itself. There should be a paragpraph of text for each item you choose.",
+        "price": 99.99,
+        "url": "the url as provided"
+    },
+    ...
+]}"""
+
+user_prompt = """Respond with the most promising 5 deals from this list, selecting those which have the most detailed, high quality product description and a clear price.
+Respond strictly in JSON, and only JSON. You should rephrase the description to be a summary of the product itself, not the terms of the deal.
+Remember to respond with a paragraph of text in the product_description field for each of the 5 items that you select.
+
+Deals:
+
+"""
+user_prompt += '\n\n'.join([deal.describe() for deal in deals])
+
+print(user_prompt[:2000])
+
+def get_recommendations():
+    # Claude's structured outputs: messages.parse sends the JSON schema of the Pydantic
+    # class (output_format), the reply is constrained to it, and parsed_output is a
+    # validated DealSelection. The system prompt is a separate argument.
+    response = claude.messages.parse(
+        model=MODEL,
+        max_tokens=4000,
+        system=system_prompt,
+        messages=[
+            {"role": "user", "content": user_prompt}
+      ],
+        output_format=DealSelection
+    )
+    result = response.parsed_output
+    return result
+
+result = get_recommendations()
+
+len(result.deals)
+
+result.deals[1]
+
+from agents.scanner_agent import ScannerAgent
+
+agent = ScannerAgent()
+result = agent.scan()
+
 result</code></pre></div><div class="code-tabs"><pre data-file="week8/agents/scanner_agent.py" data-lang="py" data-tag="as in the video" data-ver="video"><code>import os
 import json
 from typing import Optional, List
@@ -668,6 +739,99 @@ class ScannerAgent(Agent):
             result = result.choices[0].message.parsed
             result.deals = [deal for deal in result.deals if deal.price&gt;0]
             self.log(f"Scanner Agent received {len(result.deals)} selected deals with price&gt;0 from OpenAI")
+            return result
+        return None</code></pre><pre data-file="week8/agents/scanner_agent.py" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code>import os
+import json
+from typing import Optional, List
+from anthropic import Anthropic
+from agents.deals import ScrapedDeal, DealSelection
+from agents.agent import Agent
+
+
+class ScannerAgent(Agent):
+
+    MODEL = "claude-haiku-5-5"  # gpt-4o-mini in the video; the cheap, fast Claude model
+
+    SYSTEM_PROMPT = """You identify and summarize the 5 most detailed deals from a list, by selecting deals that have the most detailed, high quality description and the most clear price.
+    Respond strictly in JSON with no explanation, using this format. You should provide the price as a number derived from the description. If the price of a deal isn't clear, do not include that deal in your response.
+    Most important is that you respond with the 5 deals that have the most detailed product description with price. It's not important to mention the terms of the deal; most important is a thorough description of the product.
+    
+    {"deals": [
+        {
+            "product_description": "Your clearly expressed summary of the product in 4-5 sentences. Details of the item are much more important than why it's a good deal. Avoid mentioning discounts and coupons; focus on the item itself. There should be a paragpraph of text for each item you choose.",
+            "price": 99.99,
+            "url": "the url as provided"
+        },
+        ...
+    ]}"""
+    
+    USER_PROMPT_PREFIX = """Respond with the most promising 5 deals from this list, selecting those which have the most detailed, high quality product description and a clear price that is greater than 0.
+    Respond strictly in JSON, and only JSON. You should rephrase the description to be a summary of the product itself, not the terms of the deal.
+    Remember to respond with a paragraph of text in the product_description field for each of the 5 items that you select.
+    
+    Deals:
+    
+    """
+
+    USER_PROMPT_SUFFIX = "\n\nStrictly respond in JSON and include exactly 5 deals, no more."
+
+    name = "Scanner Agent"
+    color = Agent.CYAN
+
+    def __init__(self):
+        """
+        Set up this instance by initializing Claude
+        """
+        self.log("Scanner Agent is initializing")
+        self.claude = Anthropic()  # reads ANTHROPIC_API_KEY
+        self.log("Scanner Agent is ready")
+
+    def fetch_deals(self, memory) -&gt; List[ScrapedDeal]:
+        """
+        Look up deals published on RSS feeds
+        Return any new deals that are not already in the memory provided
+        """
+        self.log("Scanner Agent is about to fetch deals from RSS feed")
+        urls = [opp.deal.url for opp in memory]
+        scraped = ScrapedDeal.fetch()
+        result = [scrape for scrape in scraped if scrape.url not in urls]
+        self.log(f"Scanner Agent received {len(result)} deals not already scraped")  # the video forgot the f
+        return result
+
+    def make_user_prompt(self, scraped) -&gt; str:
+        """
+        Create a user prompt for Claude based on the scraped deals provided
+        """
+        user_prompt = self.USER_PROMPT_PREFIX
+        user_prompt += '\n\n'.join([scrape.describe() for scrape in scraped])
+        user_prompt += self.USER_PROMPT_SUFFIX
+        return user_prompt
+
+    def scan(self, memory: List[str]=[]) -&gt; Optional[DealSelection]:
+        """
+        Call Claude to provide a high potential list of deals with good descriptions and prices
+        Use StructuredOutputs to ensure it conforms to our specifications
+        :param memory: a list of URLs representing deals already raised
+        :return: a selection of good deals, or None if there aren't any
+        """
+        scraped = self.fetch_deals(memory)
+        if scraped:
+            user_prompt = self.make_user_prompt(scraped)
+            self.log("Scanner Agent is calling Claude using Structured Output")
+            # Claude's structured outputs: messages.parse with output_format=&lt;Pydantic class&gt;
+            # constrains the reply to the schema and validates it into parsed_output
+            result = self.claude.messages.parse(
+                model=self.MODEL,
+                max_tokens=4000,
+                system=self.SYSTEM_PROMPT,
+                messages=[
+                    {"role": "user", "content": user_prompt}
+              ],
+                output_format=DealSelection
+            )
+            result = result.parsed_output
+            result.deals = [deal for deal in result.deals if deal.price&gt;0]
+            self.log(f"Scanner Agent received {len(result.deals)} selected deals with price&gt;0 from Claude")
             return result
         return None</code></pre></div>
 <div data-only="py">

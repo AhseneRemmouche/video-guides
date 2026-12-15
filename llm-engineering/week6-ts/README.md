@@ -58,3 +58,18 @@ call only happens once you supply `OPENAI_API_KEY` and click Estimate price.
 thousands separators and returns the first number it finds, e.g.
 `parsePrice("The price is $19.99")` returns `19.99`. Returns `NaN` when the reply
 has no number.
+
+## Run with Claude + Gemini (no OpenAI key)
+
+`src/price_claude.ts` and `server/index_claude.ts` are the same pricer and API with
+Claude (`@anthropic-ai/sdk`) instead of OpenAI. Claude has no public fine-tuning API, so
+`price_claude.ts` puts three priced examples in the prompt (few-shot) in place of the
+fine-tuned model; the real fine-tuning route of the course is the open-source QLoRA path
+in Week 7. Add `ANTHROPIC_API_KEY` to `.env` (see `.env.example`), then:
+
+```bash
+npm run price:claude -- "Noise-cancelling over-ear bluetooth headphones, 30h battery"
+npm run api:claude   # same /api/price route, so `npm run web` works unchanged
+```
+
+See `RUN-NOTES-claude.md` for a real run.

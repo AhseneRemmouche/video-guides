@@ -64,3 +64,22 @@ uv run python src/finetune_note.py    # explains the (not-run) fine-tuning final
 
 **Average Absolute Error** = mean of `|predicted - actual|` in dollars, lower is
 better. This matches the spirit of the course's error metric.
+
+## Run with Claude + Gemini (no OpenAI key)
+
+Two siblings call a real frontier model, Claude Haiku, through the `anthropic` SDK:
+
+- `src/frontier_eval_claude.py` - the frontier eval, zero-shot, on the first 20 test items.
+- `src/finetune_note_claude.py` - Claude has no public fine-tuning API, so this is the
+  closest substitute: a few-shot baseline (12 training examples in the prompt as
+  user/assistant turns, the same pairs the fine-tuning JSONL would hold) on the same 20 items.
+  Real fine-tuning in this course is the open-source QLoRA path in Week 7.
+
+Put `ANTHROPIC_API_KEY` in `.env` (see `.env.example`), then:
+
+```bash
+uv run python src/frontier_eval_claude.py
+uv run python src/finetune_note_claude.py
+```
+
+Each run is 20 short Haiku calls. Real results are in `RUN-NOTES-claude.md`.

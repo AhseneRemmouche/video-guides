@@ -68,3 +68,25 @@ Prompts and outputs are kept short (`max_tokens ~120`) so runs are fast.
   falls back to a direct function call if not
 - `src/day5_multimodal.py` - explains that image/audio need paid cloud models
   and shows the guarded code path (not run)
+
+## Run with Claude + Gemini (no OpenAI key)
+
+Every script that calls a model has a sibling ending in `_claude.py` that uses
+Anthropic's Claude (`claude-haiku-5-5`) for text, chat and tools, and Google's
+Gemini for a second text model (`gemini-3.5-flash-lite`), text-to-speech
+(`gemini-3.8-flash-lite-tts`) and speech-to-text. No Ollama needed.
+
+```bash
+uv sync                                    # anthropic + google-genai are in pyproject.toml
+# .env: ANTHROPIC_API_KEY=...  GOOGLE_API_KEY=...
+uv run python src/day1_apis_claude.py      # Claude + Gemini, streaming, Gemini-vs-Claude chat
+uv run python src/day3_chatbot_claude.py   # chat(message, history, system) on Claude
+uv run python src/day4_tools_claude.py     # get_ticket_price with Claude tool use
+uv run python src/day5_multimodal_claude.py  # Claude answers; Gemini draws, speaks, transcribes
+```
+
+- `src/common_claude.py` - shared Claude + Gemini clients, `text_of()`, `banner()`
+- Day 5 writes `outputs/day5_reply.wav`. The Gemini **image** model has no free
+  tier: it needs billing on the Google AI Studio project, otherwise the script
+  prints the 429 and continues. TTS and speech-to-text work on the free tier.
+- Results of the verified runs: `out/*_claude.txt` and `RUN-NOTES-claude.md`.

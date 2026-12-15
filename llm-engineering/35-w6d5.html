@@ -6,9 +6,9 @@
 <title>35 · Week 6 · Day 5 — Fine-tuning with OpenAI</title>
 <meta name="description" content="Prepare JSONL training data, launch a fine-tuning job with the OpenAI API, track training and validation loss with Weights &amp; Biases, and evaluate the result - including when fine-tuning does not help.">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
-<link rel="stylesheet" href="assets/style.css?v=20261117">
+<link rel="stylesheet" href="assets/style.css?v=20261215">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
-<script src="assets/app.js?v=20261117" defer></script>
+<script src="assets/app.js?v=20261215" defer></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
@@ -193,6 +193,7 @@ upload it, run a training job, then evaluate and repeat. Ed warns that today "ma
 <p class="lesson-meta">27 -Day 5 - How to Prepare JSONL Files for Fine-Tuning Large Language Models (LLMs).mp4 · 11:06</p>
 <p>Ed opens <code>week6/day5.ipynb</code>, picks 500 training and 50 validation examples, turns each into
 a conversation whose last message is the right answer, writes the two JSONL files and uploads them to OpenAI.</p>
+<div class="callout" data-prov="claude"><p><strong>Claude + Gemini version.</strong> Claude has <strong>no public fine-tuning API</strong>, so there is no JSONL upload, no <code>fine_tuning.jobs.create</code> and no <code>ft:</code> model to call. The Claude tab shows the closest substitute you can run with an Anthropic key: a <strong>few-shot baseline</strong>. The same example pairs that would go into the training file are put into the prompt as earlier user/assistant turns, then the real question follows. It changes only the prompt, not the model's weights, and the examples are paid for on every request (the second cell measures how many tokens they add). Real fine-tuning in this course is the open-source <strong>QLoRA</strong> path of Week 7. In the guide's project, Claude Haiku on 20 synthetic products scored an average error of $211 zero-shot and $165 with 12 examples in the prompt (a trained random forest: $37), so few-shot helps but is no substitute for training on the data.</p></div>
 <div class="code-tabs"><pre data-file="week6/day5.ipynb" data-lang="py" data-tag="as in the video (still runs today)"><code># imports
 
 import os
@@ -295,7 +296,88 @@ train_file
 with open("fine_tune_validation.jsonl", "rb") as f:
     validation_file = openai.files.create(file=f, purpose="fine-tune")
 
-validation_file</code></pre></div>
+validation_file</code></pre><pre data-file="week6/day5.ipynb" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · few-shot examples instead of a JSONL upload"><code># imports
+
+import os
+import re
+import math
+import json
+import random
+from dotenv import load_dotenv
+from huggingface_hub import login
+from items import Item
+import matplotlib.pyplot as plt
+import numpy as np
+import pickle
+from collections import Counter
+from anthropic import Anthropic
+
+# moved our Tester into a separate package
+# call it with Tester.test(function_name, test_dataset)
+
+from testing import Tester
+
+# environment
+
+load_dotenv()
+os.environ['ANTHROPIC_API_KEY'] = os.getenv('ANTHROPIC_API_KEY', 'your-key-if-not-using-env')
+os.environ['HF_TOKEN'] = os.getenv('HF_TOKEN', 'your-key-if-not-using-env')
+
+# Log in to HuggingFace
+
+hf_token = os.environ['HF_TOKEN']
+login(hf_token, add_to_git_credential=True)
+
+claude = Anthropic()
+
+%matplotlib inline
+
+# Let's avoid curating all our data again! Load in the pickle files:
+
+with open('train.pkl', 'rb') as file:
+    train = pickle.load(file)
+
+with open('test.pkl', 'rb') as file:
+    test = pickle.load(file)
+
+# Claude has no public fine-tuning API. The closest thing is FEW-SHOT prompting:
+# instead of 500 training rows in a JSONL file, a handful of examples go into the
+# prompt itself. Every example is sent with every request, so keep it small.
+
+few_shot_examples = train[:10]
+
+# The same example pairs the fine-tuning file would hold, as chat turns.
+# Two differences from the OpenAI version: the system prompt is NOT in the list
+# (Claude takes it as a separate system= argument), and only "user" and
+# "assistant" roles are allowed in messages.
+
+system_message = "You estimate prices of items. Reply only with the price, no explanation"
+
+def messages_for_example(item):
+    user_prompt = item.test_prompt().replace(" to the nearest dollar","").replace("\n\nPrice is $","")
+    return [
+        {"role": "user", "content": user_prompt},
+        {"role": "assistant", "content": f"Price is ${item.price:.2f}"}
+    ]
+
+messages_for_example(train[0])
+
+# Instead of a "jsonl" string: one flat list of user/assistant turns,
+# example after example, ready to put in front of the real question.
+
+def make_few_shot_messages(items):
+    result = []
+    for item in items:
+        result += messages_for_example(item)
+    return result
+
+few_shot_messages = make_few_shot_messages(few_shot_examples)
+
+print(json.dumps(few_shot_messages[:4], indent=2))
+
+# Nothing to write to a file and nothing to upload: the examples travel with each request.
+
+len(few_shot_messages)</code></pre></div>
 <div data-only="py">
 <h4>Line by line</h4>
 
@@ -388,7 +470,28 @@ job_id
 
 openai.fine_tuning.jobs.retrieve(job_id)
 
-openai.fine_tuning.jobs.list_events(fine_tuning_job_id=job_id, limit=10).data</code></pre></div>
+openai.fine_tuning.jobs.list_events(fine_tuning_job_id=job_id, limit=10).data</code></pre><pre data-file="week6/day5.ipynb" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no fine-tuning job: measure the few-shot prompt"><code># No fine-tuning job here: Claude has no public fine-tuning API, so there is
+# nothing to upload, create, list or poll (and no W&amp;B run to watch).
+# The few-shot "training data" is the few_shot_messages list built above, and it is
+# sent with EVERY request. That has a cost, so measure it: count_tokens is a (free)
+# API call that tells you how many input tokens the examples add to each request.
+
+question = messages_for_example(test[0])[:1]   # the question alone, without an answer
+
+tokens_without = claude.messages.count_tokens(
+    model="claude-haiku-5-5",
+    system=system_message,
+    messages=question
+).input_tokens
+
+tokens_with = claude.messages.count_tokens(
+    model="claude-haiku-5-5",
+    system=system_message,
+    messages=few_shot_messages + question
+).input_tokens
+
+print(f"Question alone: {tokens_without} tokens; with {len(few_shot_examples)} examples: {tokens_with} tokens")
+print(f"The examples add about {tokens_with - tokens_without} input tokens to every price estimate")</code></pre></div>
 <div data-only="py">
 <h4>Line by line</h4>
 <p>Line numbers follow the <strong>As in the video</strong> block.</p>
@@ -491,7 +594,57 @@ print(gpt_fine_tuned(test[0]))
 
 print(test[0].test_prompt())
 
-Tester.test(gpt_fine_tuned, test)</code></pre></div>
+Tester.test(gpt_fine_tuned, test)</code></pre><pre data-file="week6/day5.ipynb" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · few-shot instead of the fine-tuned model"><code># There is no fine-tuned model name to fetch: the "training" is the list of
+# example turns built above, sent with every request.
+
+few_shot_model_name = "claude-haiku-5-5"
+
+few_shot_model_name
+
+# The prompt: no system message in the list (it is a separate argument) and no
+# pre-filled "Price is $" (current Claude models reject a pre-filled assistant turn)
+
+system_message = "You estimate prices of items. Reply only with the price, no explanation"
+
+def messages_for(item):
+    user_prompt = item.test_prompt().replace(" to the nearest dollar","").replace("\n\nPrice is $","")
+    return [
+        {"role": "user", "content": user_prompt}
+    ]
+
+# Try this out
+
+messages_for(test[0])
+
+# A utility function to extract the price from a string
+
+def get_price(s):
+    s = s.replace('$','').replace(',','')
+    match = re.search(r"[-+]?\d*\.\d+|\d+", s)
+    return float(match.group()) if match else 0
+
+get_price("The price is roughly $99.99 because blah blah")
+
+# The function for the few-shot Claude model (stands in for the fine-tuned gpt-4o-mini):
+# the example turns go first, then the question. No seed on Claude; max_tokens leaves
+# room in case Haiku thinks briefly before the number.
+
+def claude_few_shot(item):
+    response = claude.messages.create(
+        model=few_shot_model_name,
+        max_tokens=1000,
+        system=system_message,
+        messages=few_shot_messages + messages_for(item)
+    )
+    reply = next(b.text for b in response.content if b.type == "text")
+    return get_price(reply)
+
+print(test[0].price)
+print(claude_few_shot(test[0]))
+
+print(test[0].test_prompt())
+
+Tester.test(claude_few_shot, test)</code></pre></div>
 <div data-only="py">
 <h4>Line by line</h4>
 

@@ -47,6 +47,31 @@ uv run python src/rag.py
 uv run python src/rag.py "How much does Carllm cost?"
 ```
 
+## Run with Claude + Gemini (no OpenAI key)
+
+A second version of the pipeline uses **Claude** (`claude-haiku-5-5`, via `langchain-anthropic`)
+to answer, and a **local, free HuggingFace model** (`sentence-transformers/all-MiniLM-L6-v2`,
+via `langchain-huggingface`) to embed. Claude has no embeddings API, so the
+embeddings stay on your machine (about 90 MB, downloaded once on the first run; 384
+dimensions instead of nomic-embed-text's 768). Ollama is not needed for this version, and
+Week 5 makes no Gemini calls.
+
+```bash
+uv sync
+cp .env.example .env          # then fill in ANTHROPIC_API_KEY=
+uv run python src/ingest_claude.py                 # no key needed: embeddings are local
+uv run python src/rag_claude.py                    # asks Claude
+uv run python src/rag_claude.py "How much does Carllm cost?"
+```
+
+- `src/config_claude.py` - model names and paths. It has **no** SSL shim, because this version
+  makes real HTTPS calls to the Anthropic API. The vectors go to their own `chroma_db_claude/`.
+- `src/ingest_claude.py` - same as `ingest.py`, with `HuggingFaceEmbeddings`.
+- `src/rag_claude.py` - same as `rag.py`, with `ChatAnthropic(model="claude-haiku-5-5", max_tokens=1000)`.
+  It sets no temperature, because current Claude models do not accept one.
+
+See `RUN-NOTES-claude.md` for a real run.
+
 ## Troubleshooting
 
 - **`uv sync` certificate error** (`invalid peer certificate: UnknownIssuer`):
@@ -84,4 +109,7 @@ week5-py/
     config.py
     ingest.py
     rag.py
+    config_claude.py  # Claude version (Claude chat + local HuggingFace embeddings)
+    ingest_claude.py
+    rag_claude.py
 ```

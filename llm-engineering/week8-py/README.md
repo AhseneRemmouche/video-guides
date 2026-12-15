@@ -52,3 +52,23 @@ OLLAMA_BASE_URL=http://localhost:11434/v1
 OLLAMA_API_KEY=ollama
 OLLAMA_MODEL=llama3.2:latest
 ```
+
+## Run with Claude + Gemini (no OpenAI key)
+
+Three siblings use Claude Haiku through the `anthropic` SDK instead of Ollama/OpenAI:
+
+- `src/pricer_agent_claude.py` - `estimate_price(description)` with Claude.
+- `src/planning_agent_claude.py` - the same scan -> price -> rank -> alert loop, pricing with Claude.
+- `src/scanner_agent_claude.py` - the scanner's **structured output**: `claude.messages.parse(...,
+  output_format=DealSelection)` returns a validated Pydantic object in `response.parsed_output`
+  (the Claude counterpart of OpenAI's `chat.completions.parse(..., response_format=DealSelection)`).
+
+Put `ANTHROPIC_API_KEY` in `.env` (see `.env.example`), then:
+
+```bash
+uv run python src/pricer_agent_claude.py    # 1 call
+uv run python src/scanner_agent_claude.py   # 1 call
+uv run python src/planning_agent_claude.py  # 6 calls
+```
+
+Real outputs are in `out/*_claude.out.txt` and `RUN-NOTES-claude.md`.

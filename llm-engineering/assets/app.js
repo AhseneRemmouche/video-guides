@@ -70,7 +70,9 @@ function setupLanguageTabs() {
     group.querySelectorAll(":scope > .code").forEach((card) => {
       const pre = card.querySelector("pre");
       const key = langKey(pre?.dataset.lang || "");
-      if (!key) return;
+      // .env / json / toml / shell cards belong to no language: a group made only of them is switched by
+      // the provider choice alone.
+      if (!key) { card.dataset.langKey = "any"; return; }
       card.dataset.langKey = key;
       if (pre.dataset.ver) { card.dataset.ver = pre.dataset.ver; versioned = true; }
       if (seen.has(key)) return; // a second Python card (the "runs today" version) shares one button
@@ -82,7 +84,30 @@ function setupLanguageTabs() {
       btn.addEventListener("click", () => setLanguage(key, true));
       strip.append(btn);
     });
+    if (!seen.size) strip.hidden = true; // no Python/TypeScript card: no language buttons
     group.prepend(strip);
+    // Provider switch: a card whose <pre> has data-provider="claude" is the Claude (chat) + Gemini
+    // (image, speech) version of the OpenAI card(s) next to it, for readers without an OpenAI key.
+    group.querySelectorAll(":scope > .code").forEach((card) => {
+      const p = card.querySelector("pre")?.dataset.provider;
+      if (p) card.dataset.provider = p;
+    });
+    if (group.querySelector(":scope > .code[data-provider]")) {
+      const ps = document.createElement("div");
+      ps.className = "ver-strip prov-strip";
+      ps.setAttribute("role", "group");
+      ps.setAttribute("aria-label", "API provider");
+      for (const [p, text] of Object.entries(PROVS)) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.dataset.pv = p;
+        b.textContent = text;
+        b.addEventListener("click", () => setProvider(p, true));
+        ps.append(b);
+      }
+      strip.after(ps);
+      hasProv = true;
+    }
     // Lessons whose video code no longer runs as recorded: an "As in the video | Runs today" switch.
     if (versioned) {
       const vs = document.createElement("div");
@@ -97,10 +122,32 @@ function setupLanguageTabs() {
         b.addEventListener("click", () => setVersion(v, true));
         vs.append(b);
       }
-      strip.after(vs);
+      (group.querySelector(":scope > .prov-strip") || strip).after(vs);
     }
   });
   try { codeVer = localStorage.getItem("guide-code-ver") === "today" ? "today" : "video"; } catch {}
+  try { codeProv = localStorage.getItem("guide-code-prov") === "claude" ? "claude" : "openai"; } catch {}
+  if (hasProv || document.querySelector("[data-prov]")) {
+    const hero = document.querySelector(".hero");
+    if (hero) {
+      const top = document.createElement("div");
+      top.className = "lang-strip page-lang page-prov";
+      top.setAttribute("role", "group");
+      top.setAttribute("aria-label", "API provider for this guide");
+      const label = document.createElement("span");
+      label.textContent = "APIs:";
+      top.append(label);
+      for (const [p, text] of Object.entries(PROVS)) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.dataset.pv = p;
+        b.textContent = p === "claude" ? "Claude + Gemini (no OpenAI key)" : text;
+        b.addEventListener("click", () => setProvider(p, true));
+        top.append(b);
+      }
+      hero.append(top);
+    }
+  }
   // The same switch at the top of the page, so the choice is visible before the first code block.
   const hero = document.querySelector(".hero");
   if (hero && hasTs) {
@@ -154,6 +201,15 @@ function setupTrackTabs() {
 
 const VERS = { video: "As in the video", today: "Runs today" };
 let codeVer = "video";
+const PROVS = { openai: "OpenAI", claude: "Claude + Gemini" };
+let codeProv = "openai";
+let hasProv = false;
+
+function setProvider(p, remember) {
+  codeProv = p;
+  if (remember) try { localStorage.setItem("guide-code-prov", p); } catch {}
+  setLanguage(document.documentElement.dataset.codeLang || "py", false);
+}
 
 function setVersion(v, remember) {
   codeVer = v;
@@ -167,14 +223,25 @@ function setLanguage(key, remember) {
     // A group with no card in the chosen language (e.g. a Python-only lesson on a bilingual page) shows Python
     // rather than an empty box.
     const cards = [...group.querySelectorAll(":scope > .code")];
-    const k = cards.some((c) => c.dataset.langKey === key) ? key : "py";
+    const k = [key, "py", "ts", "any"].find((l) => cards.some((c) => c.dataset.langKey === l)) || "py";
+    // The Claude + Gemini card replaces the OpenAI card(s) of the same language when that provider is
+    // chosen; a language with no Claude card keeps showing its OpenAI code.
+    const provHere = cards.some((c) => c.dataset.langKey === k && c.dataset.provider);
+    const useProv = provHere && codeProv !== "openai";
     cards.forEach((card) => (card.hidden =
-      card.dataset.langKey !== k || (card.dataset.ver !== undefined && card.dataset.ver !== codeVer)));
-    const vs = group.querySelector(":scope > .ver-strip");
-    if (vs) vs.hidden = k !== "py";
+      card.dataset.langKey !== k ||
+      (provHere && !!card.dataset.provider !== useProv) ||
+      (!useProv && card.dataset.ver !== undefined && card.dataset.ver !== codeVer)));
+    const vs = group.querySelector(":scope > .ver-strip:not(.prov-strip)");
+    if (vs) vs.hidden = k !== "py" || useProv;
+    const ps = group.querySelector(":scope > .prov-strip");
+    if (ps) ps.hidden = !provHere;
   });
-  document.querySelectorAll(".ver-strip button").forEach((b) =>
+  document.querySelectorAll(".ver-strip button[data-ver]").forEach((b) =>
     b.setAttribute("aria-pressed", String(b.dataset.ver === codeVer)));
+  document.querySelectorAll("button[data-pv]").forEach((b) =>
+    b.setAttribute("aria-pressed", String(b.dataset.pv === codeProv)));
+  document.documentElement.dataset.codeProv = codeProv;
   document.querySelectorAll(".track-tabs > .track").forEach((sec) => (sec.hidden = sec.dataset.track !== key));
   document.querySelectorAll(".track-strip button").forEach((b) =>
     b.setAttribute("aria-selected", String(b.dataset.langKey === key)));

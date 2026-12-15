@@ -93,3 +93,21 @@ download and run with no extra steps.
 - **Day 4 / Day 5** are the GPU labs. 4-bit `bitsandbytes` quantization only runs
   on an NVIDIA CUDA GPU, so they are not executed here; the note scripts show the
   real course code. Run those on a GPU runtime (e.g. Google Colab T4).
+
+## Run with Claude + Gemini (no OpenAI key)
+
+The only OpenAI call in Week 3 is the Day 5 transcription (Whisper). The sibling
+script `src/minutes_note_claude.py` replaces it with **Gemini speech-to-text**
+(`gemini-3.5-flash-lite`, free tier); the Llama 3.1 step stays the same.
+
+```sh
+uv sync                                     # adds anthropic, google-genai, python-dotenv
+# put ANTHROPIC_API_KEY and GOOGLE_API_KEY in .env (see .env.example)
+
+uv run python src/minutes_note_claude.py              # prints the GPU code, Gemini edition
+uv run python src/minutes_note_claude.py meeting.wav  # runs on a CPU: Gemini transcribes,
+                                                      # Claude Haiku writes the minutes
+```
+
+With an audio file the script runs step 1 for real and uses Claude Haiku as a CPU
+stand-in for the GPU-only Llama step. See `RUN-NOTES-claude.md` for a real run.

@@ -52,3 +52,26 @@ npm run build       # typecheck + vite build
 
 Everything is key-guarded, so it compiles and builds without any API keys; calls only
 happen once you supply a key and click Optimize.
+
+## Run with Claude + Gemini (no OpenAI key)
+
+A Claude-only edition sits next to the original files; it needs just `ANTHROPIC_API_KEY`.
+`package.json` is unchanged (`@anthropic-ai/sdk` is already a dependency), so run the files with `npx`.
+Claude Opus (`claude-opus-5-5`) takes the GPT-4o slot and Claude Sonnet
+(`claude-sonnet-5-5`) replaces the retired `claude-3-5-sonnet-20240620`.
+(Gemini is not needed this week: there is no image or audio step.)
+
+| Path | What it is |
+| --- | --- |
+| `src/optimize_claude.ts` | `optimizePython(python, "opus" \| "claude")` - streams a C++ port from Claude Opus or Sonnet. |
+| `server/index_claude.ts` | The same `POST /api/optimize` API for the Claude models; serves `web/dist-claude`. |
+| `web/index_claude.html`, `web/src/main_claude.tsx`, `web/src/App_claude.tsx`, `web/vite.claude.config.ts` | The page with a "Claude Opus / Claude Sonnet" dropdown. |
+
+```bash
+npx tsx src/optimize_claude.ts opus      # or: npx tsx src/optimize_claude.ts claude
+npx tsx server/index_claude.ts           # Hono API on http://localhost:8788
+npx vite --config web/vite.claude.config.ts         # dev page, opens /index_claude.html
+npx vite build --config web/vite.claude.config.ts   # build the page into web/dist-claude
+```
+
+See `RUN-NOTES-claude.md` for a real run.

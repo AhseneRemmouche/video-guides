@@ -6,9 +6,9 @@
 <title>28 · Week 5 · Day 4 — The Full RAG Pipeline in LangChain</title>
 <meta name="description" content="Put it together: a retriever finds the relevant chunks, the LLM answers from them, and conversation memory keeps the chat coherent - the complete RAG chain.">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
-<link rel="stylesheet" href="assets/style.css?v=20261117">
+<link rel="stylesheet" href="assets/style.css?v=20261215">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
-<script src="assets/app.js?v=20261117" defer></script>
+<script src="assets/app.js?v=20261215" defer></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
@@ -322,6 +322,112 @@ def chat(message, history):
 
 # And in Gradio:
 
+view = gr.ChatInterface(chat).launch()</code></pre><pre data-file="week5/day4.ipynb" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code># imports
+
+import os
+import glob
+from dotenv import load_dotenv
+import gradio as gr
+
+# imports for langchain
+
+# (the video imported the first three from langchain.document_loaders, langchain.text_splitter
+#  and langchain.schema; LangChain has since moved them into their own packages)
+from langchain_community.document_loaders import DirectoryLoader, TextLoader
+from langchain_text_splitters import CharacterTextSplitter
+from langchain_core.documents import Document
+from langchain_huggingface import HuggingFaceEmbeddings   # local, free embeddings (Claude has no embeddings API)
+from langchain_anthropic import ChatAnthropic
+from langchain_chroma import Chroma
+import numpy as np
+from sklearn.manifold import TSNE
+import plotly.graph_objects as go
+# the memory and chain classes now live in langchain_classic (langchain.memory / langchain.chains in the video)
+from langchain_classic.memory import ConversationBufferMemory
+from langchain_classic.chains import ConversationalRetrievalChain
+
+# price is a factor for our company, so we're going to use a low cost model
+
+MODEL = "claude-haiku-5-5"   # Claude's low-cost model stands in for gpt-4o-mini
+db_name = "vector_db"
+
+# Load environment variables in a file called .env
+
+load_dotenv()
+os.environ['ANTHROPIC_API_KEY'] = os.getenv('ANTHROPIC_API_KEY', 'your-key-if-not-using-env')
+
+# Read in documents using LangChain's loaders
+# Take everything in all the sub-folders of our knowledgebase
+
+folders = glob.glob("knowledge-base/*")
+
+documents = []
+for folder in folders:
+    doc_type = os.path.basename(folder)
+    # loader_kwargs added so Windows reads the files as UTF-8 (not needed on the Mac in the video)
+    loader = DirectoryLoader(folder, glob="**/*.md", loader_cls=TextLoader, loader_kwargs={'encoding': 'utf-8'})
+    folder_docs = loader.load()
+    for doc in folder_docs:
+        doc.metadata["doc_type"] = doc_type
+        documents.append(doc)
+
+text_splitter = CharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+chunks = text_splitter.split_documents(documents)
+
+len(chunks)
+
+doc_types = set(chunk.metadata['doc_type'] for chunk in chunks)
+print(f"Document types found: {', '.join(doc_types)}")
+
+# Put the chunks of data into a Vector Store that associates a Vector Embedding with each chunk
+# Chroma is a popular open source Vector Database based on SQLLite
+
+# Claude has no embeddings API, so each chunk is embedded locally and free by a small open-source
+# model (downloaded once, about 90 MB). It returns 384 numbers per chunk instead of OpenAI's 1,536.
+embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
+
+# Delete if already exists
+
+if os.path.exists(db_name):
+    Chroma(persist_directory=db_name, embedding_function=embeddings).delete_collection()
+
+# Create vectorstore
+
+vectorstore = Chroma.from_documents(documents=chunks, embedding=embeddings, persist_directory=db_name)
+print(f"Vectorstore created with {vectorstore._collection.count()} documents")
+
+# Get one vector and find how many dimensions it has
+
+collection = vectorstore._collection
+sample_embedding = collection.get(limit=1, include=["embeddings"])["embeddings"][0]
+dimensions = len(sample_embedding)
+print(f"The vectors have {dimensions:,} dimensions")
+
+# create a new Chat with Claude
+# (temperature=0.7 from the video is left out: current Claude models do not take a temperature)
+llm = ChatAnthropic(model=MODEL)
+
+# set up the conversation memory for the chat
+memory = ConversationBufferMemory(memory_key='chat_history', return_messages=True)
+
+# the retriever is an abstraction over the VectorStore that will be used during RAG
+retriever = vectorstore.as_retriever()
+
+# putting it together: set up the conversation chain with the Claude LLM, the vector store and memory
+conversation_chain = ConversationalRetrievalChain.from_llm(llm=llm, retriever=retriever, memory=memory)
+
+query = "Can you describe Insurellm in a few sentences"
+result = conversation_chain.invoke({"question":query})
+print(result["answer"])
+
+# Wrapping that in a function
+
+def chat(message, history):
+    result = conversation_chain.invoke({"question": message})
+    return result["answer"]
+
+# And in Gradio:
+
 view = gr.ChatInterface(chat).launch()</code></pre><pre data-file="day4_rag.ts" data-lang="ts" data-tag="runs today"><code>// Video 10 in TypeScript: the RAG pipeline - LLM, memory, retriever, chain (run: npx tsx day4_rag.ts)
 import "dotenv/config";
 import { readdirSync, statSync } from "node:fs";
@@ -380,7 +486,85 @@ while (true) {
   const reply = await conversationChain.invoke({ question: message });
   console.log(reply.text);
 }
+rl.close();</code></pre><pre data-file="day4_rag_claude.ts" data-lang="ts" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code>// Video 10 with Claude: the RAG pipeline - LLM, memory, retriever, chain (run: npx tsx day4_rag_claude.ts)
+import "dotenv/config";
+import { readdirSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { DirectoryLoader } from "@langchain/classic/document_loaders/fs/directory";
+import { TextLoader } from "@langchain/classic/document_loaders/fs/text";
+import { MemoryVectorStore } from "@langchain/classic/vectorstores/memory";
+import { BufferMemory } from "@langchain/classic/memory";
+import { ConversationalRetrievalQAChain } from "@langchain/classic/chains";
+import { CharacterTextSplitter } from "@langchain/textsplitters";
+import { ChatAnthropic } from "@langchain/anthropic";
+import { Embeddings } from "@langchain/core/embeddings";
+import { pipeline } from "@huggingface/transformers";
+import type { Document } from "@langchain/core/documents";
+
+// Claude has no embeddings API: each chunk is embedded locally and free by a small open-source model
+// (downloaded once, about 90 MB). It returns 384 numbers per chunk instead of OpenAI's 1,536.
+class LocalEmbeddings extends Embeddings {
+  private extractor = pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2");
+  constructor() {
+    super({});
+  }
+  async embedDocuments(texts: string[]): Promise&lt;number[][]&gt; {
+    const output = await (await this.extractor)(texts, { pooling: "mean", normalize: true });
+    return output.tolist() as number[][];
+  }
+  async embedQuery(text: string): Promise&lt;number[]&gt; {
+    return (await this.embedDocuments([text]))[0];
+  }
+}
+
+const MODEL = "claude-haiku-5-5";
+
+// Load, split and embed exactly as on Days 2 and 3
+const folders = readdirSync("knowledge-base")
+  .map((name) =&gt; join("knowledge-base", name))
+  .filter((path) =&gt; statSync(path).isDirectory());
+
+const documents: Document[] = [];
+for (const folder of folders) {
+  const loader = new DirectoryLoader(folder, { ".md": (path) =&gt; new TextLoader(path) });
+  for (const doc of await loader.load()) {
+    doc.metadata.doc_type = basename(folder);
+    documents.push(doc);
+  }
+}
+const chunks = await new CharacterTextSplitter({ chunkSize: 1000, chunkOverlap: 200 }).splitDocuments(documents);
+const embeddings = new LocalEmbeddings();
+const vectorstore = await MemoryVectorStore.fromDocuments(chunks, embeddings); // in memory instead of Chroma
+console.log(`Vectorstore created with ${vectorstore.memoryVectors.length} documents`);
+
+// create a new Chat with Claude (no temperature: current Claude models do not take one)
+// thinking off: otherwise Claude may begin with a "thinking" block, which the classic chains read as an empty answer
+const llm = new ChatAnthropic({ model: MODEL, thinking: { type: "disabled" } });
+
+// set up the conversation memory for the chat
+const memory = new BufferMemory({ memoryKey: "chat_history", returnMessages: true });
+
+// the retriever is an abstraction over the VectorStore that will be used during RAG
+const retriever = vectorstore.asRetriever();
+
+// putting it together: the conversation chain with the LLM, the retriever and the memory
+const conversationChain = ConversationalRetrievalQAChain.fromLLM(llm, retriever, { memory });
+
+const query = "Can you describe Insurellm in a few sentences";
+const result = await conversationChain.invoke({ question: query });
+console.log(result.text); // LangChain.js calls the answer "text" (Python: "answer")
+
+// A terminal chat instead of Gradio; the chain's memory keeps the conversation
+const rl = createInterface({ input: process.stdin, output: process.stdout });
+while (true) {
+  const message = await rl.question("You: ");
+  if (!message.trim()) break;
+  const reply = await conversationChain.invoke({ question: message });
+  console.log(reply.text);
+}
 rl.close();</code></pre></div>
+<div class="callout" data-prov="claude"><p><strong>Claude + Gemini version.</strong> <code>ChatOpenAI</code> becomes <code>ChatAnthropic(model="claude-haiku-5-5")</code> from <code>langchain-anthropic</code>. The memory, retriever and chain do not change. Pass no <code>temperature</code>: current Claude models reject it. LangChain's Python <code>ChatAnthropic</code> sends none if you leave it out. Claude has no embeddings API, so the chunks are embedded <strong>locally and for free</strong> by a small open-source model, <code>all-MiniLM-L6-v2</code> (about 90 MB, downloaded once, runs on your CPU). It gives <strong>384</strong> numbers per chunk instead of OpenAI's 1,536. Install <code>langchain-anthropic langchain-huggingface sentence-transformers</code> (TypeScript: <code>@langchain/anthropic @huggingface/transformers</code>) and put <code>ANTHROPIC_API_KEY=sk-ant-...</code> in <code>.env</code>. In the TypeScript tab, <code>LocalEmbeddings</code> is a small class that plugs a <code>@huggingface/transformers</code> feature-extraction pipeline (<code>Xenova/all-MiniLM-L6-v2</code>) into LangChain. <code>ChatAnthropic</code> sets <code>thinking: { type: "disabled" }</code>, because otherwise Claude Haiku sometimes starts with a thinking block, and the classic chain then reads the rephrased follow-up question as empty.</p></div>
 <div data-only="py">
 <h4>Line by line</h4>
 <p>Line numbers follow the <strong>As in the video</strong> block.</p>
@@ -535,6 +719,23 @@ memory = ConversationBufferMemory(memory_key='chat_history', return_messages=Tru
 retriever = vectorstore.as_retriever()
 
 # putting it together
+conversation_chain = ConversationalRetrievalChain.from_llm(llm=llm, retriever=retriever, memory=memory)</code></pre><pre data-file="slide: A Conversation Chain with RAG and Memory" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code># (the imports were not on the slide; the memory and chain classes now live in langchain_classic)
+from langchain_anthropic import ChatAnthropic
+from langchain_classic.memory import ConversationBufferMemory
+from langchain_classic.chains import ConversationalRetrievalChain
+
+# create a new Chat with Claude
+# (the slide passed only temperature=0.7; current Claude models do not take a temperature,
+#  so it is left out and the model is named explicitly)
+llm = ChatAnthropic(model="claude-haiku-5-5")
+
+# set up the conversation memory for the chat
+memory = ConversationBufferMemory(memory_key='chat_history', return_messages=True)
+
+# create a retriever from the Chroma datastore (built in Video 10)
+retriever = vectorstore.as_retriever()
+
+# putting it together
 conversation_chain = ConversationalRetrievalChain.from_llm(llm=llm, retriever=retriever, memory=memory)</code></pre><pre data-file="day4_four_lines.ts" data-lang="ts" data-tag="runs today"><code>// Video 13 in TypeScript: the four abstractions on their own (run: npx tsx day4_four_lines.ts)
 import "dotenv/config";
 import { MemoryVectorStore } from "@langchain/classic/vectorstores/memory";
@@ -551,6 +752,52 @@ const vectorstore = await MemoryVectorStore.fromTexts(
 
 // create a new Chat with OpenAI
 const llm = new ChatOpenAI({ model: "gpt-6-luna", reasoning: { effort: "none" } });
+
+// set up the conversation memory for the chat
+const memory = new BufferMemory({ memoryKey: "chat_history", returnMessages: true });
+
+// create a retriever from the datastore
+const retriever = vectorstore.asRetriever();
+
+// putting it together
+const conversationChain = ConversationalRetrievalQAChain.fromLLM(llm, retriever, { memory });
+
+const result = await conversationChain.invoke({ question: "Who founded Insurellm?" });
+console.log(result.text);</code></pre><pre data-file="day4_four_lines_claude.ts" data-lang="ts" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code>// Video 13 with Claude: the four abstractions on their own (run: npx tsx day4_four_lines_claude.ts)
+import "dotenv/config";
+import { MemoryVectorStore } from "@langchain/classic/vectorstores/memory";
+import { BufferMemory } from "@langchain/classic/memory";
+import { ConversationalRetrievalQAChain } from "@langchain/classic/chains";
+import { ChatAnthropic } from "@langchain/anthropic";
+import { Embeddings } from "@langchain/core/embeddings";
+import { pipeline } from "@huggingface/transformers";
+
+// Claude has no embeddings API: each chunk is embedded locally and free by a small open-source model
+// (downloaded once, about 90 MB). It returns 384 numbers per chunk instead of OpenAI's 1,536.
+class LocalEmbeddings extends Embeddings {
+  private extractor = pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2");
+  constructor() {
+    super({});
+  }
+  async embedDocuments(texts: string[]): Promise&lt;number[][]&gt; {
+    const output = await (await this.extractor)(texts, { pooling: "mean", normalize: true });
+    return output.tolist() as number[][];
+  }
+  async embedQuery(text: string): Promise&lt;number[]&gt; {
+    return (await this.embedDocuments([text]))[0];
+  }
+}
+
+// A two-sentence stand-in for the datastore (Video 10 builds the real one from the knowledge base)
+const vectorstore = await MemoryVectorStore.fromTexts(
+  ["Insurellm was founded by Avery Lancaster in 2015.", "Carllm is Insurellm's auto insurance product."],
+  [{ source: "about.md" }, { source: "Carllm.md" }],
+  new LocalEmbeddings(),
+);
+
+// create a new Chat with Claude
+// thinking off: otherwise Claude may begin with a "thinking" block, which the classic chains read as an empty answer
+const llm = new ChatAnthropic({ model: "claude-haiku-5-5", thinking: { type: "disabled" } });
 
 // set up the conversation memory for the chat
 const memory = new BufferMemory({ memoryKey: "chat_history", returnMessages: true });

@@ -51,3 +51,17 @@ works with just a base URL and any non-empty key:
 from openai import OpenAI
 client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")
 ```
+
+## Run with Claude + Gemini (no OpenAI key)
+
+`src/optimize_claude.py` is the same optimizer with **Claude** instead of the local
+Ollama model (the course's own comparison is GPT vs Claude). It needs only
+`ANTHROPIC_API_KEY` in `.env`; Gemini is not needed this week (no image or audio step).
+
+```bash
+uv sync                                  # adds the anthropic package
+uv run python src/optimize_claude.py     # streams C++ from claude-sonnet-5-5
+```
+
+Pick another model with `CLAUDE_OPTIMIZE_MODEL` in `.env` (`claude-opus-5-5` for the
+strongest, `claude-haiku-5-5` for the cheapest). See `RUN-NOTES-claude.md` for a real run.

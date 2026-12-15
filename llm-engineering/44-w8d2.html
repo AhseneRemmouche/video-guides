@@ -6,9 +6,9 @@
 <title>44 · Week 8 · Day 2 — Deploying the Pricer and the Ensemble</title>
 <meta name="description" content="Deploy the fine-tuned model to the cloud (Modal) as a service, then combine several pricing models - frontier, your fine-tuned model, and a RAG pricer - into one ensemble estimate.">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
-<link rel="stylesheet" href="assets/style.css?v=20261117">
+<link rel="stylesheet" href="assets/style.css?v=20261215">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
-<script src="assets/app.js?v=20261117" defer></script>
+<script src="assets/app.js?v=20261215" defer></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
@@ -301,6 +301,7 @@ traditional machine learning with transformer embeddings. The ensemble blends th
 <p class="lesson-meta">8 -Day 2 - Building a Massive Chroma Vector Datastore for Advanced RAG Pipelines.mp4 · 9:23</p>
 <p><code>day2.0.ipynb</code> puts all 400,000 training products into a Chroma database, without
 LangChain this time. Each product is one document with its embedding and its price in the metadata.</p>
+<div class="callout" data-prov="claude"><p><strong>Claude + Gemini version.</strong> The RAG part does not change at all: the embeddings already come from the free local <code>sentence-transformers/all-MiniLM-L6-v2</code> model and the vectors live in Chroma on your disk, so building the datastore needs no API key (the <code>OPENAI_API_KEY</code> line simply goes). Only the price call changes: Claude Haiku stands in for gpt-4o-mini, the system prompt is a separate <code>system=</code> argument, and <code>messages_for</code> returns only the user message because current Claude models reject the pre-filled assistant turn <code>"Price is $"</code>. <code>max_tokens</code> is required (1000 leaves room for a short thinking step) and there is no <code>seed</code>.</p></div>
 <div class="code-tabs"><pre data-file="week8/day2.0.ipynb" data-lang="py" data-tag="as in the video (still runs today)"><code># imports
 
 import os
@@ -324,6 +325,78 @@ import plotly.graph_objects as go
 
 load_dotenv()
 os.environ['OPENAI_API_KEY'] = os.getenv('OPENAI_API_KEY', 'your-key-if-not-using-env')
+os.environ['HF_TOKEN'] = os.getenv('HF_TOKEN', 'your-key-if-not-using-env')
+DB = "products_vectorstore"
+
+# Log in to HuggingFace
+
+hf_token = os.environ['HF_TOKEN']
+login(hf_token, add_to_git_credential=True)
+
+# Let's avoid curating all our data again! Load in the pickle files:
+
+with open('train.pkl', 'rb') as file:
+    train = pickle.load(file)
+
+train[0].prompt
+
+client = chromadb.PersistentClient(path=DB)
+
+# Check if the collection exists and delete it if it does
+collection_name = "products"
+existing_collection_names = [collection.name for collection in client.list_collections()]
+if collection_name in existing_collection_names:
+    client.delete_collection(collection_name)
+    print(f"Deleted existing collection: {collection_name}")
+
+collection = client.create_collection(collection_name)
+
+model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
+
+# Pass in a list of texts, get back a numpy array of vectors
+
+vector = model.encode(["Well hi there"])[0]
+
+vector
+
+def description(item):
+    text = item.prompt.replace("How much does this cost to the nearest dollar?\n\n", "")
+    return text.split("\n\nPrice is $")[0]
+
+description(train[0])
+
+for i in tqdm(range(0, len(train), 1000)):
+    documents = [description(item) for item in train[i: i+1000]]
+    vectors = model.encode(documents).astype(float).tolist()
+    metadatas = [{"category": item.category, "price": item.price} for item in train[i: i+1000]]
+    ids = [f"doc_{j}" for j in range(i, i+1000)]
+    collection.add(
+        ids=ids,
+        documents=documents,
+        embeddings=vectors,
+        metadatas=metadatas
+    )</code></pre><pre data-file="week8/day2.0.ipynb" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code># imports
+
+import os
+import re
+import math
+import json
+from tqdm import tqdm
+import random
+from dotenv import load_dotenv
+from huggingface_hub import login
+import numpy as np
+import pickle
+from sentence_transformers import SentenceTransformer
+from datasets import load_dataset
+import chromadb
+from items import Item
+from sklearn.manifold import TSNE
+import plotly.graph_objects as go
+
+# environment
+
+load_dotenv()
 os.environ['HF_TOKEN'] = os.getenv('HF_TOKEN', 'your-key-if-not-using-env')
 DB = "products_vectorstore"
 
@@ -623,6 +696,86 @@ documents, prices = find_similars(test[1])
 
 print(make_context(documents, prices))
 
+print(messages_for(test[1], documents, prices))</code></pre><pre data-file="week8/day2.3.ipynb" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code># imports
+
+import os
+import re
+import math
+import json
+from tqdm import tqdm
+import random
+from dotenv import load_dotenv
+from huggingface_hub import login
+import matplotlib.pyplot as plt
+import numpy as np
+import pickle
+from anthropic import Anthropic
+from sentence_transformers import SentenceTransformer
+from datasets import load_dataset
+import chromadb
+from items import Item
+from testing import Tester
+
+# environment
+
+load_dotenv()
+os.environ['ANTHROPIC_API_KEY'] = os.getenv('ANTHROPIC_API_KEY', 'your-key-if-not-using-env')
+os.environ['HF_TOKEN'] = os.getenv('HF_TOKEN', 'your-key-if-not-using-env')
+
+claude = Anthropic()
+
+# Load in the test pickle file:
+
+with open('test.pkl', 'rb') as file:
+    test = pickle.load(file)
+
+def make_context(similars, prices):
+    message = "To provide some context, here are some other items that might be similar to the item you need to estimate.\n\n"
+    for similar, price in zip(similars, prices):
+        message += f"Potentially related product:\n{similar}\nPrice is ${price:.2f}\n\n"
+    return message
+
+# Claude: the system prompt is a separate argument, and current Claude models reject
+# a pre-filled assistant message ("Price is $"), so messages_for returns only the user turn
+
+system_message = "You estimate prices of items. Reply only with the price, no explanation"
+
+def messages_for(item, similars, prices):
+    user_prompt = make_context(similars, prices)
+    user_prompt += "And now the question for you:\n\n"
+    user_prompt += item.test_prompt().replace(" to the nearest dollar","").replace("\n\nPrice is $","")
+    return [
+        {"role": "user", "content": user_prompt}
+    ]
+
+DB = "products_vectorstore"
+
+client = chromadb.PersistentClient(path=DB)
+collection = client.get_or_create_collection('products')
+
+def description(item):
+    text = item.prompt.replace("How much does this cost to the nearest dollar?\n\n", "")
+    return text.split("\n\nPrice is $")[0]
+
+description(test[0])
+
+model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
+
+def vector(item):
+    return model.encode([description(item)])
+
+def find_similars(item):
+    results = collection.query(query_embeddings=vector(item).astype(float).tolist(), n_results=5)
+    documents = results['documents'][0][:]
+    prices = [m['price'] for m in results['metadatas'][0][:]]
+    return documents, prices
+
+test[1].prompt
+
+documents, prices = find_similars(test[1])
+
+print(make_context(documents, prices))
+
 print(messages_for(test[1], documents, prices))</code></pre></div>
 <div data-only="py">
 <h4>Line by line</h4>
@@ -695,7 +848,30 @@ gpt_4o_mini_rag(test[1])
 
 test[1].price
 
-Tester.test(gpt_4o_mini_rag, test)</code></pre></div><div class="code-tabs"><pre data-file="week8/agents/frontier_agent.py" data-lang="py" data-tag="as in the video" data-ver="video"><code># imports
+Tester.test(gpt_4o_mini_rag, test)</code></pre><pre data-file="week8/day2.3.ipynb" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code>def get_price(s):
+    s = s.replace('$','').replace(',','')
+    match = re.search(r"[-+]?\d*\.\d+|\d+", s)
+    return float(match.group()) if match else 0
+
+# The function for the small model (gpt-4o-mini in the video): Claude Haiku with RAG context.
+# max_tokens is required (1000 leaves room for a short thinking step); no seed on Claude.
+
+def claude_haiku_rag(item):
+    documents, prices = find_similars(item)
+    response = claude.messages.create(
+        model="claude-haiku-5-5",
+        max_tokens=1000,
+        system=system_message,
+        messages=messages_for(item, documents, prices)
+    )
+    reply = next(b.text for b in response.content if b.type == "text")
+    return get_price(reply)
+
+claude_haiku_rag(test[1])
+
+test[1].price
+
+Tester.test(claude_haiku_rag, test)</code></pre></div><div class="code-tabs"><pre data-file="week8/agents/frontier_agent.py" data-lang="py" data-tag="as in the video" data-ver="video"><code># imports
 
 import os
 import re
@@ -901,6 +1077,108 @@ class FrontierAgent(Agent):
         reply = response.choices[0].message.content
         result = self.get_price(reply)
         self.log(f"Frontier Agent completed - predicting ${result:.2f}")
+        return result</code></pre><pre data-file="week8/agents/frontier_agent.py" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code># imports
+
+import os
+import re
+import math
+import json
+from typing import List, Dict
+from anthropic import Anthropic
+from sentence_transformers import SentenceTransformer
+from datasets import load_dataset
+import chromadb
+from items import Item
+from testing import Tester
+from agents.agent import Agent
+
+
+class FrontierAgent(Agent):
+
+    name = "Frontier Agent"
+    color = Agent.BLUE
+
+    MODEL = "claude-haiku-5-5"  # gpt-4o-mini in the video; the cheap, fast Claude model
+    SYSTEM_MESSAGE = "You estimate prices of items. Reply only with the price, no explanation"
+    
+    def __init__(self, collection):
+        """
+        Set up this instance by connecting to Claude, to the Chroma Datastore,
+        And setting up the vector encoding model
+        """
+        self.log("Initializing Frontier Agent")
+        self.claude = Anthropic()  # reads ANTHROPIC_API_KEY
+        self.collection = collection
+        self.model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
+        self.log("Frontier Agent is ready")
+
+    def make_context(self, similars: List[str], prices: List[float]) -&gt; str:
+        """
+        Create context that can be inserted into the prompt
+        :param similars: similar products to the one being estimated
+        :param prices: prices of the similar products
+        :return: text to insert in the prompt that provides context
+        """
+        message = "To provide some context, here are some other items that might be similar to the item you need to estimate.\n\n"
+        for similar, price in zip(similars, prices):
+            message += f"Potentially related product:\n{similar}\nPrice is ${price:.2f}\n\n"
+        return message
+
+    def messages_for(self, description: str, similars: List[str], prices: List[float]) -&gt; List[Dict[str, str]]:
+        """
+        Create the message list to be included in a call to Claude
+        Only the user prompt: the system prompt is a separate argument (SYSTEM_MESSAGE),
+        and current Claude models reject a pre-filled assistant message ("Price is $")
+        :param description: a description of the product
+        :param similars: similar products to this one
+        :param prices: prices of similar products
+        :return: the list of messages in the format expected by Claude
+        """
+        user_prompt = self.make_context(similars, prices)
+        user_prompt += "And now the question for you:\n\n"
+        user_prompt += "How much does this cost?\n\n" + description
+        return [
+            {"role": "user", "content": user_prompt}
+        ]
+
+    def find_similars(self, description: str):
+        """
+        Return a list of items similar to the given one by looking in the Chroma datastore
+        """
+        self.log("Frontier Agent is performing a RAG search of the Chroma datastore to find 5 similar products")
+        vector = self.model.encode([description])
+        results = self.collection.query(query_embeddings=vector.astype(float).tolist(), n_results=5)
+        documents = results['documents'][0][:]
+        prices = [m['price'] for m in results['metadatas'][0][:]]
+        self.log("Frontier Agent has found similar products")
+        return documents, prices
+
+    def get_price(self, s) -&gt; float:
+        """
+        A utility that plucks a floating point number out of a string
+        """
+        s = s.replace('$','').replace(',','')
+        match = re.search(r"[-+]?\d*\.\d+|\d+", s)
+        return float(match.group()) if match else 0.0
+
+    def price(self, description: str) -&gt; float:
+        """
+        Make a call to Claude to estimate the price of the described product,
+        by looking up 5 similar products and including them in the prompt to give context
+        :param description: a description of the product
+        :return: an estimate of the price
+        """
+        documents, prices = self.find_similars(description)
+        self.log("Frontier Agent is about to call Claude with context including 5 similar products")
+        response = self.claude.messages.create(
+            model=self.MODEL,
+            max_tokens=1000,  # required; room for a short thinking step (no seed on Claude)
+            system=self.SYSTEM_MESSAGE,
+            messages=self.messages_for(description, documents, prices)
+        )
+        reply = next(b.text for b in response.content if b.type == "text")
+        result = self.get_price(reply)
+        self.log(f"Frontier Agent completed - predicting ${result:.2f}")
         return result</code></pre></div>
 <div data-only="py">
 <h4>Line by line</h4>
@@ -997,6 +1275,82 @@ rf_model = joblib.load('random_forest_model.pkl')
 
 from agents.specialist_agent import SpecialistAgent
 from agents.frontier_agent import FrontierAgent
+from agents.random_forest_agent import RandomForestAgent
+
+specialist = SpecialistAgent()
+frontier = FrontierAgent(collection)
+random_forest = RandomForestAgent()
+
+def description(item):
+    return item.prompt.split("to the nearest dollar?\n\n")[1].split("\n\nPrice is $")[0]
+
+def rf(item):
+    return random_forest.price(description(item))
+
+Tester.test(rf, test)</code></pre><pre data-file="week8/day2.4.ipynb" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code># imports
+
+import os
+import re
+import math
+import json
+from tqdm import tqdm
+import random
+from dotenv import load_dotenv
+from huggingface_hub import login
+import numpy as np
+import pickle
+from anthropic import Anthropic
+from sentence_transformers import SentenceTransformer
+from datasets import load_dataset
+import chromadb
+from items import Item
+from testing import Tester
+import pandas as pd
+import numpy as np
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_squared_error, r2_score
+import joblib
+
+# CONSTANTS
+
+QUESTION = "How much does this cost to the nearest dollar?\n\n"
+DB = "products_vectorstore"
+
+# environment
+
+load_dotenv()
+os.environ['ANTHROPIC_API_KEY'] = os.getenv('ANTHROPIC_API_KEY', 'your-key-if-not-using-env')
+os.environ['HF_TOKEN'] = os.getenv('HF_TOKEN', 'your-key-if-not-using-env')
+
+# Load in the test pickle file:
+
+with open('test.pkl', 'rb') as file:
+    test = pickle.load(file)
+
+client = chromadb.PersistentClient(path=DB)
+collection = client.get_or_create_collection('products')
+
+result = collection.get(include=['embeddings', 'documents', 'metadatas'])
+vectors = np.array(result['embeddings'])
+documents = result['documents']
+prices = [metadata['price'] for metadata in result['metadatas']]
+
+# This next line takes an hour on my M1 Mac!
+
+rf_model = RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1)
+rf_model.fit(vectors, prices)
+
+# Save the model to a file
+
+joblib.dump(rf_model, 'random_forest_model.pkl')
+
+# Load it back in again
+
+rf_model = joblib.load('random_forest_model.pkl')
+
+from agents.specialist_agent import SpecialistAgent
+from agents.frontier_agent import FrontierAgent   # the Claude version of frontier_agent.py (above)
 from agents.random_forest_agent import RandomForestAgent
 
 specialist = SpecialistAgent()
