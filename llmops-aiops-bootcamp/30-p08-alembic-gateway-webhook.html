@@ -1,0 +1,1594 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>30 · Project 8 · Alembic migrations, the gateway and the webhook service</title>
+<meta name="description" content="Database migrations with Alembic, the three tables, the microservice layout, HMAC signature checks in the gateway and Celery queuing in the webhook service.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261218">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261218" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">LLMOps &amp; AIOps Bootcamp · Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 30/68</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 30 of 68 · Section 9 · lectures 115-120</div>
+  <h1>Project 8 · Alembic migrations, the gateway and the webhook service</h1>
+  <p class="lead">Database migrations with Alembic, the three tables, the microservice layout, HMAC signature checks in the gateway and Celery queuing in the webhook service.</p>
+  <span class="video-link extra">Udemy · 6 lectures · 1 h 42</span>
+</section>
+<p>This is where Project 8 stops being slides and becomes code. Before any AI agent can review a
+<a class="term" href="glossary.html#pull-request">pull request</a>, the system needs two things: a database with somewhere to put
+each pull request, each finding and each learned pattern, and a front door that GitHub can knock on. Lectures 115 to 120 build both.
+First the presenter introduces <a class="term" href="glossary.html#alembic">Alembic</a> and writes the one
+<a class="term" href="glossary.html#db-migration">database migration</a> that creates the three tables. Then he explains why the
+project is split into five <a class="term" href="glossary.html#microservice">microservices</a>, and writes the first two: the
+<strong>gateway</strong>, which checks that a request really comes from GitHub, and the <strong>webhook</strong> service, which stores
+the pull request and puts a job on a <a class="term" href="glossary.html#task-queue">queue</a> for the AI part (next page).</p>
+<p>Every file on this page is shown in full, exactly as in the presenter's repository
+(<code>data-guru0/GitHub-PR-Code-AI-Reviewer</code>, commit <code>ec578db</code>), followed by a line-by-line table. Where the video
+and the code disagree, the code wins and a callout says so.</p>
+
+<div class="callout ok"><strong>What we verified for this page, and how.</strong> We copied the repository, installed the packages
+with <code>uv</code> (Python 3.11.14; today's versions, because the course does not pin any: FastAPI 0.168.1, SQLAlchemy 2.1.10,
+Alembic 1.20.1, Celery 5.7.0, pydantic-settings 2.16.4) and ran a pytest suite written for this guide against a real
+PostgreSQL 15 and Redis 7 in Docker. All 36 tests pass. For this page that means: <code>alembic upgrade head</code> and
+<code>downgrade base</code> work and create exactly the tables shown below (the generated SQL is reproduced in lecture 117); the
+gateway accepts a correctly signed request, rejects a wrong or missing signature with 401, forwards only the body, and (with no secret
+configured) accepts anyone; the webhook service stores a row and queues <code>analyze_pr</code> on the <code>webhook</code> queue,
+ignores a repeated delivery, adds a new row for a new push, skips unmerged closes, queues <code>trigger_learning</code> on the
+<code>learning</code> queue for a merge, and crashes with HTTP 500 when a merged pull request had two or more pushes (a bug, with a
+two-line fix). We also chained a TypeScript port of the gateway to the real Python webhook service and Redis on this machine. What we
+could <em>not</em> run: anything on AWS (RDS, the migration Job on EKS) and real deliveries from a GitHub App.</div>
+
+<h2>The concepts the instructor introduces</h2>
+<p>Two big ideas carry this page. The first is <strong>schema migrations</strong>: the structure of a database (its tables and columns)
+is written down in versioned files, like code, so any machine can build the same database from scratch and every later change is
+recorded. The second is <strong>splitting one application into small services</strong> that talk over HTTP and through a queue. Here
+is where the two services of this page sit in the whole system.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 320" role="img" aria-label="Request path: GitHub sends a signed POST to the gateway on port 8000, the gateway forwards to the webhook service on port 8001, which writes to RDS PostgreSQL and puts a job on Redis; a Celery webhook-worker takes the job and calls the orchestrator on port 8002; a db-migrate Job creates the tables in RDS">
+  <text class="title" x="380" y="20" text-anchor="middle">Where the gateway and the webhook service sit</text>
+  <rect class="zone" x="168" y="34" width="364" height="88" rx="8"/>
+  <text class="small" x="350" y="50" text-anchor="middle">built on this page</text>
+  <rect class="box-solid" x="20" y="60" width="120" height="50" rx="8"/>
+  <text class="on-solid" x="80" y="90" text-anchor="middle">GitHub</text>
+  <rect class="box-ok" x="180" y="60" width="150" height="50" rx="8"/>
+  <text x="255" y="82" text-anchor="middle">gateway</text>
+  <text class="small" x="255" y="99" text-anchor="middle">port 8000</text>
+  <rect class="box-ok" x="370" y="60" width="150" height="50" rx="8"/>
+  <text x="445" y="82" text-anchor="middle">webhook</text>
+  <text class="small" x="445" y="99" text-anchor="middle">port 8001</text>
+  <rect class="box2" x="560" y="60" width="180" height="50" rx="8"/>
+  <text x="650" y="82" text-anchor="middle">Redis</text>
+  <text class="small" x="650" y="99" text-anchor="middle">Celery broker (queues)</text>
+  <path class="arrow-accent" d="M142,85 H176"/>
+  <path class="arrow" d="M332,85 H366"/>
+  <path class="arrow" d="M522,85 H556"/>
+  <rect class="box2" x="180" y="170" width="150" height="50" rx="8"/>
+  <text x="255" y="192" text-anchor="middle">RDS PostgreSQL</text>
+  <text class="small" x="255" y="209" text-anchor="middle">3 tables</text>
+  <path class="arrow" d="M420,112 V140 H270 V166"/>
+  <text class="small" x="345" y="134" text-anchor="middle">store the PR row</text>
+  <rect class="box-info" x="370" y="170" width="150" height="50" rx="8"/>
+  <text x="445" y="192" text-anchor="middle">db-migrate Job</text>
+  <text class="small" x="445" y="209" text-anchor="middle">alembic upgrade head</text>
+  <path class="arrow" d="M368,195 H334"/>
+  <rect class="box" x="560" y="170" width="180" height="50" rx="8"/>
+  <text x="650" y="192" text-anchor="middle">webhook-worker</text>
+  <text class="small" x="650" y="209" text-anchor="middle">Celery, separate pods</text>
+  <path class="arrow" d="M650,112 V166"/>
+  <rect class="box" x="560" y="255" width="180" height="50" rx="8"/>
+  <text x="650" y="277" text-anchor="middle">orchestrator</text>
+  <text class="small" x="650" y="294" text-anchor="middle">port 8002 (AI agents)</text>
+  <path class="arrow" d="M650,222 V251"/>
+  <text class="small" x="160" y="290">The migration Job uses the webhook image (lecture 120).</text>
+</svg>
+<figcaption>Read left to right: GitHub talks only to the gateway; the gateway talks only to the webhook service; the webhook service
+writes one row and drops a job into Redis, and a separate worker carries it on. <strong>The database tables are created once, by a
+migration, before any of this runs.</strong></figcaption>
+</figure>
+
+<details class="primer"><summary>New to database migrations? Why not just create the tables by hand</summary>
+<p>You could open a database console and type <code>CREATE TABLE ...</code>. It works once, on one database. The trouble starts with
+the second database (a teammate's laptop, a test server, production), and with the first change (a new column): nobody knows which
+database already has it. A <a class="term" href="glossary.html#db-migration">migration</a> tool fixes this the way Git fixes it for
+code. Each change is a small Python file with an <code>upgrade()</code> (apply the change) and a <code>downgrade()</code> (undo it).
+The tool stores, inside the database itself, which change was applied last, and when you run it, it applies only the missing ones.
+<a class="term" href="glossary.html#alembic">Alembic</a> is the migration tool that belongs to
+<a class="term" href="glossary.html#sqlalchemy">SQLAlchemy</a>, the most used database library in Python.</p>
+</details>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="A chain of three revisions, 0001, 0002 and 0003; upgrade moves right along the chain, downgrade moves left; the database stores the current revision in the alembic_version table">
+  <text class="title" x="380" y="22" text-anchor="middle">Alembic: version control for the database structure</text>
+  <rect class="box-ok" x="40" y="55" width="180" height="62" rx="8"/>
+  <text class="mono" x="130" y="80" text-anchor="middle">0001_initial.py</text>
+  <text class="small" x="130" y="100" text-anchor="middle">3 tables (this project)</text>
+  <rect class="box" x="290" y="55" width="180" height="62" rx="8"/>
+  <text class="mono" x="380" y="80" text-anchor="middle">0002_....py</text>
+  <text class="small" x="380" y="100" text-anchor="middle">e.g. a 4th table</text>
+  <rect class="box" x="540" y="55" width="180" height="62" rx="8"/>
+  <text class="mono" x="630" y="80" text-anchor="middle">0003_....py</text>
+  <text class="small" x="630" y="100" text-anchor="middle">e.g. a new column</text>
+  <path class="arrow-ok" d="M222,70 H286"/>
+  <text class="small ok" x="254" y="62" text-anchor="middle">upgrade</text>
+  <path class="arrow-bad" d="M288,104 H224"/>
+  <text class="small bad" x="256" y="128" text-anchor="middle">downgrade</text>
+  <path class="arrow-ok" d="M472,70 H536"/>
+  <path class="arrow-bad" d="M538,104 H474"/>
+  <rect class="box2" x="250" y="160" width="400" height="50" rx="8"/>
+  <text x="450" y="182" text-anchor="middle">database table alembic_version</text>
+  <text class="small mono" x="450" y="199" text-anchor="middle">version_num = '0001'</text>
+  <path class="arrow-accent" d="M130,119 V185 H246"/>
+  <text class="small" x="140" y="150">current head</text>
+</svg>
+<figcaption>Each revision names the one before it, which makes a chain. <code>alembic upgrade head</code> walks right to the newest file,
+<code>alembic downgrade -1</code> walks one step left. Revisions 0002 and 0003 are illustrative: <strong>this project has only
+0001</strong>.</figcaption>
+</figure>
+
+<details class="primer"><summary>New to microservices? One app split into several small ones</summary>
+<p>A <a class="term" href="glossary.html#microservice">microservice</a> is a small program with one job, its own code folder, its own
+list of packages and its own <a class="term" href="glossary.html#docker-image">Docker image</a>. The services find each other by name
+over HTTP (inside Kubernetes, <code>http://webhook:8001</code> reaches the webhook service). The upside: you can change, deploy, scale
+or restart one service without touching the others, and a crash stays local. The price: more files, more images, more pipelines, and
+network calls that can fail. Project 8 has five services (gateway, webhook, orchestrator, reviewer, learner) plus two background
+<a class="term" href="glossary.html#celery-worker">workers</a>.</p>
+</details>
+
+<details class="primer"><summary>New to FastAPI and async? What a service file looks like</summary>
+<p><a class="term" href="glossary.html#fastapi">FastAPI</a> turns Python functions into web endpoints:
+<code>@app.get("/health")</code> above a function means "call this when someone sends GET /health". The return value (a dictionary)
+is sent back as JSON. The functions are <code>async def</code>: when one request waits for the network or the database
+(<code>await ...</code>), the same process can serve another (see <a class="term" href="glossary.html#async-await">async / await</a>).
+FastAPI does not listen on a port by itself; <a class="term" href="glossary.html#uvicorn">Uvicorn</a> does
+(<code>uvicorn main:app --port 8000</code>), and passes each request to the app through the
+<a class="term" href="glossary.html#asgi">ASGI</a> standard.</p>
+</details>
+
+<details class="primer"><summary>New to queues and Celery? Why the webhook service does not call the AI directly</summary>
+<p>GitHub waits only about ten seconds for an answer to a webhook delivery. Four LLM reviews take much longer. So the webhook service
+answers at once and leaves a note for later: a <a class="term" href="glossary.html#celery">Celery</a> task message stored in
+<a class="term" href="glossary.html#redis">Redis</a>, the <a class="term" href="glossary.html#message-broker">message broker</a>. A
+separate process, the <a class="term" href="glossary.html#celery-worker">Celery worker</a>, picks up the message and does the slow
+call. If the worker is busy or down, messages simply wait in Redis.</p>
+</details>
+
+<h2>What you will do</h2>
+<ul>
+<li>Learn what Alembic does (upgrade, downgrade, a revision chain) and why the project uses it.</li>
+<li>Create the <code>db/</code> folder with <code>alembic.ini</code>, <code>migrations/env.py</code> and
+<code>migrations/versions/0001_initial.py</code>, and read each line.</li>
+<li>Understand the three tables: <code>pull_requests</code>, <code>findings</code>, <code>patterns</code>.</li>
+<li>See why the project has five services, each with its own <code>requirements.txt</code>, <code>Dockerfile</code> and pipeline.</li>
+<li>Write the gateway: an HMAC signature check in front of everything.</li>
+<li>Write the webhook service: three kinds of events, duplicate detection, two Celery tasks on two queues.</li>
+</ul>
+
+<h2>Lesson by lesson</h2>
+
+<h3>Lecture 115 · Introduction to Alembic for Database Migrations</h3>
+<p>A short concept lecture (about 6 minutes). The presenter starts the coding phase with the database, because every service after it
+reads or writes one of its tables. He gives Alembic two jobs in this project:</p>
+<ol>
+<li><strong>Building the tables.</strong> You describe the tables in a Python file on your own computer, point Alembic at the database
+(later the AWS RDS server) and run an <em>upgrade</em>; the tables appear on the server. Nothing ties this to your laptop: any machine
+that can reach the database can run it.</li>
+<li><strong>Keeping a history.</strong> Version 1 is three tables. If you later need a fourth, you add a second file; upgrading adds
+the table, downgrading removes it again. His comparison: Git keeps versions of code, Alembic keeps versions of the database.</li>
+</ol>
+<p>He then lists the three tables the project needs: one for pull request metadata (repository, PR number and so on), one for the
+<strong>findings</strong> the AI agents produce, and one for the <strong>patterns</strong> (recurring problems) the learner extracts. From
+here on he follows a fixed rhythm: first the tool, then the code.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 180" role="img" aria-label="Where the migration really runs: the db folder is copied into the webhook image by its Dockerfile, the image is pushed to ECR, a Kubernetes Job called db-migrate runs alembic upgrade head from it, and the tables appear in RDS">
+  <text class="title" x="380" y="22" text-anchor="middle">Where the upgrade runs in this project (not on your laptop)</text>
+  <rect class="box" x="10" y="60" width="130" height="58" rx="8"/>
+  <text x="75" y="84" text-anchor="middle">db/ folder</text>
+  <text class="small" x="75" y="102" text-anchor="middle">alembic.ini, env.py</text>
+  <rect class="box" x="158" y="60" width="130" height="58" rx="8"/>
+  <text x="223" y="84" text-anchor="middle">COPY db/ /db/</text>
+  <text class="small" x="223" y="102" text-anchor="middle">webhook Dockerfile</text>
+  <rect class="box2" x="306" y="60" width="130" height="58" rx="8"/>
+  <text x="371" y="84" text-anchor="middle">webhook image</text>
+  <text class="small" x="371" y="102" text-anchor="middle">pushed to ECR</text>
+  <rect class="box-info" x="454" y="60" width="130" height="58" rx="8"/>
+  <text x="519" y="84" text-anchor="middle">Job db-migrate</text>
+  <text class="small" x="519" y="102" text-anchor="middle">upgrade head</text>
+  <rect class="box-ok" x="602" y="60" width="140" height="58" rx="8"/>
+  <text x="672" y="84" text-anchor="middle">RDS PostgreSQL</text>
+  <text class="small" x="672" y="102" text-anchor="middle">3 tables created</text>
+  <path class="arrow" d="M142,89 H154"/>
+  <path class="arrow" d="M290,89 H302"/>
+  <path class="arrow" d="M438,89 H450"/>
+  <path class="arrow-ok" d="M586,89 H598"/>
+  <text class="small" x="75" y="145" text-anchor="middle">your editor</text>
+  <text class="small" x="297" y="145" text-anchor="middle">GitHub Actions build</text>
+  <text class="small" x="595" y="145" text-anchor="middle">inside the EKS cluster</text>
+</svg>
+<figcaption>The lecture describes running the upgrade from "any machine". In the finished project it is a Kubernetes
+<a class="term" href="glossary.html#k8s-job">Job</a>, <code>infra/k8s/migration-job.yaml</code>, which reuses the webhook image.
+<strong>That is why the webhook image contains the <code>db/</code> folder and the <code>alembic</code> package.</strong></figcaption>
+</figure>
+
+<p>The Job file is short; this is the complete manifest (the account number is replaced by a placeholder):</p>
+<pre data-file="infra/k8s/migration-job.yaml" data-lang="yaml" data-tag="complete file (account id replaced)"><code>apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-migrate
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/webhook:latest
+          workingDir: /db
+          command: ["alembic", "-c", "/db/alembic.ini", "upgrade", "head"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: DATABASE_URL</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-4</td><td><code>kind: Job</code>, <code>name: db-migrate</code></td><td>A Job runs a pod until it finishes successfully, then stops. That is exactly what a migration is: run once, exit.</td></tr>
+<tr><td>6</td><td><code>backoffLimit: 3</code></td><td>If the pod fails (for example RDS is not reachable yet), Kubernetes retries up to three more times before marking the Job failed.</td></tr>
+<tr><td>9</td><td><code>restartPolicy: Never</code></td><td>A failed container is not restarted in place; the Job creates a new pod instead, so each attempt has its own log.</td></tr>
+<tr><td>12</td><td><code>image: ...ecr.../webhook:latest</code></td><td>The webhook service image, which has <code>alembic</code> installed and the <code>db/</code> folder copied to <code>/db</code>. Your own account id and region go here.</td></tr>
+<tr><td>13-14</td><td><code>workingDir: /db</code>, <code>alembic -c /db/alembic.ini upgrade head</code></td><td>Starts in <code>/db</code> so <code>script_location = migrations</code> resolves to <code>/db/migrations</code>, then applies every missing revision.</td></tr>
+<tr><td>15-20</td><td><code>DATABASE_URL</code> from <code>app-secrets</code></td><td>The real RDS address and password come from a Kubernetes Secret, never from the file. <code>env.py</code> reads this variable (lecture 117).</td></tr>
+</table></div>
+
+<div class="callout"><strong>Good to know: schema, not data.</strong> The presenter keeps saying "data migration". Alembic migrates the
+<em>structure</em> (tables, columns, constraints). It can run any SQL, so you could also move data with it, but this project only creates
+empty tables. Alembic remembers what it applied in an extra table, <code>alembic_version</code>, with a single row holding the current
+revision id (here <code>0001</code>).</div>
+
+<h3>Lecture 116 · Setting Up Database Migrations</h3>
+<p>A three-minute setup lecture. The presenter creates an empty project folder and, inside it, the migration files by hand:</p>
+<pre class="tree">your-project/
+└── db/
+    ├── alembic.ini              Alembic's settings
+    └── migrations/
+        ├── env.py               how Alembic connects and runs
+        └── versions/
+            └── 0001_initial.py  the one revision: three tables</pre>
+<p>Commands to create the same structure (the files stay empty until lecture 117):</p>
+<pre data-lang="sh"><code># macOS / Linux / Git Bash
+mkdir -p db/migrations/versions
+touch db/alembic.ini db/migrations/env.py db/migrations/versions/0001_initial.py
+
+# Windows PowerShell
+New-Item -ItemType Directory -Force db/migrations/versions
+New-Item -ItemType File db/alembic.ini, db/migrations/env.py, db/migrations/versions/0001_initial.py</code></pre>
+<p>He describes the three pieces in one sentence each: <code>alembic.ini</code> holds the settings, <code>env.py</code> the connection
+logic, and <code>versions/</code> one file per version of the schema (a later change would be a second file). He also points out that
+all code is in his GitHub repository: if you only want the project running, you can clone it, follow its README and skip the
+explanation videos.</p>
+
+<div class="callout warn"><strong>Video vs repo: the usual way, and a missing template.</strong> Normally you do not create these files
+by hand: <code>alembic init migrations</code> generates <code>alembic.ini</code>, <code>migrations/env.py</code>, an empty
+<code>versions/</code> folder and a template called <code>script.py.mako</code>. The repository has no <code>script.py.mako</code>.
+That does not matter for running the existing migration, but <code>alembic revision -m "..."</code> (the command that creates the
+next migration file) needs it and fails without it. If you want to add a second revision later, run <code>alembic init</code> in a
+scratch folder and copy its <code>script.py.mako</code> into <code>db/migrations/</code>.</div>
+
+<div class="callout"><strong>Good to know: names.</strong> The presenter calls <code>env.py</code> an "environment variables" file at
+first (he corrects this in the next lecture: it is the script that tells Alembic how to connect and run). He also says "001" in places;
+the file is <code>0001_initial.py</code>. As you will see, the file name does not matter to Alembic anyway: the
+<code>revision</code> variable inside does.</div>
+
+<div class="callout warn"><strong>Common mistakes</strong>
+<ul>
+<li>Naming the folder something other than <code>migrations</code> without changing <code>script_location</code> in
+<code>alembic.ini</code>: Alembic then reports that it cannot find the script directory.</li>
+<li>Putting <code>versions/</code> directly in <code>db/</code> instead of in <code>db/migrations/</code>: Alembic finds no revisions
+and <code>upgrade head</code> does nothing.</li>
+<li>Running Alembic from the project root instead of from <code>db/</code>: first "No config file 'alembic.ini' found", and even
+with <code>-c db/alembic.ini</code> the relative <code>script_location = migrations</code> is looked up from the folder you are in.
+Run it from <code>db/</code>, as the Kubernetes Job does with <code>workingDir: /db</code>.</li>
+</ul></div>
+
+<h3>Lecture 117 · Database Migration Code Walkthrough</h3>
+<p>The longest lecture of this page (about 32 minutes). The presenter fills the three files and reads them line by line: first the
+settings, then the connection logic, then the tables.</p>
+
+<h4>File 1: <code>db/alembic.ini</code></h4>
+<p>He sums the file up as three things: where the migrations live, how to reach the database, and how much to log.</p>
+<pre data-file="db/alembic.ini" data-lang="text" data-tag="complete file"><code>[alembic]
+script_location = migrations
+prepend_sys_path = .
+version_path_separator = os
+sqlalchemy.url = postgresql+asyncpg://user:password@postgres:5432/codereviewer
+
+[post_write_hooks]
+
+[loggers]
+keys = root,sqlalchemy,alembic
+
+[handlers]
+keys = console
+
+[formatters]
+keys = generic
+
+[logger_root]
+level = WARN
+handlers = console
+qualname =
+
+[logger_sqlalchemy]
+level = WARN
+handlers =
+qualname = sqlalchemy.engine
+
+[logger_alembic]
+level = INFO
+handlers =
+qualname = alembic
+
+[handler_console]
+class = StreamHandler
+args = (sys.stderr,)
+level = NOTSET
+formatter = generic
+
+[formatter_generic]
+format = %(levelname)-5.5s [%(name)s] %(message)s
+datefmt = %H:%M:%S</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>[alembic]</code></td><td>The section Alembic itself reads. Everything below until the next <code>[...]</code> belongs to it.</td></tr>
+<tr><td>2</td><td><code>script_location = migrations</code></td><td>The folder holding <code>env.py</code> and <code>versions/</code>. Must match your folder name.</td></tr>
+<tr><td>3</td><td><code>prepend_sys_path = .</code></td><td>Adds the current folder to Python's import path, so a migration file could import your own modules (this project's does not need it).</td></tr>
+<tr><td>4</td><td><code>version_path_separator = os</code></td><td>How to split a list of version folders: by the operating system's path separator. Only relevant with several version folders; harmless here.</td></tr>
+<tr><td>5</td><td><code>sqlalchemy.url = postgresql+asyncpg://user:password@postgres:5432/codereviewer</code></td><td>A <strong>placeholder</strong>: user <code>user</code>, password <code>password</code>, host <code>postgres</code>, database <code>codereviewer</code>. <code>+asyncpg</code> picks the asynchronous driver <a class="term" href="glossary.html#asyncpg">asyncpg</a>. The real address is never written here; <code>env.py</code> replaces it with the <code>DATABASE_URL</code> environment variable.</td></tr>
+<tr><td>7</td><td><code>[post_write_hooks]</code></td><td>Empty. Could run a formatter (such as black) on newly generated migration files. The presenter skips it.</td></tr>
+<tr><td>9-16</td><td><code>[loggers]</code>, <code>[handlers]</code>, <code>[formatters]</code></td><td>Standard Python logging setup in INI form: three loggers (root, sqlalchemy, alembic), one handler (the console) and one format called <code>generic</code>.</td></tr>
+<tr><td>18-21</td><td><code>[logger_root]</code> <code>level = WARN</code></td><td>Everything else only prints warnings and errors.</td></tr>
+<tr><td>23-26</td><td><code>[logger_sqlalchemy]</code> <code>level = WARN</code></td><td>SQLAlchemy's engine logger stays quiet unless something goes wrong. Set it to <code>INFO</code> to see every SQL statement.</td></tr>
+<tr><td>28-31</td><td><code>[logger_alembic]</code> <code>level = INFO</code></td><td>Alembic prints its normal progress ("Running upgrade -&gt; 0001"). The presenter first says WARN for all three and then corrects himself.</td></tr>
+<tr><td>33-37</td><td><code>[handler_console]</code> <code>StreamHandler</code>, <code>(sys.stderr,)</code></td><td>Log lines go to the terminal (standard error), not to a file. In Kubernetes that is what <code>kubectl logs</code> shows.</td></tr>
+<tr><td>39-41</td><td><code>format = %(levelname)-5.5s [%(name)s] %(message)s</code></td><td>Each line looks like <code>INFO  [alembic.runtime.migration] Running upgrade  -&gt; 0001, initial</code>. <code>datefmt</code> would apply only if the format contained a time.</td></tr>
+</table></div>
+
+<div class="callout"><strong>Good to know: where the real URL lives.</strong> The presenter stresses that the real RDS address must
+never be committed. He mentions GitHub secrets or a vault such as HashiCorp Vault; in this project the value finally lands in the
+Kubernetes Secret <code>app-secrets</code> under the key <code>DATABASE_URL</code>, and the migration Job passes it to Alembic as an
+environment variable.</div>
+
+<h4>File 2: <code>db/migrations/env.py</code></h4>
+<p>His one-line summary: this file decides how Alembic connects and how it runs the migrations. It is the same small template almost
+every async SQLAlchemy project uses, with one addition: lines 16-17.</p>
+<pre data-file="db/migrations/env.py" data-lang="py" data-tag="complete file"><code>import asyncio
+import os
+from logging.config import fileConfig
+
+from sqlalchemy import pool
+from sqlalchemy.engine import Connection
+from sqlalchemy.ext.asyncio import async_engine_from_config
+
+from alembic import context
+
+config = context.config
+
+if config.config_file_name is not None:
+    fileConfig(config.config_file_name)
+
+database_url = os.environ.get("DATABASE_URL", config.get_main_option("sqlalchemy.url"))
+config.set_main_option("sqlalchemy.url", database_url)
+
+target_metadata = None
+
+
+def run_migrations_offline() -&gt; None:
+    url = config.get_main_option("sqlalchemy.url")
+    context.configure(
+        url=url,
+        target_metadata=target_metadata,
+        literal_binds=True,
+        dialect_opts={"paramstyle": "named"},
+    )
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+def do_run_migrations(connection: Connection) -&gt; None:
+    context.configure(connection=connection, target_metadata=target_metadata)
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+async def run_async_migrations() -&gt; None:
+    connectable = async_engine_from_config(
+        config.get_section(config.config_ini_section, {}),
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+    )
+    async with connectable.connect() as connection:
+        await connection.run_sync(do_run_migrations)
+    await connectable.dispose()
+
+
+def run_migrations_online() -&gt; None:
+    asyncio.run(run_async_migrations())
+
+
+if context.is_offline_mode():
+    run_migrations_offline()
+else:
+    run_migrations_online()</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-3</td><td><code>import asyncio</code>, <code>import os</code>, <code>from logging.config import fileConfig</code></td><td><code>asyncio</code> runs the async engine, <code>os</code> reads the environment variable, <code>fileConfig</code> applies the logging sections of <code>alembic.ini</code>.</td></tr>
+<tr><td>5-7</td><td><code>pool</code>, <code>Connection</code>, <code>async_engine_from_config</code></td><td>SQLAlchemy pieces: connection-pool classes, the type of a connection (used as a type hint), and a helper that builds an async engine from the settings in the INI file.</td></tr>
+<tr><td>9</td><td><code>from alembic import context</code></td><td>The object through which <code>env.py</code> talks to Alembic: its configuration, whether it runs offline, and the call that runs the revisions.</td></tr>
+<tr><td>11</td><td><code>config = context.config</code></td><td>The parsed <code>alembic.ini</code>.</td></tr>
+<tr><td>13-14</td><td><code>if config.config_file_name is not None: fileConfig(...)</code></td><td>Turns on the three loggers. The check allows Alembic to be called from code without an INI file.</td></tr>
+<tr><td>16</td><td><code>database_url = os.environ.get("DATABASE_URL", config.get_main_option("sqlalchemy.url"))</code></td><td>The key line, as the presenter says: use the <code>DATABASE_URL</code> environment variable if it exists, otherwise fall back to the placeholder in the INI file.</td></tr>
+<tr><td>17</td><td><code>config.set_main_option("sqlalchemy.url", database_url)</code></td><td>Writes the chosen URL back into the configuration (in memory, not into the file), so everything below uses it.</td></tr>
+<tr><td>19</td><td><code>target_metadata = None</code></td><td>Only needed for <em>autogenerate</em>, where Alembic compares your SQLAlchemy models with the database and writes the migration for you. The migration here is written by hand, so nothing is passed.</td></tr>
+<tr><td>22-31</td><td><code>def run_migrations_offline()</code></td><td>Offline mode: no connection at all. With <code>literal_binds=True</code> the values are written into the SQL text, and Alembic prints the SQL it <em>would</em> run. Useful to review or hand to a database administrator. Triggered by <code>alembic upgrade head --sql</code>.</td></tr>
+<tr><td>34-37</td><td><code>def do_run_migrations(connection)</code></td><td>The real run: attach the connection, open a transaction, apply the missing revisions. On PostgreSQL the whole upgrade is one transaction, so a failure leaves nothing half-done.</td></tr>
+<tr><td>40-45</td><td><code>async_engine_from_config(..., prefix="sqlalchemy.", poolclass=pool.NullPool)</code></td><td>Builds an async engine from every <code>sqlalchemy.*</code> key of the section (here only the URL). <code>NullPool</code> means "do not keep connections open for reuse": a migration opens one connection and exits.</td></tr>
+<tr><td>46-47</td><td><code>async with connectable.connect() as connection:</code> / <code>await connection.run_sync(do_run_migrations)</code></td><td>Opens one async connection and runs the (synchronous) Alembic code on it. <code>run_sync</code> is SQLAlchemy's bridge between its async connection and ordinary sync code.</td></tr>
+<tr><td>48</td><td><code>await connectable.dispose()</code></td><td>Closes the engine cleanly.</td></tr>
+<tr><td>51-52</td><td><code>asyncio.run(run_async_migrations())</code></td><td>Starts an event loop, because Alembic itself calls <code>env.py</code> as plain synchronous code.</td></tr>
+<tr><td>55-58</td><td><code>if context.is_offline_mode(): ... else: ...</code></td><td>Picks the mode. The presenter does not read these last lines; they are why offline mode only happens with <code>--sql</code>.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 340" role="img" aria-label="Flow of env.py: alembic upgrade head loads alembic.ini and logging, picks DATABASE_URL or the placeholder, then branches on offline mode: offline prints SQL, online builds an async engine with NullPool and runs do_run_migrations through run_sync">
+  <text class="title" x="380" y="22" text-anchor="middle">What happens when you type alembic upgrade head</text>
+  <rect class="box-solid" x="270" y="38" width="220" height="36" rx="8"/>
+  <text class="on-solid mono" x="380" y="61" text-anchor="middle">alembic upgrade head</text>
+  <path class="arrow" d="M380,76 V92"/>
+  <rect class="box" x="230" y="94" width="300" height="36" rx="8"/>
+  <text x="380" y="117" text-anchor="middle">read alembic.ini, switch on logging</text>
+  <path class="arrow" d="M380,132 V148"/>
+  <rect class="box-warn" x="190" y="150" width="380" height="36" rx="8"/>
+  <text x="380" y="173" text-anchor="middle">DATABASE_URL set? use it : use the placeholder</text>
+  <path class="arrow" d="M380,188 V204"/>
+  <rect class="box-info" x="250" y="206" width="260" height="36" rx="8"/>
+  <text x="380" y="229" text-anchor="middle">offline mode? (--sql flag)</text>
+  <path class="arrow" d="M248,224 H150 V264"/>
+  <text class="small" x="200" y="216" text-anchor="middle">yes</text>
+  <path class="arrow" d="M512,224 H600 V264"/>
+  <text class="small" x="556" y="216" text-anchor="middle">no (normal)</text>
+  <rect class="box" x="20" y="266" width="260" height="56" rx="8"/>
+  <text x="150" y="290" text-anchor="middle">print the SQL, run nothing</text>
+  <text class="small" x="150" y="308" text-anchor="middle">run_migrations_offline()</text>
+  <rect class="box-ok" x="420" y="266" width="320" height="56" rx="8"/>
+  <text x="580" y="290" text-anchor="middle">async engine (NullPool), 1 connection</text>
+  <text class="small mono" x="580" y="308" text-anchor="middle">run_sync(do_run_migrations)</text>
+</svg>
+<figcaption>The env var check runs first, so <strong>the same file works on your laptop (placeholder or your local URL) and in the
+cluster (the RDS URL from the Secret)</strong> without edits.</figcaption>
+</figure>
+
+<div class="callout warn"><strong>Video vs code: the async engine is not about speed.</strong> The presenter says running the migration
+through an async engine makes it faster and more efficient. It does not: a migration is a handful of statements on a single connection,
+and the actual work runs synchronously inside <code>run_sync</code> anyway. The real reason is the URL. The services use the async
+driver <code>asyncpg</code> (<code>postgresql+asyncpg://...</code>), and an async driver can only be used through an async engine. Using
+the async template lets Alembic share the exact same <code>DATABASE_URL</code> as the services, so there is only one secret to manage.</div>
+
+<div class="callout"><strong>Good to know: offline mode, tried.</strong> The presenter calls offline mode an enterprise habit you may
+delete. It is handy for checking what a migration will do. We ran <code>alembic upgrade head --sql</code>; the output is shown
+under File 3.</div>
+
+<h4>File 3: <code>db/migrations/versions/0001_initial.py</code></h4>
+<p>This is the revision itself. The presenter goes through the header, the four identity variables, the imports, then the three
+tables column by column.</p>
+<pre data-file="db/migrations/versions/0001_initial.py" data-lang="py" data-tag="complete file"><code>"""initial
+
+Revision ID: 0001
+Revises:
+Create Date: 2024-01-01 00:00:00.000000
+
+"""
+from typing import Sequence, Union
+
+from alembic import op
+import sqlalchemy as sa
+
+revision: str = "0001"
+down_revision: Union[str, None] = None
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def upgrade() -&gt; None:
+    op.execute('CREATE EXTENSION IF NOT EXISTS "pgcrypto"')
+
+    op.create_table(
+        "pull_requests",
+        sa.Column(
+            "id",
+            sa.UUID(),
+            server_default=sa.text("gen_random_uuid()"),
+            nullable=False,
+        ),
+        sa.Column("repo_full_name", sa.Text(), nullable=False),
+        sa.Column("pr_number", sa.Integer(), nullable=False),
+        sa.Column("head_sha", sa.Text(), nullable=False),
+        sa.Column("installation_id", sa.BigInteger(), nullable=False),
+        sa.Column("status", sa.Text(), server_default="pending", nullable=False),
+        sa.Column(
+            "created_at",
+            sa.TIMESTAMP(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=True,
+        ),
+        sa.PrimaryKeyConstraint("id"),
+    )
+
+    op.create_table(
+        "findings",
+        sa.Column(
+            "id",
+            sa.UUID(),
+            server_default=sa.text("gen_random_uuid()"),
+            nullable=False,
+        ),
+        sa.Column("pr_id", sa.UUID(), nullable=True),
+        sa.Column("file", sa.Text(), nullable=True),
+        sa.Column("line", sa.Integer(), nullable=True),
+        sa.Column("severity", sa.Text(), nullable=True),
+        sa.Column("message", sa.Text(), nullable=True),
+        sa.Column("agent", sa.Text(), nullable=True),
+        sa.Column(
+            "created_at",
+            sa.TIMESTAMP(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=True,
+        ),
+        sa.ForeignKeyConstraint(["pr_id"], ["pull_requests.id"]),
+        sa.PrimaryKeyConstraint("id"),
+    )
+
+    op.create_table(
+        "patterns",
+        sa.Column(
+            "id",
+            sa.UUID(),
+            server_default=sa.text("gen_random_uuid()"),
+            nullable=False,
+        ),
+        sa.Column("repo_full_name", sa.Text(), nullable=False),
+        sa.Column("pattern_text", sa.Text(), nullable=False),
+        sa.Column("frequency", sa.Integer(), server_default="1", nullable=True),
+        sa.Column(
+            "updated_at",
+            sa.TIMESTAMP(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=True,
+        ),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint("repo_full_name", "pattern_text"),
+    )
+
+
+def downgrade() -&gt; None:
+    op.drop_table("patterns")
+    op.drop_table("findings")
+    op.drop_table("pull_requests")</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-7</td><td>docstring: <code>Revision ID: 0001</code>, <code>Revises:</code>, <code>Create Date</code></td><td>Documentation only; Alembic ignores it at run time. It tells a teammate what the file is without reading code. The date is a placeholder (2024-01-01).</td></tr>
+<tr><td>8</td><td><code>from typing import Sequence, Union</code></td><td>For the type hints on lines 13-16.</td></tr>
+<tr><td>10</td><td><code>from alembic import op</code></td><td>Alembic's operations: <code>op.create_table</code>, <code>op.drop_table</code>, <code>op.execute</code> (raw SQL) and more.</td></tr>
+<tr><td>11</td><td><code>import sqlalchemy as sa</code></td><td>Column types (<code>sa.UUID</code>, <code>sa.Text</code>, ...) and constraints. His summary: <code>op</code> builds tables, <code>sa</code> describes what goes in them.</td></tr>
+<tr><td>13</td><td><code>revision = "0001"</code></td><td>The <a class="term" href="glossary.html#alembic-revision">revision</a> id. This, not the file name, is what Alembic stores in <code>alembic_version</code>.</td></tr>
+<tr><td>14</td><td><code>down_revision = None</code></td><td>The revision before this one. <code>None</code> means "first in the chain". A second migration would say <code>down_revision = "0001"</code>.</td></tr>
+<tr><td>15-16</td><td><code>branch_labels</code>, <code>depends_on</code></td><td>For advanced setups with parallel branches of migrations. Unused (<code>None</code>).</td></tr>
+<tr><td>19</td><td><code>def upgrade() -&gt; None:</code></td><td>Runs on <code>alembic upgrade</code>.</td></tr>
+<tr><td>20</td><td><code>op.execute('CREATE EXTENSION IF NOT EXISTS "pgcrypto"')</code></td><td>Turns on the PostgreSQL extension that historically provided <code>gen_random_uuid()</code>. <code>IF NOT EXISTS</code> makes it safe to repeat.</td></tr>
+<tr><td>22-29</td><td><code>"pull_requests"</code>, <code>id</code> <code>sa.UUID()</code>, <code>server_default=gen_random_uuid()</code></td><td>Table 1. The primary key is a <a class="term" href="glossary.html#uuid">UUID</a>, generated by the database if the insert does not provide one.</td></tr>
+<tr><td>30-32</td><td><code>repo_full_name</code> Text, <code>pr_number</code> Integer, <code>head_sha</code> Text</td><td>Which repository (<code>owner/name</code>), which pull request number in it, and which commit (<a class="term" href="glossary.html#head-sha">head SHA</a>) was reviewed. All three are required (<code>nullable=False</code>).</td></tr>
+<tr><td>33</td><td><code>installation_id</code> <code>sa.BigInteger()</code></td><td>The <a class="term" href="glossary.html#installation-id">installation id</a> of the GitHub App on that repository, needed later to get a token. A 64-bit integer.</td></tr>
+<tr><td>34</td><td><code>status</code> Text, <code>server_default="pending"</code></td><td>Where the <em>review</em> of this PR stands: <code>pending</code> when stored, <code>reviewed</code> once the reviewer service has posted the comments.</td></tr>
+<tr><td>35-40</td><td><code>created_at</code> <code>TIMESTAMP(timezone=True)</code>, <code>server_default=now()</code></td><td>When the row was inserted, filled by the database, with time zone.</td></tr>
+<tr><td>41</td><td><code>sa.PrimaryKeyConstraint("id")</code></td><td>Makes <code>id</code> the <a class="term" href="glossary.html#primary-key">primary key</a>.</td></tr>
+<tr><td>44-57</td><td><code>"findings"</code>: <code>pr_id</code>, <code>file</code>, <code>line</code>, <code>severity</code>, <code>message</code>, <code>agent</code></td><td>Table 2: one row per problem an AI agent found: in which file and line, how serious, the explanation, and which of the four agents found it. All optional (<code>nullable=True</code>), because LLM output is not always complete.</td></tr>
+<tr><td>64</td><td><code>sa.ForeignKeyConstraint(["pr_id"], ["pull_requests.id"])</code></td><td>A <a class="term" href="glossary.html#foreign-key">foreign key</a>: every finding must point at an existing pull request row.</td></tr>
+<tr><td>68-84</td><td><code>"patterns"</code>: <code>repo_full_name</code>, <code>pattern_text</code>, <code>frequency</code> (default 1), <code>updated_at</code></td><td>Table 3: problems that keep coming back in a repository, with a counter the learner raises each time.</td></tr>
+<tr><td>86</td><td><code>sa.UniqueConstraint("repo_full_name", "pattern_text")</code></td><td>A <a class="term" href="glossary.html#unique-constraint">unique constraint</a> on the <em>pair</em>: one row per pattern <em>per repository</em>. The learner relies on it for its "insert or add one" query.</td></tr>
+<tr><td>90-93</td><td><code>def downgrade()</code>: drop <code>patterns</code>, <code>findings</code>, <code>pull_requests</code></td><td>Undoes the upgrade. The order matters: <code>findings</code> points at <code>pull_requests</code>, so the child goes before the parent, otherwise PostgreSQL refuses to drop the parent. (The extension is left in place.)</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 280" role="img" aria-label="The three tables: pull_requests with id, repo_full_name, pr_number, head_sha, installation_id, status, created_at; findings with id, pr_id pointing to pull_requests.id, file, line, severity, message, agent, created_at; patterns with id, repo_full_name, pattern_text, frequency, updated_at and a unique constraint on repo_full_name plus pattern_text">
+  <text class="title" x="380" y="22" text-anchor="middle">The three tables created by revision 0001</text>
+  <rect class="box" x="20" y="40" width="220" height="225" rx="8"/>
+  <rect class="box-solid" x="20" y="40" width="220" height="30" rx="8"/>
+  <text class="on-solid" x="130" y="60" text-anchor="middle">pull_requests</text>
+  <text class="mono small" x="34" y="92">id UUID (PK)</text>
+  <text class="mono small" x="34" y="112">repo_full_name TEXT</text>
+  <text class="mono small" x="34" y="132">pr_number INTEGER</text>
+  <text class="mono small" x="34" y="152">head_sha TEXT</text>
+  <text class="mono small" x="34" y="172">installation_id BIGINT</text>
+  <text class="mono small" x="34" y="192">status TEXT 'pending'</text>
+  <text class="mono small" x="34" y="212">created_at TIMESTAMPTZ</text>
+  <text class="small" x="34" y="245">written by: webhook</text>
+  <rect class="box" x="270" y="40" width="220" height="225" rx="8"/>
+  <rect class="box-solid" x="270" y="40" width="220" height="30" rx="8"/>
+  <text class="on-solid" x="380" y="60" text-anchor="middle">findings</text>
+  <text class="mono small" x="284" y="92">id UUID (PK)</text>
+  <text class="mono small accent" x="284" y="112">pr_id UUID (FK)</text>
+  <text class="mono small" x="284" y="132">file TEXT</text>
+  <text class="mono small" x="284" y="152">line INTEGER</text>
+  <text class="mono small" x="284" y="172">severity TEXT</text>
+  <text class="mono small" x="284" y="192">message TEXT</text>
+  <text class="mono small" x="284" y="212">agent TEXT</text>
+  <text class="mono small" x="284" y="232">created_at TIMESTAMPTZ</text>
+  <text class="small" x="284" y="255">written by: orchestrator</text>
+  <path class="arrow-accent" d="M268,108 H255 V88 H243"/>
+  <rect class="box" x="520" y="40" width="220" height="225" rx="8"/>
+  <rect class="box-solid" x="520" y="40" width="220" height="30" rx="8"/>
+  <text class="on-solid" x="630" y="60" text-anchor="middle">patterns</text>
+  <text class="mono small" x="534" y="92">id UUID (PK)</text>
+  <text class="mono small" x="534" y="112">repo_full_name TEXT</text>
+  <text class="mono small" x="534" y="132">pattern_text TEXT</text>
+  <text class="mono small" x="534" y="152">frequency INTEGER = 1</text>
+  <text class="mono small" x="534" y="172">updated_at TIMESTAMPTZ</text>
+  <text class="small warn" x="534" y="200">UNIQUE (repo_full_name,</text>
+  <text class="small warn" x="534" y="216">pattern_text)</text>
+  <text class="small" x="534" y="245">written by: learner</text>
+</svg>
+<figcaption>The only link between tables is <code>findings.pr_id</code> to <code>pull_requests.id</code>. <code>patterns</code> stands alone
+and is keyed by repository. <strong>Each table has exactly one service that writes to it.</strong></figcaption>
+</figure>
+
+<p>Here is the SQL Alembic generates from this file, captured with offline mode (<code>alembic upgrade head --sql</code>, run from
+<code>db/</code>). It is a faithful translation of the Python above:</p>
+<pre data-file="alembic upgrade head --sql (output)" data-lang="sql" data-tag="verified output, Alembic 1.20.1, PostgreSQL dialect"><code>BEGIN;
+
+CREATE TABLE alembic_version (
+    version_num VARCHAR(32) NOT NULL, 
+    CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num)
+);
+
+-- Running upgrade  -&gt; 0001
+
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+CREATE TABLE pull_requests (
+    id UUID DEFAULT gen_random_uuid() NOT NULL, 
+    repo_full_name TEXT NOT NULL, 
+    pr_number INTEGER NOT NULL, 
+    head_sha TEXT NOT NULL, 
+    installation_id BIGINT NOT NULL, 
+    status TEXT DEFAULT 'pending' NOT NULL, 
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT now(), 
+    PRIMARY KEY (id)
+);
+
+CREATE TABLE findings (
+    id UUID DEFAULT gen_random_uuid() NOT NULL, 
+    pr_id UUID, 
+    file TEXT, 
+    line INTEGER, 
+    severity TEXT, 
+    message TEXT, 
+    agent TEXT, 
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT now(), 
+    PRIMARY KEY (id), 
+    FOREIGN KEY(pr_id) REFERENCES pull_requests (id)
+);
+
+CREATE TABLE patterns (
+    id UUID DEFAULT gen_random_uuid() NOT NULL, 
+    repo_full_name TEXT NOT NULL, 
+    pattern_text TEXT NOT NULL, 
+    frequency INTEGER DEFAULT '1', 
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT now(), 
+    PRIMARY KEY (id), 
+    UNIQUE (repo_full_name, pattern_text)
+);
+
+INSERT INTO alembic_version (version_num) VALUES ('0001') RETURNING alembic_version.version_num;
+
+COMMIT;</code></pre>
+
+<div class="callout warn"><strong>Video vs code: the unique constraint is per repository.</strong> The presenter explains that a pattern
+already stored for one repository will not be stored again for another. It is the other way round. The constraint covers the pair
+(<code>repo_full_name</code>, <code>pattern_text</code>): the same pattern text can exist once for every repository, and only a second
+copy <em>within the same repository</em> is refused. We tested it: inserting the same pattern for <code>a/x</code> and
+<code>b/y</code> works, a second insert for <code>a/x</code> fails with a unique violation. This matters later, because
+the learning in this project is per repository, not shared across repositories.</div>
+
+<div class="callout warn"><strong>Video vs code: what <code>status</code> means.</strong> The presenter describes <code>status</code> as the
+result of installing the GitHub App (pending, success, error). In the code it is the state of the <em>review</em>: the webhook service
+writes <code>pending</code>, and the reviewer service sets <code>reviewed</code> after posting its comments. Nothing ever writes an App
+installation result into it.</div>
+
+<div class="callout"><strong>Good to know: three small corrections.</strong>
+<ul>
+<li><code>installation_id</code> is <code>BigInteger</code> (64-bit), not <code>Integer</code> as said in the video. GitHub ids are
+large numbers and are allowed to grow past the 32-bit limit, so a big integer is the safe choice.</li>
+<li><code>pgcrypto</code>: the presenter says <code>gen_random_uuid()</code> fails without it. That was true up to PostgreSQL 12. Since
+PostgreSQL 13 the function is built in, so on the RDS PostgreSQL 15 used here the line is harmless but not required.</li>
+<li>Timestamps are <code>TIMESTAMP WITH TIME ZONE</code> filled by <code>now()</code> on the server, and <code>frequency</code> starts at
+1 on the server too: the services never have to send these values.</li>
+</ul></div>
+
+<div class="callout ok"><strong>What you should see.</strong> No command is run in the video; the upgrade happens much later, on EKS. Run
+locally against a PostgreSQL 15 container, <code>alembic upgrade head</code> printed exactly:
+<pre data-lang="text"><code>INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade  -&gt; 0001, initial</code></pre>
+and <code>alembic current</code> then answered <code>0001 (head)</code>. The database had four tables: the three above plus
+<code>alembic_version</code>. <code>alembic downgrade base</code> removed them again, and a second upgrade recreated them.</div>
+
+<div class="callout warn"><strong>Common mistakes</strong>
+<ul>
+<li>Forgetting to set <code>DATABASE_URL</code>: Alembic falls back to the placeholder and tries to reach a host called
+<code>postgres</code>, which fails with a name-resolution error ("getaddrinfo failed" on Windows).</li>
+<li>Using a URL without <code>+asyncpg</code> (<code>postgresql://...</code>) with this <code>env.py</code>: SQLAlchemy picks the
+synchronous psycopg2 driver, which cannot run under an async engine and may not even be installed.</li>
+<li>Changing the table names in this file but not in the services' models (lecture 120): the services then query a table that does not
+exist ("relation pull_requests does not exist").</li>
+<li>Reordering <code>downgrade()</code> to drop <code>pull_requests</code> first: PostgreSQL refuses because <code>findings</code> still
+references it.</li>
+</ul></div>
+
+<h3>Lecture 118 · Microservices Architecture Overview</h3>
+<p>A whiteboard lecture (about 17 minutes) before the service code. The presenter assumes you already know Docker, CI/CD and GitHub
+Actions (he recommends the beginner and intermediate projects of the course first) and starts with the classic comparison.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Comparison: on the left a monolith with four parts in one application, one failing part affects the whole app; on the right five separate services, one failing service while the other four keep running">
+  <text class="title" x="380" y="22" text-anchor="middle">Monolith versus microservices</text>
+  <rect class="zone" x="10" y="38" width="360" height="200" rx="8"/>
+  <text class="label" x="190" y="58" text-anchor="middle">Monolith: one app, one image</text>
+  <rect class="box-warn" x="30" y="70" width="320" height="120" rx="8"/>
+  <rect class="box" x="45" y="85" width="140" height="40" rx="8"/>
+  <text x="115" y="110" text-anchor="middle">part 1</text>
+  <rect class="box" x="195" y="85" width="140" height="40" rx="8"/>
+  <text x="265" y="110" text-anchor="middle">part 2</text>
+  <rect class="box-bad" x="45" y="135" width="140" height="40" rx="8"/>
+  <text x="115" y="160" text-anchor="middle">part 3 crashes</text>
+  <rect class="box" x="195" y="135" width="140" height="40" rx="8"/>
+  <text x="265" y="160" text-anchor="middle">part 4</text>
+  <text class="small bad" x="190" y="214" text-anchor="middle">the whole process goes down</text>
+  <rect class="zone" x="390" y="38" width="360" height="200" rx="8"/>
+  <text class="label" x="570" y="58" text-anchor="middle">Microservices: five apps, five images</text>
+  <rect class="box-ok" x="400" y="80" width="105" height="40" rx="8"/>
+  <text class="label" x="452" y="105" text-anchor="middle">gateway</text>
+  <rect class="box-ok" x="515" y="80" width="105" height="40" rx="8"/>
+  <text class="label" x="567" y="105" text-anchor="middle">webhook</text>
+  <rect class="box-ok" x="630" y="80" width="110" height="40" rx="8"/>
+  <text class="label" x="685" y="105" text-anchor="middle">orchestrator</text>
+  <rect class="box-bad" x="456" y="140" width="105" height="40" rx="8"/>
+  <text class="label" x="508" y="165" text-anchor="middle">reviewer</text>
+  <rect class="box-ok" x="571" y="140" width="105" height="40" rx="8"/>
+  <text class="label" x="623" y="165" text-anchor="middle">learner</text>
+  <text class="small ok" x="570" y="214" text-anchor="middle">the other four keep running</text>
+</svg>
+<figcaption>In a monolith all parts share one process, so one failure or one redeploy touches everything. With microservices
+<strong>each service fails, deploys and scales on its own</strong>; the price is more files and network calls between them.</figcaption>
+</figure>
+
+<p>For every service you therefore get three things of its own: a <code>requirements.txt</code>, a <code>Dockerfile</code> and a GitHub
+Actions workflow. His argument for separate requirement files: if one service needed PyTorch (hundreds of megabytes) and the others did
+not, a shared file would drag PyTorch into every service. Then he recaps the five services, which is a good summary of the whole
+project:</p>
+<div class="table-wrap"><table>
+<tr><th>Service</th><th>Port</th><th>Job in one sentence</th></tr>
+<tr><td>gateway</td><td>8000</td><td>Front door and security check: verifies GitHub's HMAC signature, passes genuine requests on, rejects the rest.</td></tr>
+<tr><td>webhook</td><td>8001</td><td>Turns a GitHub event into a database row and a queued task. The Celery workers that execute the tasks are separate processes.</td></tr>
+<tr><td>orchestrator</td><td>8002</td><td>The brain: fetches the PR diff and runs four AI agents (static analysis, security, style, architecture) on the changed lines only.</td></tr>
+<tr><td>reviewer</td><td>8003</td><td>Logs in as the GitHub App and turns the findings into a review with inline comments on the PR.</td></tr>
+<tr><td>learner</td><td>8004</td><td>When a reviewed PR is merged, stores its recurring problems as patterns for that repository, so later reviews look for them.</td></tr>
+</table></div>
+<p>Two clarifications he makes are worth keeping. Redis here is best thought of as <strong>queue management</strong>, not a cache. And the
+agents look only at the <a class="term" href="glossary.html#git-diff">diff</a>: if a pull request adds ten lines to a file of ten lines,
+only the ten new lines are reviewed. He also announces that the Dockerfiles will not be explained one by one, because they differ only
+in two lines.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Packaging: five service folders each become their own image in ECR; the images run as pods on two t3.medium worker nodes, not one node per service">
+  <text class="title" x="380" y="22" text-anchor="middle">One folder, one image per service; pods share two nodes</text>
+  <rect class="box" x="20" y="45" width="170" height="30" rx="8"/>
+  <text class="mono" x="105" y="65" text-anchor="middle">services/gateway/</text>
+  <rect class="box" x="20" y="83" width="170" height="30" rx="8"/>
+  <text class="mono" x="105" y="103" text-anchor="middle">services/webhook/</text>
+  <rect class="box" x="20" y="121" width="170" height="30" rx="8"/>
+  <text class="mono small" x="105" y="141" text-anchor="middle">services/orchestrator/</text>
+  <rect class="box" x="20" y="159" width="170" height="30" rx="8"/>
+  <text class="mono" x="105" y="179" text-anchor="middle">services/reviewer/</text>
+  <rect class="box" x="20" y="197" width="170" height="30" rx="8"/>
+  <text class="mono" x="105" y="217" text-anchor="middle">services/learner/</text>
+  <path class="arrow" d="M192,136 H286"/>
+  <text class="small" x="239" y="128" text-anchor="middle">docker build</text>
+  <rect class="box2" x="290" y="45" width="170" height="182" rx="8"/>
+  <text class="title" x="375" y="70" text-anchor="middle">Amazon ECR</text>
+  <text x="375" y="98" text-anchor="middle">gateway</text>
+  <text x="375" y="122" text-anchor="middle">webhook</text>
+  <text x="375" y="146" text-anchor="middle">orchestrator</text>
+  <text x="375" y="170" text-anchor="middle">reviewer</text>
+  <text x="375" y="194" text-anchor="middle">learner</text>
+  <text class="small" x="375" y="216" text-anchor="middle">one repository each</text>
+  <path class="arrow" d="M462,136 H556"/>
+  <text class="small" x="509" y="128" text-anchor="middle">pull</text>
+  <rect class="box-ok" x="560" y="45" width="180" height="85" rx="8"/>
+  <text x="650" y="68" text-anchor="middle">node 1 (t3.medium)</text>
+  <text class="small" x="650" y="90" text-anchor="middle">gateway, webhook,</text>
+  <text class="small" x="650" y="106" text-anchor="middle">reviewer ...</text>
+  <rect class="box-ok" x="560" y="142" width="180" height="85" rx="8"/>
+  <text x="650" y="165" text-anchor="middle">node 2 (t3.medium)</text>
+  <text class="small" x="650" y="187" text-anchor="middle">orchestrator, learner,</text>
+  <text class="small" x="650" y="203" text-anchor="middle">workers ...</text>
+  <text class="small" x="380" y="250" text-anchor="middle">Pod placement is decided by Kubernetes; the split shown is illustrative.</text>
+</svg>
+<figcaption>Separate requirement files pay off in the <strong>images</strong>: each one contains only its own service's packages,
+so it builds and downloads faster. Nothing is installed on the nodes themselves.</figcaption>
+</figure>
+
+<div class="callout warn"><strong>Video vs repo: five nodes, one per service?</strong> The presenter says the EKS cluster will have five
+nodes, each service on its own node. The Terraform in the repository creates one node group of <strong>t3.medium</strong> machines with
+<code>desired_size = 2</code> (minimum 1, maximum 3). Kubernetes places all pods (five services, two workers, later Prometheus and
+Grafana) wherever there is room on those two machines. Services are separated by containers, not by machines. His PyTorch figure is a
+rough illustration too: the CPU-only wheel is a few hundred megabytes, the CUDA builds several gigabytes.</div>
+
+<div class="callout"><strong>Good to know: where the workers live.</strong> The worker code sits inside the service folders
+(<code>services/webhook/worker.py</code>, <code>services/learner/worker.py</code>), but it runs as separate Kubernetes Deployments
+(<code>webhook-worker</code>, <code>learner-worker</code>) that reuse the service image with a different start command
+(<code>celery -A worker worker -Q webhook</code>). So "the workers are not inside the webhook service" is true at run time, even though
+they share its folder and image.</div>
+
+<h3>Lecture 119 · Building the Gateway Microservice</h3>
+<p>The first service, about 18 minutes. The presenter shows the folder layout that every service follows and then writes the gateway's
+five files.</p>
+<pre class="tree">services/
+├── gateway/        requirements.txt, models.py, main.py, Dockerfile, deploy.txt   (this lecture)
+├── webhook/        + worker.py                                                    (lecture 120)
+├── orchestrator/   + graph.py
+├── reviewer/
+└── learner/        + worker.py</pre>
+
+<h4><code>deploy.txt</code>: a file whose only job is to change</h4>
+<pre data-file="services/gateway/deploy.txt" data-lang="text" data-tag="complete file"><code>6666 </code></pre>
+<p>Each service's pipeline starts only when a file inside that service's folder changes; the gateway workflow says
+<code>paths: ["services/gateway/**"]</code>. To redeploy a service without touching real code, the presenter edits this file (any
+character) and pushes. He calls it an "unnecessary" file on purpose.</p>
+<div class="callout"><strong>Good to know: the cleaner trigger.</strong> GitHub Actions has a built-in "Run workflow" button, the
+<a class="term" href="glossary.html#workflow-dispatch">workflow_dispatch</a> trigger. The service workflows do not declare it, which is
+why the dummy file is needed. Also note: pushes to <code>main</code> build, push and deploy; a pull request against <code>main</code>
+only runs the test job.</div>
+
+<h4><code>requirements.txt</code></h4>
+<pre data-file="services/gateway/requirements.txt" data-lang="text" data-tag="complete file"><code>fastapi
+uvicorn
+httpx
+pydantic-settings
+prometheus-fastapi-instrumentator</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>fastapi</code></td><td>The web framework: endpoints, request parsing, JSON responses.</td></tr>
+<tr><td>2</td><td><code>uvicorn</code></td><td>The server that listens on the port and feeds requests to FastAPI. His image: FastAPI is the brain, Uvicorn the body that faces the network.</td></tr>
+<tr><td>3</td><td><code>httpx</code></td><td>HTTP client with an async mode, used to forward the request to the webhook service without blocking.</td></tr>
+<tr><td>4</td><td><code>pydantic-settings</code></td><td>Reads settings (here the webhook secret) from environment variables.</td></tr>
+<tr><td>5</td><td><code>prometheus-fastapi-instrumentator</code></td><td>Adds a <a class="term" href="glossary.html#metrics-endpoint">/metrics</a> page with request counts and timings for Prometheus. He insists every production service should have one.</td></tr>
+</table></div>
+<div class="callout"><strong>Good to know: no versions.</strong> None of the five services pins versions, so every image build installs
+whatever is newest that day. Today's versions still work (we tested with FastAPI 0.168.1, pydantic-settings 2.16.4, httpx 0.29.0),
+with deprecation warnings only. For a project you keep, pin the versions you tested.</div>
+
+<h4><code>models.py</code></h4>
+<div class="code-tabs"><pre data-file="services/gateway/models.py" data-lang="py" data-tag="complete file"><code>from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    github_webhook_secret: str = ""
+
+    class Config:
+        env_file = ".env"</code></pre><pre data-file="services/gateway/src/settings.ts" data-lang="ts" data-tag="TypeScript port · complete file"><code>// Same settings as services/gateway/models.py, read from environment variables.
+// In Kubernetes they come from the app-secrets Secret and the app-config ConfigMap (envFrom).
+export const settings = {
+  githubWebhookSecret: process.env.GITHUB_WEBHOOK_SECRET ?? "",
+  webhookServiceUrl: process.env.WEBHOOK_SERVICE_URL ?? "http://webhook:8001",
+  port: Number(process.env.PORT ?? 8000),
+};</code></pre></div>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>from pydantic_settings import BaseSettings</code></td><td>The base class that fills fields from the environment (<a class="term" href="glossary.html#pydantic-settings">pydantic-settings</a>).</td></tr>
+<tr><td>4-5</td><td><code>class Settings(BaseSettings):</code> <code>github_webhook_secret: str = ""</code></td><td>One setting. The field name matches the variable <code>GITHUB_WEBHOOK_SECRET</code> regardless of case. The default is an empty string, which matters (see the callout below).</td></tr>
+<tr><td>7-8</td><td><code>class Config: env_file = ".env"</code></td><td>Also reads a <code>.env</code> file in the current folder, handy for local runs. In Kubernetes the value comes from the Secret. This class-style config still works but prints a deprecation warning in pydantic 2 (the new form is <code>model_config = SettingsConfigDict(env_file=".env")</code>).</td></tr>
+</table></div>
+<p>Despite its name, <code>models.py</code> holds no data models here, only settings. In the TypeScript port the same three values are
+plain environment lookups.</p>
+
+<h4><code>main.py</code></h4>
+<p>The whole gateway is about 45 lines. The TypeScript tab is a port written for this guide (Node + Hono) that behaves the same way and
+exposes the same metric names; it is optional.</p>
+<div class="code-tabs"><pre data-file="services/gateway/main.py" data-lang="py" data-tag="complete file"><code>import hashlib
+import hmac
+
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from prometheus_fastapi_instrumentator import Instrumentator
+
+from models import Settings
+
+settings = Settings()
+app = FastAPI()
+Instrumentator().instrument(app).expose(app)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.post("/webhook/github")
+async def github_webhook(request: Request):
+    body = await request.body()
+    signature_header = request.headers.get("X-Hub-Signature-256", "")
+
+    expected = (
+        "sha256="
+        + hmac.new(
+            settings.github_webhook_secret.encode(),
+            body,
+            hashlib.sha256,
+        ).hexdigest()
+    )
+
+    if not hmac.compare_digest(expected, signature_header):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            "http://webhook:8001/events",
+            content=body,
+            headers={"Content-Type": "application/json"},
+        )
+        response.raise_for_status()
+
+    return {"status": "ok"}</code></pre><pre data-file="services/gateway/src/main.ts" data-lang="ts" data-tag="TypeScript port · complete file"><code>import { createHmac, timingSafeEqual } from "node:crypto";
+import { pathToFileURL } from "node:url";
+
+import { serve } from "@hono/node-server";
+import { Hono } from "hono";
+import client from "prom-client";
+
+import { settings } from "./settings.js";
+
+// Prometheus metrics with the same names prometheus-fastapi-instrumentator uses,
+// so the course's Grafana dashboard queries work unchanged.
+client.collectDefaultMetrics();
+const requests = new client.Counter({
+  name: "http_requests_total",
+  help: "Total number of requests by method, handler and status.",
+  labelNames: ["method", "handler", "status"],
+});
+const latency = new client.Histogram({
+  name: "http_request_duration_seconds",
+  help: "Request latency in seconds.",
+  labelNames: ["method", "handler"],
+});
+
+export const app = new Hono();
+
+app.use("*", async (c, next) =&gt; {
+  const stop = latency.startTimer({ method: c.req.method, handler: c.req.path });
+  await next();
+  stop();
+  requests.inc({ method: c.req.method, handler: c.req.path, status: `${Math.floor(c.res.status / 100)}xx` });
+});
+
+export function verifySignature(secret: string, body: Buffer, header: string): boolean {
+  const expected = Buffer.from("sha256=" + createHmac("sha256", secret).update(body).digest("hex"));
+  const given = Buffer.from(header);
+  // timingSafeEqual throws on different lengths, so compare the lengths first
+  return given.length === expected.length &amp;&amp; timingSafeEqual(given, expected);
+}
+
+app.get("/health", (c) =&gt; c.json({ status: "ok" }));
+
+app.get("/metrics", async (c) =&gt;
+  c.body(await client.register.metrics(), 200, { "Content-Type": client.register.contentType }),
+);
+
+app.post("/webhook/github", async (c) =&gt; {
+  const body = Buffer.from(await c.req.arrayBuffer());
+  const signature = c.req.header("X-Hub-Signature-256") ?? "";
+
+  if (!verifySignature(settings.githubWebhookSecret, body, signature)) {
+    return c.json({ detail: "Invalid signature" }, 401);
+  }
+
+  const response = await fetch(`${settings.webhookServiceUrl}/events`, {
+    method: "POST",
+    body,
+    headers: { "Content-Type": "application/json" },
+  });
+  if (!response.ok) {
+    return c.json({ detail: `webhook service answered ${response.status}` }, 500);
+  }
+
+  return c.json({ status: "ok" });
+});
+
+// Start the server only when this file is run directly (not when a test imports it).
+if (process.argv[1] &amp;&amp; import.meta.url === pathToFileURL(process.argv[1]).href) {
+  serve({ fetch: app.fetch, port: settings.port, hostname: "0.0.0.0" }, (info) =&gt; {
+    console.log(`gateway listening on http://0.0.0.0:${info.port}`);
+  });
+}</code></pre></div>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-2</td><td><code>import hashlib</code>, <code>import hmac</code></td><td>Standard library: SHA-256 hashing and keyed hashing (<a class="term" href="glossary.html#hmac">HMAC</a>).</td></tr>
+<tr><td>5-7</td><td><code>httpx</code>, <code>FastAPI, HTTPException, Request</code>, <code>Instrumentator</code></td><td>The HTTP client, the framework pieces (the app, an error that becomes an HTTP status, the raw request) and the metrics helper.</td></tr>
+<tr><td>9-11</td><td><code>from models import Settings</code> / <code>settings = Settings()</code></td><td>Reads <code>GITHUB_WEBHOOK_SECRET</code> once, at start-up.</td></tr>
+<tr><td>12-13</td><td><code>app = FastAPI()</code> / <code>Instrumentator().instrument(app).expose(app)</code></td><td>Creates the app, records every request, and adds <code>GET /metrics</code>. Prometheus will scrape it (next page).</td></tr>
+<tr><td>16-18</td><td><code>@app.get("/health")</code> → <code>{"status": "ok"}</code></td><td>The <a class="term" href="glossary.html#health-endpoint">health endpoint</a>. Kubernetes probes call it to decide whether to restart the container or send it traffic. Every service has the same one.</td></tr>
+<tr><td>21-22</td><td><code>@app.post("/webhook/github")</code></td><td>The URL you will type into the GitHub App settings. POST, because GitHub sends data.</td></tr>
+<tr><td>23</td><td><code>body = await request.body()</code></td><td>The raw bytes, exactly as GitHub sent them. The signature is computed over these bytes, so the code must not parse and re-serialise the JSON first.</td></tr>
+<tr><td>24</td><td><code>request.headers.get("X-Hub-Signature-256", "")</code></td><td>GitHub's signature header, of the form <code>sha256=&lt;64 hex characters&gt;</code>. Missing header gives an empty string, which can never match.</td></tr>
+<tr><td>26-33</td><td><code>"sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()</code></td><td>Recomputes the signature with the shared <a class="term" href="glossary.html#webhook-secret">webhook secret</a>. Only someone who knows the secret can produce the same value. His comparison: like checking a one-time code.</td></tr>
+<tr><td>35-36</td><td><code>if not hmac.compare_digest(expected, signature_header):</code> → 401</td><td>Compares in <a class="term" href="glossary.html#constant-time-compare">constant time</a>, so an attacker cannot learn the correct signature byte by byte from response times. A mismatch ends the request with <code>401 {"detail": "Invalid signature"}</code>.</td></tr>
+<tr><td>38-44</td><td><code>async with httpx.AsyncClient() as client:</code> ... <code>post("http://webhook:8001/events", content=body, ...)</code></td><td>Forwards the same bytes to the webhook service. <code>webhook</code> is the Kubernetes Service name, resolved by the cluster's DNS. <code>raise_for_status()</code> turns an error answer from the webhook into an exception, which FastAPI reports as 500, so GitHub marks the delivery as failed.</td></tr>
+<tr><td>46</td><td><code>return {"status": "ok"}</code></td><td>GitHub only cares about the 2xx status code.</td></tr>
+</table></div>
+<p>In the TypeScript port the same check is <code>createHmac("sha256", secret).update(body).digest("hex")</code> and
+<code>timingSafeEqual</code> (lines 33-38). Node's <code>timingSafeEqual</code> throws if the two buffers have different lengths, so the
+port compares the lengths first.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 330" role="img" aria-label="Sequence: GitHub signs the body with the shared secret, sends the body and the X-Hub-Signature-256 header to the gateway, the gateway recomputes and compares; on a match it forwards only the body to the webhook service, otherwise it answers 401">
+  <text class="title" x="380" y="22" text-anchor="middle">How the gateway decides whether a request is really from GitHub</text>
+  <rect class="box-solid" x="40" y="38" width="160" height="34" rx="8"/>
+  <text class="on-solid" x="120" y="60" text-anchor="middle">GitHub</text>
+  <rect class="box-ok" x="300" y="38" width="160" height="34" rx="8"/>
+  <text x="380" y="60" text-anchor="middle">gateway :8000</text>
+  <rect class="box" x="560" y="38" width="160" height="34" rx="8"/>
+  <text x="640" y="60" text-anchor="middle">webhook :8001</text>
+  <path class="line dashed" d="M120,74 V320"/>
+  <path class="line dashed" d="M380,74 V320"/>
+  <path class="line dashed" d="M640,74 V320"/>
+  <rect class="box-info" x="20" y="92" width="230" height="30" rx="8"/>
+  <text class="small" x="135" y="112" text-anchor="middle">1 sign: HMAC-SHA256(secret, body)</text>
+  <path class="arrow-accent" d="M120,155 H376"/>
+  <text class="label" x="248" y="147" text-anchor="middle">2 POST body + X-Hub-Signature-256</text>
+  <rect class="box-info" x="285" y="175" width="190" height="30" rx="8"/>
+  <text class="small" x="380" y="195" text-anchor="middle">3 recompute and compare</text>
+  <path class="arrow-ok" d="M380,240 H636"/>
+  <text class="label ok" x="508" y="232" text-anchor="middle">4a match: forward the body only</text>
+  <path class="arrow-bad" d="M380,290 H124"/>
+  <text class="label bad" x="252" y="282" text-anchor="middle">4b no match: 401 Invalid signature</text>
+</svg>
+<figcaption>Both sides compute the same HMAC from the same secret and the same bytes. <strong>The signature proves who sent the request
+and that nobody changed it on the way; it does not hide the content.</strong></figcaption>
+</figure>
+
+<h4><code>Dockerfile</code></h4>
+<pre data-file="services/gateway/Dockerfile" data-lang="text" data-tag="complete file"><code>FROM python:3.11-slim
+WORKDIR /app
+COPY services/gateway/requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY services/gateway/ .
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>FROM python:3.11-slim</code></td><td>A small Debian image with Python 3.11.</td></tr>
+<tr><td>2</td><td><code>WORKDIR /app</code></td><td>All following commands run in <code>/app</code> inside the image.</td></tr>
+<tr><td>3-4</td><td><code>COPY services/gateway/requirements.txt .</code> / <code>RUN pip install --no-cache-dir -r requirements.txt</code></td><td>Requirements first, code second: as long as <code>requirements.txt</code> does not change, Docker reuses this slow layer on the next build. <code>--no-cache-dir</code> keeps pip's download cache out of the image.</td></tr>
+<tr><td>5</td><td><code>COPY services/gateway/ .</code></td><td>The service code, flattened into <code>/app</code>, so <code>main.py</code> can say <code>from models import Settings</code>.</td></tr>
+<tr><td>6</td><td><code>CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]</code></td><td>Starts the server on every network interface (needed inside a container) on port 8000. The other services change only the requirements and this port.</td></tr>
+</table></div>
+<div class="callout"><strong>Good to know: build from the repository root.</strong> The <code>COPY services/gateway/...</code> paths only
+work if the build context is the repository root: <code>docker build -f services/gateway/Dockerfile .</code>. That is what the pipeline
+does. Running <code>docker build .</code> inside <code>services/gateway/</code> fails with "services/gateway/requirements.txt: not found".</div>
+
+<div class="callout warn"><strong>Video vs code: what the gateway forwards.</strong> The presenter says the gateway passes on the headers,
+the content, everything. It passes on <strong>only the body</strong>, with a fresh <code>Content-Type: application/json</code>.
+GitHub's own headers (<code>X-GitHub-Event</code>, the delivery id, the signature) are dropped. Our test checks this explicitly: the
+forwarded request has the exact bytes GitHub signed and no <code>X-GitHub-Event</code> header. It does no harm in this project, because
+the webhook service only looks at the <code>action</code> field inside the JSON. But it means GitHub's <code>ping</code> event (sent
+when the App is created, with no <code>action</code>) also reaches the webhook service, which answers <code>skipped</code>.</div>
+
+<div class="callout warn"><strong>Video vs code: HMAC is not encryption.</strong> The presenter speaks of "HMAC encryption". HMAC is
+<em>authentication</em>: it proves the sender knows the secret and that the body was not altered. The body itself travels as readable
+JSON; only HTTPS on the connection would hide it.</div>
+
+<div class="callout warn"><strong>Good to know: an empty secret lets everyone in.</strong> If <code>GITHUB_WEBHOOK_SECRET</code> is never
+set, the default <code>""</code> is used, and anyone can compute a valid signature with an empty key. We tested it: with no secret
+configured, a request signed with the empty string got <code>200</code> and was forwarded. Always set the secret (it goes into the
+Kubernetes Secret <code>app-secrets</code> and into the GitHub App's "Webhook secret" field, identical in both places).</div>
+
+<div class="callout ok"><strong>What you should see.</strong> Our tests (FastAPI's TestClient, the webhook service faked with
+<code>respx</code>): <code>GET /health</code> returns <code>{"status": "ok"}</code>; <code>GET /metrics</code> returns Prometheus text
+with <code>http_requests_total</code>; a correctly signed POST returns <code>200 {"status": "ok"}</code>; a wrong or missing signature
+returns <code>401 {"detail": "Invalid signature"}</code> and nothing is forwarded. The TypeScript port passes the same five checks
+(<code>npm test</code>) and type-checks with <code>tsc --noEmit</code>.</div>
+
+<div class="callout warn"><strong>Common mistakes</strong>
+<ul>
+<li>A different secret in GitHub and in the gateway (or a trailing space or newline when pasting it): every delivery gets 401. GitHub's
+"Recent Deliveries" page shows the 401 responses.</li>
+<li>Parsing the JSON and signing <code>json.dumps(...)</code> of it instead of the raw body: the bytes differ (spacing, key order) and the
+signature never matches.</li>
+<li>Comparing with <code>==</code> instead of <code>hmac.compare_digest</code>: it works, but leaks timing information.</li>
+<li>Pointing the GitHub App at <code>/webhook</code> instead of <code>/webhook/github</code>: 404.</li>
+</ul></div>
+
+<h3>Lecture 120 · Building the Webhook Microservice</h3>
+<p>About 25 minutes. The presenter calls this the service where the real work starts: the gateway only checks the door, the webhook
+service decides what an event means. It has the same files as the gateway plus a <code>worker.py</code> for Celery. He explains them in
+the order requirements, models, main, worker, Dockerfile; this section does the same. <code>deploy.txt</code> is again the dummy trigger
+file (content <code>6666</code>).</p>
+
+<h4><code>requirements.txt</code></h4>
+<pre data-file="services/webhook/requirements.txt" data-lang="text" data-tag="complete file"><code>fastapi
+uvicorn
+httpx
+pydantic-settings
+sqlalchemy[asyncio]
+asyncpg
+alembic
+celery
+redis
+prometheus-fastapi-instrumentator</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-4</td><td><code>fastapi</code>, <code>uvicorn</code>, <code>httpx</code>, <code>pydantic-settings</code></td><td>Same base as the gateway. Here <code>httpx</code> is used by the worker to call the orchestrator and the learner.</td></tr>
+<tr><td>5-6</td><td><code>sqlalchemy[asyncio]</code>, <code>asyncpg</code></td><td><a class="term" href="glossary.html#sqlalchemy">SQLAlchemy</a> is the layer you program against; <a class="term" href="glossary.html#asyncpg">asyncpg</a> is the PostgreSQL driver underneath. The <code>[asyncio]</code> extra installs what SQLAlchemy needs for <code>await</code>, which fits FastAPI's async handlers.</td></tr>
+<tr><td>7</td><td><code>alembic</code></td><td>The service itself never uses it. The presenter leaves the question open; the answer is the migration Job, which runs Alembic from this service's image (see lecture 115 above).</td></tr>
+<tr><td>8-9</td><td><code>celery</code>, <code>redis</code></td><td>The task queue library and the Python client for its broker.</td></tr>
+<tr><td>10</td><td><code>prometheus-fastapi-instrumentator</code></td><td>The <code>/metrics</code> page, as in every service.</td></tr>
+</table></div>
+
+<h4><code>models.py</code></h4>
+<p>The presenter's "surprise": the <code>pull_requests</code> table appears a second time, now as a Python class.</p>
+<pre data-file="services/webhook/models.py" data-lang="py" data-tag="complete file"><code>import uuid
+from sqlalchemy import BigInteger, Column, Integer, Text
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.sql import func
+from sqlalchemy import TIMESTAMP
+from pydantic_settings import BaseSettings
+
+Base = declarative_base()
+
+
+class PullRequest(Base):
+    __tablename__ = "pull_requests"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    repo_full_name = Column(Text, nullable=False)
+    pr_number = Column(Integer, nullable=False)
+    head_sha = Column(Text, nullable=False)
+    installation_id = Column(BigInteger, nullable=False)
+    status = Column(Text, nullable=False, default="pending")
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now())
+
+
+class Settings(BaseSettings):
+    database_url: str = "postgresql+asyncpg://user:password@postgres:5432/codereviewer"
+    redis_url: str = "redis://redis:6379/0"
+
+    class Config:
+        env_file = ".env"</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-7</td><td><code>import uuid</code>, SQLAlchemy column types, <code>declarative_base</code>, <code>func</code>, <code>BaseSettings</code></td><td>Everything needed to describe a table in Python and to read settings.</td></tr>
+<tr><td>9</td><td><code>Base = declarative_base()</code></td><td>The parent class of all <a class="term" href="glossary.html#orm">ORM models</a>. Today SQLAlchemy prints a "moved in 2.0" warning for this import path (the new home is <code>sqlalchemy.orm.declarative_base</code>); it still works.</td></tr>
+<tr><td>12-13</td><td><code>class PullRequest(Base):</code> <code>__tablename__ = "pull_requests"</code></td><td>Links the class to the table created by the migration. The name must match exactly.</td></tr>
+<tr><td>15</td><td><code>id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)</code></td><td>The UUID key, but generated by <em>Python</em> when the object is created. The migration's <code>gen_random_uuid()</code> default is never used by this service. Either way you get a unique id.</td></tr>
+<tr><td>16-19</td><td><code>repo_full_name</code>, <code>pr_number</code>, <code>head_sha</code>, <code>installation_id</code> (<code>BigInteger</code>)</td><td>The same columns and types as the migration.</td></tr>
+<tr><td>20</td><td><code>status = Column(Text, nullable=False, default="pending")</code></td><td>Python-side default; the code also sets it explicitly.</td></tr>
+<tr><td>21</td><td><code>created_at = Column(..., server_default=func.now())</code></td><td>Filled by the database.</td></tr>
+<tr><td>24-29</td><td><code>class Settings(BaseSettings):</code> <code>database_url</code>, <code>redis_url</code></td><td>Two settings, read from <code>DATABASE_URL</code> and <code>REDIS_URL</code>. The defaults are local placeholders (host names <code>postgres</code> and <code>redis</code>); the real values come from Kubernetes after Terraform has created RDS and ElastiCache.</td></tr>
+</table></div>
+<p>Why define the table twice? His two reasons: the Python code needs a Python description of the table to query it, and with models in
+place Alembic's <em>autogenerate</em> could write migrations for you (he leaves that as homework, noting it is the usual practice).</p>
+<div class="callout warn"><strong>Good to know: autogenerate homework, careful.</strong> To try autogenerate you would set
+<code>target_metadata = Base.metadata</code> in <code>env.py</code> and run <code>alembic revision --autogenerate</code>. But this
+<code>Base</code> knows only <code>PullRequest</code>: Alembic compares it with the database and proposes to <strong>drop</strong>
+<code>findings</code> and <code>patterns</code>, because no model describes them here. Autogenerate needs one shared set of models for
+all tables, plus the missing <code>script.py.mako</code> (lecture 116).</div>
+
+<h4><code>main.py</code></h4>
+<p>The presenter switches to a drawing for this file, because the line order (merged case first) is confusing to read top to bottom. The
+diagram after the table is the same idea.</p>
+<pre data-file="services/webhook/main.py" data-lang="py" data-tag="complete file"><code>from fastapi import FastAPI, Request
+from prometheus_fastapi_instrumentator import Instrumentator
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+
+from models import Settings, PullRequest, Base
+from worker import analyze_pr, trigger_learning
+
+settings = Settings()
+engine = create_async_engine(settings.database_url)
+AsyncSessionLocal = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+app = FastAPI()
+Instrumentator().instrument(app).expose(app)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.post("/events", status_code=202)
+async def receive_event(request: Request):
+    body = await request.json()
+    action = body.get("action", "")
+    pull_request = body.get("pull_request", {})
+
+    if action == "closed" and pull_request.get("merged"):
+        pr_number = pull_request.get("number")
+        repo_full_name = body.get("repository", {}).get("full_name", "")
+        async with AsyncSessionLocal() as session:
+            result = await session.execute(
+                select(PullRequest).where(
+                    PullRequest.repo_full_name == repo_full_name,
+                    PullRequest.pr_number == pr_number,
+                )
+            )
+            pr = result.scalar_one_or_none()
+            if pr:
+                trigger_learning.apply_async(args=[repo_full_name, str(pr.id)], queue="learning")
+        return {"status": "accepted"}
+
+    if action not in ("opened", "reopened", "synchronize"):
+        return {"status": "skipped"}
+
+    pr_number = pull_request.get("number")
+    repo_full_name = body.get("repository", {}).get("full_name", "")
+    head_sha = pull_request.get("head", {}).get("sha", "")
+    installation_id = body.get("installation", {}).get("id", 0)
+
+    async with AsyncSessionLocal() as session:
+        result = await session.execute(
+            select(PullRequest).where(
+                PullRequest.repo_full_name == repo_full_name,
+                PullRequest.pr_number == pr_number,
+                PullRequest.head_sha == head_sha,
+            )
+        )
+        if result.scalar_one_or_none():
+            return {"status": "already_processing"}
+
+        pr_record = PullRequest(
+            repo_full_name=repo_full_name,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            installation_id=installation_id,
+            status="pending",
+        )
+        session.add(pr_record)
+        await session.commit()
+        await session.refresh(pr_record)
+        pr_id = str(pr_record.id)
+
+    analyze_pr.apply_async(args=[pr_id, pr_number, repo_full_name, head_sha, installation_id], queue="webhook")
+    return {"status": "accepted"}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-5</td><td>FastAPI, Instrumentator, <code>select</code>, <code>AsyncSession, create_async_engine</code>, <code>sessionmaker</code></td><td>Web framework, metrics, the query builder and the async database tools.</td></tr>
+<tr><td>7</td><td><code>from models import Settings, PullRequest, Base</code></td><td><code>Base</code> is imported but never used in this file.</td></tr>
+<tr><td>8</td><td><code>from worker import analyze_pr, trigger_learning</code></td><td>The two Celery tasks. Importing them does not run them; it lets this file <em>send</em> them to the queue.</td></tr>
+<tr><td>11</td><td><code>engine = create_async_engine(settings.database_url)</code></td><td>The engine: knows how to connect and keeps a pool of connections.</td></tr>
+<tr><td>12</td><td><code>sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)</code></td><td>A factory for <a class="term" href="glossary.html#db-session">sessions</a>, the unit of work in which you query and commit. His distinction: the engine is the connection, a session is one conversation with the database. <code>expire_on_commit=False</code> keeps object attributes readable after <code>commit()</code>.</td></tr>
+<tr><td>14-20</td><td><code>app</code>, metrics, <code>/health</code></td><td>Same as the gateway.</td></tr>
+<tr><td>23</td><td><code>@app.post("/events", status_code=202)</code></td><td>The endpoint the gateway forwards to. 202 means "accepted, the work happens later".</td></tr>
+<tr><td>25-27</td><td><code>body = await request.json()</code>, <code>action</code>, <code>pull_request</code></td><td>Parses GitHub's event. <code>action</code> is the kind of change (opened, synchronize, closed, labeled...). Missing keys give empty defaults instead of errors.</td></tr>
+<tr><td>29</td><td><code>if action == "closed" and pull_request.get("merged"):</code></td><td>Case 1: the PR was closed <strong>by merging</strong>. GitHub sends <code>closed</code> for both merging and plain closing; <code>merged: true</code> tells them apart.</td></tr>
+<tr><td>30-39</td><td>look up <code>PullRequest</code> by <code>repo_full_name</code> and <code>pr_number</code>, <code>scalar_one_or_none()</code></td><td>Was this PR reviewed by us before? <code>scalar_one_or_none()</code> returns the row, <code>None</code>, or raises an error if there are <em>several</em> rows (see the bug below).</td></tr>
+<tr><td>40-41</td><td><code>trigger_learning.apply_async(args=[repo_full_name, str(pr.id)], queue="learning")</code></td><td>If we reviewed it, queue a learning job: the learner will store the recurring problems of this PR. No row (the PR is older than the App), no learning.</td></tr>
+<tr><td>42</td><td><code>return {"status": "accepted"}</code></td><td>Answered whether or not a job was queued.</td></tr>
+<tr><td>44-45</td><td><code>if action not in ("opened", "reopened", "synchronize"): return {"status": "skipped"}</code></td><td>Case 2: everything else (labels, comments, edits, an unmerged close, GitHub's <code>ping</code>) is ignored. <code>synchronize</code> means new commits were pushed to the PR.</td></tr>
+<tr><td>47-50</td><td><code>pr_number</code>, <code>repo_full_name</code>, <code>head_sha</code>, <code>installation_id</code></td><td>Case 3: a new or updated PR. Pulls out the four facts the rest of the system needs.</td></tr>
+<tr><td>52-61</td><td>look up repo + number + <code>head_sha</code> → <code>{"status": "already_processing"}</code></td><td>Duplicate check. GitHub may deliver the same event twice (retries, or <code>reopened</code> without new commits); the same commit is never reviewed twice.</td></tr>
+<tr><td>63-73</td><td><code>PullRequest(..., status="pending")</code>, <code>session.add</code>, <code>commit</code>, <code>refresh</code>, <code>pr_id = str(pr_record.id)</code></td><td>Stores a <em>new</em> row and reads back its id. <code>refresh</code> reloads the row (including <code>created_at</code> from the server).</td></tr>
+<tr><td>75</td><td><code>analyze_pr.apply_async(args=[pr_id, pr_number, repo_full_name, head_sha, installation_id], queue="webhook")</code></td><td>Puts the review job on the <code>webhook</code> queue. A worker will pass it to the orchestrator.</td></tr>
+<tr><td>76</td><td><code>return {"status": "accepted"}</code></td><td>Returned within milliseconds; the AI work has not started yet.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 380" role="img" aria-label="Decision tree of POST /events: if action is closed and merged, find the PR and queue trigger_learning; else if action is opened, reopened or synchronize, check repo, PR and head_sha for a duplicate, otherwise insert a pending row and queue analyze_pr; any other action is skipped">
+  <text class="title" x="380" y="22" text-anchor="middle">POST /events: three cases</text>
+  <rect class="box-solid" x="270" y="38" width="220" height="36" rx="8"/>
+  <text class="on-solid" x="380" y="61" text-anchor="middle">event JSON arrives</text>
+  <path class="arrow" d="M380,76 V96"/>
+  <rect class="box-info" x="230" y="98" width="300" height="38" rx="8"/>
+  <text x="380" y="122" text-anchor="middle">action closed AND merged?</text>
+  <path class="arrow-ok" d="M228,117 H150 V166"/>
+  <text class="small ok" x="190" y="110" text-anchor="middle">yes</text>
+  <rect class="box" x="20" y="168" width="260" height="56" rx="8"/>
+  <text x="150" y="191" text-anchor="middle">find PR by repo + number</text>
+  <text class="small" x="150" y="210" text-anchor="middle">found: trigger_learning on "learning"</text>
+  <path class="arrow" d="M150,226 V250"/>
+  <rect class="box-ok" x="40" y="252" width="220" height="34" rx="8"/>
+  <text x="150" y="274" text-anchor="middle">accepted</text>
+  <path class="arrow" d="M450,138 V166"/>
+  <text class="small" x="462" y="156">no</text>
+  <rect class="box-info" x="300" y="168" width="300" height="38" rx="8"/>
+  <text class="label" x="450" y="192" text-anchor="middle">action opened, reopened or synchronize?</text>
+  <path class="arrow-bad" d="M602,187 H675 V238"/>
+  <text class="small bad" x="640" y="180" text-anchor="middle">no</text>
+  <rect class="box-warn" x="610" y="240" width="130" height="34" rx="8"/>
+  <text x="675" y="262" text-anchor="middle">skipped</text>
+  <path class="arrow-ok" d="M440,208 V238"/>
+  <text class="small ok" x="452" y="228">yes</text>
+  <rect class="box" x="300" y="240" width="280" height="54" rx="8"/>
+  <text x="440" y="262" text-anchor="middle">same repo + PR + head_sha?</text>
+  <text class="small" x="440" y="282" text-anchor="middle">yes: already_processing</text>
+  <path class="arrow" d="M440,296 V316"/>
+  <text class="small" x="452" y="311">no</text>
+  <rect class="box-ok" x="300" y="318" width="280" height="50" rx="8"/>
+  <text x="440" y="339" text-anchor="middle">insert row (status pending)</text>
+  <text class="small" x="440" y="357" text-anchor="middle">analyze_pr on the "webhook" queue</text>
+</svg>
+<figcaption>Merged PRs go to the learner, new or updated PRs go to the orchestrator, everything else is ignored. <strong>A close
+without merge is "skipped", not learned from.</strong></figcaption>
+</figure>
+
+<div class="callout warn"><strong>Video vs code: "closed or merged".</strong> The presenter reads line 29 as "closed or merged". The code
+says <code>and</code>: only a close that is a merge triggers learning. A PR closed without merging falls through to case 2 and gets
+<code>skipped</code>. We tested both: closed with <code>merged: false</code> returns <code>skipped</code> and queues nothing; closed with
+<code>merged: true</code> queues <code>trigger_learning</code> on the <code>learning</code> queue. The distinction is the point of his own
+story: a developer who abandons a PR has fixed nothing worth learning from.</div>
+
+<div class="callout warn"><strong>Video vs code: duplicates are not "updated".</strong> The presenter says the duplicate check either skips
+or updates the previous commit. Nothing is ever updated. Same repository, PR number <em>and</em> commit → <code>already_processing</code>.
+Any other commit → a <strong>new row</strong> and a new review. A PR that received three pushes has three rows in
+<code>pull_requests</code>, each with its own findings. Our test: <code>opened</code> with <code>sha-1</code>, then
+<code>synchronize</code> with <code>sha-2</code>, leaves two rows.</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 310" role="img" aria-label="Timeline of one pull request: opened with sha a1 inserts row 1, a redelivery is already_processing, a push with sha b2 inserts row 2, the merge query finds two rows, scalar_one_or_none raises MultipleResultsFound and the request fails with HTTP 500; the fix orders by created_at and takes one row">
+  <text class="title" x="380" y="22" text-anchor="middle">One PR, two pushes, then a merge: the latent bug</text>
+  <rect class="box" x="20" y="42" width="230" height="32" rx="8"/>
+  <text x="135" y="63" text-anchor="middle">opened, sha a1</text>
+  <path class="arrow" d="M252,58 H296"/>
+  <rect class="box-ok" x="300" y="42" width="440" height="32" rx="8"/>
+  <text x="520" y="63" text-anchor="middle">row 1 inserted, analyze_pr queued</text>
+  <rect class="box" x="20" y="84" width="230" height="32" rx="8"/>
+  <text x="135" y="105" text-anchor="middle">same event again, sha a1</text>
+  <path class="arrow" d="M252,100 H296"/>
+  <rect class="box2" x="300" y="84" width="440" height="32" rx="8"/>
+  <text x="520" y="105" text-anchor="middle">already_processing (nothing new)</text>
+  <rect class="box" x="20" y="126" width="230" height="32" rx="8"/>
+  <text x="135" y="147" text-anchor="middle">synchronize, sha b2</text>
+  <path class="arrow" d="M252,142 H296"/>
+  <rect class="box-ok" x="300" y="126" width="440" height="32" rx="8"/>
+  <text x="520" y="147" text-anchor="middle">row 2 inserted, second review queued</text>
+  <rect class="box" x="20" y="168" width="230" height="32" rx="8"/>
+  <text x="135" y="189" text-anchor="middle">closed + merged</text>
+  <path class="arrow-bad" d="M252,184 H296"/>
+  <rect class="box-bad" x="300" y="168" width="440" height="32" rx="8"/>
+  <text x="520" y="189" text-anchor="middle">query by repo + number finds 2 rows</text>
+  <path class="arrow-bad" d="M520,202 V214"/>
+  <rect class="box-bad" x="300" y="216" width="440" height="32" rx="8"/>
+  <text x="520" y="237" text-anchor="middle">MultipleResultsFound: HTTP 500, no learning</text>
+  <path class="arrow-ok" d="M520,250 V262"/>
+  <rect class="box-ok" x="300" y="264" width="440" height="32" rx="8"/>
+  <text class="mono small" x="520" y="284" text-anchor="middle">fix: .order_by(created_at.desc()).limit(1)</text>
+</svg>
+<figcaption>Every push adds a row, so the "find this PR" query on merge can see several. <strong>Any PR that got review comments and
+was then fixed (the normal case) hits the error.</strong></figcaption>
+</figure>
+
+<div class="callout warn"><strong>Good to know: a bug in the course code, and a two-line fix.</strong> In the merged case,
+<code>scalar_one_or_none()</code> expects at most one row. After two or more pushes there are several, SQLAlchemy raises
+<code>MultipleResultsFound</code>, FastAPI answers 500, the gateway's <code>raise_for_status()</code> passes the failure on to GitHub, and
+no learning ever happens for that PR. Our test reproduces it (opened, synchronize, merged → status 500). The fix used in this guide's
+project folder (<code>fixes/services/webhook/main.py</code>) takes the newest row:
+<pre data-lang="py"><code>select(PullRequest).where(
+    PullRequest.repo_full_name == repo_full_name,
+    PullRequest.pr_number == pr_number,
+)
+.order_by(PullRequest.created_at.desc())   # added
+.limit(1)                                  # added</code></pre>
+With it, the same sequence returns <code>accepted</code> and queues <code>trigger_learning</code> with the id of the last reviewed
+commit. The video does not have this fix; the rest of the course works the same either way.</div>
+
+<h4><code>worker.py</code></h4>
+<pre data-file="services/webhook/worker.py" data-lang="py" data-tag="complete file"><code>import httpx
+from celery import Celery
+import os
+
+redis_url = os.environ.get("REDIS_URL", "redis://redis:6379/0")
+app = Celery("webhook", broker=redis_url, backend=redis_url)
+app.conf.task_routes = {
+    "analyze_pr": {"queue": "webhook"},
+    "trigger_learning": {"queue": "learning"},
+}
+
+
+@app.task(name="analyze_pr")
+def analyze_pr(pr_id: str, pr_number: int, repo_full_name: str, head_sha: str, installation_id: int):
+    with httpx.Client() as client:
+        client.post(
+            "http://orchestrator:8002/analyze",
+            json={
+                "pr_id": pr_id,
+                "pr_number": pr_number,
+                "repo_full_name": repo_full_name,
+                "head_sha": head_sha,
+                "installation_id": installation_id,
+            },
+            timeout=120,
+        )
+
+
+@app.task(name="trigger_learning")
+def trigger_learning(repo_full_name: str, pr_id: str):
+    with httpx.Client() as client:
+        client.post(
+            "http://learner:8004/learn",
+            json={"repo_full_name": repo_full_name, "pr_id": pr_id},
+            timeout=60,
+        )</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-3</td><td><code>import httpx</code>, <code>from celery import Celery</code>, <code>import os</code></td><td>HTTP client, the Celery app class, and environment access.</td></tr>
+<tr><td>5</td><td><code>redis_url = os.environ.get("REDIS_URL", "redis://redis:6379/0")</code></td><td>The broker address, read straight from the environment (not through <code>models.py</code> as the video says). Database 0 of the Redis server.</td></tr>
+<tr><td>6</td><td><code>app = Celery("webhook", broker=redis_url, backend=redis_url)</code></td><td>The Celery app. The broker holds waiting tasks; the backend stores task results (nobody reads them in this project).</td></tr>
+<tr><td>7-10</td><td><code>app.conf.task_routes = {"analyze_pr": {"queue": "webhook"}, "trigger_learning": {"queue": "learning"}}</code></td><td>Which <a class="term" href="glossary.html#task-queue">queue</a> each task goes to by default. <code>main.py</code> also names the queue explicitly, so both agree.</td></tr>
+<tr><td>13-14</td><td><code>@app.task(name="analyze_pr")</code> <code>def analyze_pr(pr_id, pr_number, repo_full_name, head_sha, installation_id):</code></td><td>Registers the task under a fixed name. The arguments are exactly the list <code>main.py</code> sends.</td></tr>
+<tr><td>15-26</td><td><code>httpx.Client().post("http://orchestrator:8002/analyze", json={...}, timeout=120)</code></td><td>The whole task: one HTTP call to the orchestrator with the five facts. <code>timeout=120</code> is how long the HTTP client waits for an answer (four LLM calls can take a while).</td></tr>
+<tr><td>29-36</td><td><code>@app.task(name="trigger_learning")</code> → <code>post("http://learner:8004/learn", ..., timeout=60)</code></td><td>The learning task: tells the learner which repository and which PR row to learn from.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="The webhook API sends analyze_pr to the Redis queue named webhook and trigger_learning to the queue named learning; webhook-worker consumes the webhook queue and calls the orchestrator; learner-worker consumes the learning queue and should call the learner">
+  <text class="title" x="380" y="22" text-anchor="middle">Two tasks, two queues, two kinds of worker pods</text>
+  <rect class="box-ok" x="20" y="85" width="150" height="56" rx="8"/>
+  <text x="95" y="108" text-anchor="middle">webhook API</text>
+  <text class="small mono" x="95" y="127" text-anchor="middle">apply_async(...)</text>
+  <rect class="zone" x="200" y="40" width="230" height="170" rx="8"/>
+  <text class="label" x="315" y="58" text-anchor="middle">Redis (broker)</text>
+  <rect class="box2" x="220" y="70" width="190" height="40" rx="8"/>
+  <text class="mono" x="315" y="95" text-anchor="middle">queue: webhook</text>
+  <rect class="box2" x="220" y="140" width="190" height="40" rx="8"/>
+  <text class="mono" x="315" y="165" text-anchor="middle">queue: learning</text>
+  <path class="arrow" d="M172,105 H196 V90 H216"/>
+  <path class="arrow" d="M172,122 H196 V160 H216"/>
+  <text class="small" x="95" y="70" text-anchor="middle">analyze_pr / trigger_learning</text>
+  <rect class="box" x="460" y="70" width="150" height="40" rx="8"/>
+  <text x="535" y="95" text-anchor="middle">webhook-worker</text>
+  <rect class="box-warn" x="460" y="140" width="150" height="54" rx="8"/>
+  <text x="535" y="162" text-anchor="middle">learner-worker</text>
+  <text class="small" x="535" y="181" text-anchor="middle">no task registered</text>
+  <path class="arrow" d="M412,90 H456"/>
+  <path class="arrow" d="M412,160 H456"/>
+  <rect class="box" x="640" y="70" width="110" height="40" rx="8"/>
+  <text x="695" y="95" text-anchor="middle">orchestrator</text>
+  <rect class="box" x="640" y="140" width="110" height="40" rx="8"/>
+  <text x="695" y="165" text-anchor="middle">learner</text>
+  <path class="arrow-ok" d="M612,90 H636"/>
+  <path class="arrow-bad" d="M612,160 H636"/>
+</svg>
+<figcaption>The API never waits for the AI: it drops a message and answers. The <code>webhook-worker</code> pods (2 replicas, started
+with <code>celery -A worker worker -Q webhook</code>) run <code>analyze_pr</code>. <strong>The <code>learning</code> queue is consumed by a
+different program, <code>learner-worker</code>, whose code does not define <code>trigger_learning</code></strong>; see the callout.</figcaption>
+</figure>
+
+<div class="callout warn"><strong>Good to know: three things the video glosses over in <code>worker.py</code>.</strong>
+<ul>
+<li><strong>Synchronous calls.</strong> The presenter presents <code>httpx</code> as the async library and says the project has no
+synchronous functions. The tasks use <code>httpx.Client</code>, the synchronous client. That is normal and correct: Celery tasks are
+ordinary functions.</li>
+<li><strong>Timeouts.</strong> <code>timeout=120</code> and <code>timeout=60</code> are HTTP client timeouts, not Celery time limits on
+the task.</li>
+<li><strong>Silent failures.</strong> The answer of the orchestrator or learner is never checked (no <code>raise_for_status()</code>, no
+retry). If the orchestrator returns an error, the task still counts as successful and the PR simply never gets a review.</li>
+</ul>
+And one bigger issue that shows up later: the <code>learning</code> queue is read by the learner's own worker
+(<code>services/learner/worker.py</code>), which creates a Celery app but defines no task. A real run against Redis on this machine showed
+the learner worker logging "Received unregistered task of type 'trigger_learning'" and dropping the message. The task defined here in
+<code>worker.py</code> would work, but no worker listening on <code>learning</code> has it. The project folder of this guide contains a
+fixed learner worker.</div>
+
+<h4><code>Dockerfile</code></h4>
+<pre data-file="services/webhook/Dockerfile" data-lang="text" data-tag="complete file"><code>FROM python:3.11-slim
+WORKDIR /app
+COPY services/webhook/requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY services/webhook/ .
+COPY db/ /db/
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8001"]</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-5</td><td><code>FROM python:3.11-slim</code> ... <code>COPY services/webhook/ .</code></td><td>Same pattern as the gateway: base image, requirements layer, code. <code>worker.py</code> is copied too, so the same image can run the API or a Celery worker.</td></tr>
+<tr><td>6</td><td><code>COPY db/ /db/</code></td><td>Copies the Alembic folder into <code>/db</code> of the image. This is what the migration Job runs (<code>workingDir: /db</code>). The presenter reads this line as "a variable"; it is the missing piece of his "why is alembic in the requirements?" question.</td></tr>
+<tr><td>7</td><td><code>CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8001"]</code></td><td>Default command: the API on 8001. The worker Deployment and the migration Job override it with their own command.</td></tr>
+</table></div>
+
+<div class="callout ok"><strong>What you should see.</strong> Against PostgreSQL 15 and with the Celery calls captured by the test:
+<code>opened</code> → <code>202 {"status": "accepted"}</code>, one row with <code>status = pending</code> and <code>installation_id</code>
+12345678901 (a 64-bit value, stored fine), and one <code>analyze_pr</code> message for the <code>webhook</code> queue;
+<code>reopened</code> on the same commit → <code>already_processing</code>; <code>labeled</code>, <code>edited</code> or
+<code>assigned</code> → <code>skipped</code>. Then the full chain on this machine, with the TypeScript gateway in front of the real
+webhook service and a real Redis:</div>
+<pre data-file="local chain run (gateway → webhook → Redis)" data-lang="text" data-tag="verified output, December 2026"><code>Local chain, 2026-12-15: TypeScript gateway (:8000, WEBHOOK_SERVICE_URL=http://localhost:8001)
+-&gt; Python webhook service (:8001, local PostgreSQL 15 + Redis 7 in Docker)
+
+$ uv run --env-file .env python tests/send_signed_event.py
+200 {"status":"ok"}
+$ uv run --env-file .env python tests/send_signed_event.py --wrong-secret
+401 {"detail":"Invalid signature"}
+
+$ docker exec prr-pg psql -U user -d codereviewer -c "select repo_full_name, pr_number, head_sha, status from pull_requests"
+   repo_full_name    | pr_number | head_sha | status
+---------------------+-----------+----------+---------
+ your-user/your-repo |         1 | 0123abc  | pending
+
+$ docker exec prr-redis redis-cli LLEN webhook
+1
+first message on the "webhook" queue: task analyze_pr, args [&lt;pr_id&gt;, 1, 'your-user/your-repo', '0123abc', 12345678]
+
+webhook log:
+INFO:     127.0.0.1:50992 - "POST /events HTTP/1.1" 202 Accepted
+(sending the same event again: gateway 200, webhook answers already_processing, queue length stays 1)</code></pre>
+
+<div class="callout warn"><strong>Common mistakes</strong>
+<ul>
+<li>Starting the webhook service before the migration has run: the first event fails with "relation pull_requests does not exist".</li>
+<li>Running a Celery worker without <code>-Q webhook</code>: by default Celery listens only to the queue called <code>celery</code>, so
+<code>analyze_pr</code> messages pile up in Redis and no review ever starts.</li>
+<li>Expecting a review after closing a PR without merging, or after a <code>labeled</code> event: those are skipped by design.</li>
+<li>Testing with the same commit twice and wondering why nothing happens: the second delivery is <code>already_processing</code>. Push a
+new commit (new <code>head_sha</code>) instead.</li>
+</ul></div>
+
+<div class="callout"><strong>What we could not verify.</strong> The real RDS database, the <code>db-migrate</code> Job on EKS, the
+ElastiCache Redis, and real event deliveries from a GitHub App. Those happen on the deployment page of this project; here they were
+replaced by local PostgreSQL 15 and Redis 7 containers and by events we built and signed ourselves.</div>
+
+<h2>What you built</h2>
+<p>You now have the bottom and the front of the system: a versioned database schema that any machine (or a Kubernetes Job) can create
+with one command, a gateway that lets only genuine GitHub requests through, and a webhook service that turns pull request events into
+database rows and queued jobs. The AI part that consumes those jobs (orchestrator, reviewer, learner) comes next.</p>
+<div class="recap"><strong>Recap</strong><ul>
+<li>Alembic = version control for the database structure: <code>upgrade()</code> / <code>downgrade()</code> per revision, a chain via
+<code>revision</code> / <code>down_revision</code>, the current state in <code>alembic_version</code>.</li>
+<li><code>db/alembic.ini</code> holds a placeholder URL; <code>env.py</code> replaces it with <code>DATABASE_URL</code> and uses an async
+engine because the URL uses the async <code>asyncpg</code> driver (not for speed).</li>
+<li>Revision <code>0001</code> creates <code>pull_requests</code> (status = review state, <code>installation_id</code> BIGINT),
+<code>findings</code> (foreign key to the PR) and <code>patterns</code> (unique per repository + text).</li>
+<li>In the project, <code>alembic upgrade head</code> runs as the Kubernetes Job <code>db-migrate</code> from the webhook image, which
+contains <code>db/</code> thanks to <code>COPY db/ /db/</code>.</li>
+<li>Five services, each with its own requirements, Dockerfile and pipeline; they run as pods on two t3.medium nodes, not one node each.
+<code>deploy.txt</code> exists only to trigger a service's pipeline.</li>
+<li>Gateway: HMAC SHA-256 of the raw body with the shared secret, constant-time comparison, 401 on mismatch, forwards only the body.
+Always set <code>GITHUB_WEBHOOK_SECRET</code>; an empty secret accepts anyone.</li>
+<li>Webhook: merged → <code>trigger_learning</code> on <code>learning</code>; opened/reopened/synchronize → new row per commit +
+<code>analyze_pr</code> on <code>webhook</code>; everything else skipped.</li>
+<li>Known issues: merge after two or more pushes crashes with <code>MultipleResultsFound</code> (fix: order by <code>created_at</code>,
+limit 1); worker HTTP answers are not checked; the learner worker has no <code>trigger_learning</code> task.</li>
+</ul></div>
+
+<nav class="pager">
+<a class="prev" href="29-p08-overview-architecture.html"><small>← Previous · Step 29</small>Project 8 · Demo, goals, tools, accounts and the architecture</a>
+<a class="next" href="31-p08-orchestrator-reviewer-learner-eval.html"><small>Next · Step 31 →</small>Project 8 · Orchestrator, reviewer, learner, monitoring and LLM evaluation</a>
+</nav>
+</main>
+</body>
+</html>

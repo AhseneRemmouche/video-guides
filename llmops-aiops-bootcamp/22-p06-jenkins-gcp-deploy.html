@@ -1,0 +1,1452 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>22 · Project 6 · Jenkins on a GCP VM: credentials, library, pipeline and webhook</title>
+<meta name="description" content="Docker, Minikube and Jenkins on one VM, credentials and the global library, the kubeconfig secret, the first deployment and automatic builds.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261218">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261218" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">LLMOps &amp; AIOps Bootcamp · Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 22/68</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 22 of 68 · Section 7 · lectures 80-86</div>
+  <h1>Project 6 · Jenkins on a GCP VM: credentials, library, pipeline and webhook</h1>
+  <p class="lead">Docker, Minikube and Jenkins on one VM, credentials and the global library, the kubeconfig secret, the first deployment and automatic builds.</p>
+  <span class="video-link extra">Udemy · 7 lectures · 1 h 35</span>
+</section>
+<p>This is the part of Project 6 where the code leaves your laptop. The previous pages gave you two GitHub repositories:
+the <strong>project repo</strong> (the Flask app, its <code>Dockerfile</code> and the <code>k8s/</code> files) and the
+<strong>library repo</strong> (four <a class="term" href="glossary.html#groovy">Groovy</a> files in <code>vars/</code>). Now you
+rent one Linux computer on <a class="term" href="glossary.html#gcp">Google Cloud</a>, install
+<a class="term" href="glossary.html#docker">Docker</a>, a small <a class="term" href="glossary.html#kubernetes">Kubernetes</a>
+cluster (<a class="term" href="glossary.html#minikube">Minikube</a>) and <a class="term" href="glossary.html#jenkins">Jenkins</a> on it,
+connect Jenkins to GitHub, Docker Hub, the library and the cluster, and finally let one
+<a class="term" href="glossary.html#jenkinsfile">Jenkinsfile</a> of four short lines deploy the app. The last lecture makes the whole
+thing start by itself on every <code>git push</code>.</p>
+<p>The seven lectures are almost all clicks and terminal commands. The presenter follows the project's
+<code>DOCUMENTATION.md</code> step by step; this page does the same, explains every command word by word, and adds the background
+that the video skips: where each program runs, how the pieces find each other on the network, what each secret is for, and
+what the video gets wrong. Two of the lectures (83 and 86) were recorded for Project 5 and reused here; the page tells you
+exactly what to do differently for this project.</p>
+
+<div class="callout warn"><strong>What we could verify for this page.</strong> Nothing here could be run on this machine: there
+is no GCP account, no VM and no Jenkins server involved in writing the guide, and we never create cloud resources. The commands come
+from the project's <code>DOCUMENTATION.md</code> and from the official Docker, Minikube and Kubernetes installation pages (checked
+in December 2026). The Groovy files and the Jenkinsfile were read line by line, the YAML files were parsed with a YAML parser and
+their labels and ports cross-checked, and the Jenkins <code>kubeconfig</code> step was checked against the Kubernetes plugin's
+reference on jenkins.io. The Python app itself was run and tested locally (see the Project Build page of this project).</div>
+
+<h2>The concepts the instructor introduces</h2>
+<p>Everything in this part runs on <strong>one</strong> <a class="term" href="glossary.html#virtual-machine">virtual machine</a>. That
+is the key to understanding it: Docker is installed directly on the VM, and both Minikube and Jenkins are just
+<a class="term" href="glossary.html#container">containers</a> started by that one Docker. Here is the map.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 400" role="img" aria-label="One GCP VM runs Docker Engine; Docker runs two containers, Minikube and Jenkins, on a Docker network called minikube; Jenkins uses the host Docker socket; the outside world reaches Jenkins on port 8080 and the app on port 5000 through a firewall rule">
+  <text class="title" x="380" y="22" text-anchor="middle">Project 6 runtime: everything lives on one GCP VM</text>
+  <rect class="zone" x="20" y="40" width="560" height="345" rx="8"/>
+  <text class="label" x="34" y="60">GCP VM (Ubuntu 24.04, e2-standard-4: 4 vCPU, 16 GB)</text>
+  <rect class="box2" x="40" y="320" width="520" height="48" rx="8"/>
+  <text x="300" y="340" text-anchor="middle">Docker Engine (dockerd) on the VM</text>
+  <text class="small" x="300" y="357" text-anchor="middle">listens on /var/run/docker.sock</text>
+  <rect class="zone" x="40" y="80" width="520" height="215" rx="8"/>
+  <text class="label" x="54" y="100">Docker network "minikube" (192.168.49.0/24)</text>
+  <rect class="box" x="60" y="115" width="220" height="160" rx="8"/>
+  <text class="title" x="170" y="138" text-anchor="middle">minikube container</text>
+  <text class="small" x="170" y="156" text-anchor="middle">IP 192.168.49.2</text>
+  <rect class="box-info" x="78" y="168" width="184" height="34" rx="8"/>
+  <text x="170" y="190" text-anchor="middle">API server :8443</text>
+  <rect class="box-ok" x="78" y="212" width="184" height="48" rx="8"/>
+  <text x="170" y="232" text-anchor="middle">pod flask-deployment</text>
+  <text class="small" x="170" y="249" text-anchor="middle">container port 5000</text>
+  <rect class="box" x="320" y="115" width="220" height="160" rx="8"/>
+  <text class="title" x="430" y="138" text-anchor="middle">jenkins container</text>
+  <text class="small" x="430" y="156" text-anchor="middle">jenkins/jenkins:lts, user root</text>
+  <rect class="box-info" x="338" y="168" width="184" height="34" rx="8"/>
+  <text x="430" y="190" text-anchor="middle">web UI :8080</text>
+  <rect class="box-warn" x="338" y="212" width="184" height="48" rx="8"/>
+  <text x="430" y="232" text-anchor="middle">docker CLI (mounted)</text>
+  <text class="small" x="430" y="249" text-anchor="middle">talks to the host socket</text>
+  <path class="arrow-accent" d="M430,262 V316"/>
+  <text class="small accent" x="438" y="300">docker.sock</text>
+  <path class="arrow" d="M336,185 H266"/>
+  <text class="small" x="300" y="178" text-anchor="middle">kubectl</text>
+  <rect class="box-solid" x="610" y="90" width="130" height="44" rx="8"/>
+  <text class="on-solid" x="675" y="117" text-anchor="middle">Your browser</text>
+  <rect class="box-warn" x="610" y="170" width="130" height="56" rx="8"/>
+  <text x="675" y="194" text-anchor="middle">Firewall rule</text>
+  <text class="small" x="675" y="212" text-anchor="middle">ingress 8080, 5000</text>
+  <path class="arrow" d="M675,136 V168"/>
+  <path class="arrow" d="M608,198 H544"/>
+  <rect class="box" x="610" y="260" width="130" height="44" rx="8"/>
+  <text x="675" y="287" text-anchor="middle">Docker Hub</text>
+  <path class="line dashed" d="M562,282 H608"/>
+  <text class="small" x="585" y="275" text-anchor="middle">push / pull</text>
+</svg>
+<figcaption>Read it from the bottom up: the VM's Docker Engine starts both containers; they share the Docker network called
+<code>minikube</code>, so Jenkins can reach the Kubernetes API server at <code>192.168.49.2:8443</code>. <strong>Jenkins has no
+Docker of its own: it borrows the VM's through the mounted socket.</strong></figcaption>
+</figure>
+
+<details class="primer"><summary>New to virtual machines and Compute Engine? What you are renting</summary>
+<p>A <a class="term" href="glossary.html#virtual-machine">virtual machine</a> is a computer in a data centre that you control over the
+network. On GCP the service is called <strong>Compute Engine</strong> and each machine is an <em>instance</em>. You choose its size
+(the <em>machine type</em>: CPUs and memory), its operating system (the <em>boot disk image</em>) and the disk size, and you pay per
+second while it runs, plus a smaller amount for the disk even when it is stopped. You reach it with
+<a class="term" href="glossary.html#ssh">SSH</a>; GCP's <em>SSH</em> button opens that terminal in a browser tab, already logged in.
+The VM gets an <strong>internal IP</strong> (inside Google's network) and an <strong>external IP</strong> (on the internet). Every
+<code>http://&lt;VM_EXTERNAL_IP&gt;:...</code> address on this page means that external IP.</p>
+</details>
+
+<details class="primer"><summary>New to Docker Engine? How it differs from Docker Desktop</summary>
+<p>On Windows and macOS you usually install <strong>Docker Desktop</strong>, an app that bundles a small Linux VM, the Docker
+daemon, the <code>docker</code> command and a graphical window. A Linux server needs none of that packaging: you install
+<strong>Docker Engine</strong> directly, which is the daemon (<code>dockerd</code>, the background service that builds images and
+runs containers), <code>containerd</code> (the lower-level runtime it uses) and the <code>docker</code> command-line tool. The
+command talks to the daemon through a file called the <a class="term" href="glossary.html#docker-socket">Docker socket</a>,
+<code>/var/run/docker.sock</code>. Whoever can write to that socket can start any container, which is why it is protected.</p>
+</details>
+
+<details class="primer"><summary>New to Minikube and kubectl? A cluster on one machine, and the remote control for it</summary>
+<p>A real Kubernetes cluster has several machines. <a class="term" href="glossary.html#minikube">Minikube</a> fakes a one-node cluster
+for learning: with the Docker driver it starts one container (named <code>minikube</code>) that contains the whole control plane
+(API server, scheduler) and the node that runs your <a class="term" href="glossary.html#pod">pods</a>.
+<a class="term" href="glossary.html#kubectl">kubectl</a> is the command you use to talk to any cluster. It reads the
+<a class="term" href="glossary.html#kubeconfig">kubeconfig</a> file (<code>~/.kube/config</code>) to find the API server's address
+and the certificates that prove who you are; <code>minikube start</code> writes that file for you.</p>
+</details>
+
+<h3>Docker-in-Docker, or a borrowed socket?</h3>
+<p>The documentation and the video call the Jenkins setup "DIND mode" (Docker in Docker). The command does something
+different and simpler, and it matters when you read error messages later.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Comparison: true Docker-in-Docker runs a second Docker daemon inside the Jenkins container; this project instead mounts the host socket so the host daemon builds images as sibling containers">
+  <text class="title" x="190" y="24" text-anchor="middle">True Docker-in-Docker (not used)</text>
+  <text class="title" x="570" y="24" text-anchor="middle">What the command really does</text>
+  <rect class="zone" x="20" y="40" width="340" height="215" rx="8"/>
+  <text class="small" x="34" y="58">VM</text>
+  <rect class="box2" x="40" y="205" width="300" height="36" rx="8"/>
+  <text x="190" y="228" text-anchor="middle">host dockerd</text>
+  <rect class="box" x="60" y="70" width="260" height="120" rx="8"/>
+  <text x="190" y="92" text-anchor="middle">Jenkins container (--privileged)</text>
+  <rect class="box-bad" x="80" y="104" width="220" height="36" rx="8"/>
+  <text x="190" y="127" text-anchor="middle">second dockerd inside</text>
+  <rect class="box" x="80" y="148" width="220" height="32" rx="8"/>
+  <text class="small" x="190" y="168" text-anchor="middle">app image built in here</text>
+  <rect class="zone" x="400" y="40" width="340" height="215" rx="8"/>
+  <text class="small" x="414" y="58">VM</text>
+  <rect class="box-ok" x="420" y="205" width="300" height="36" rx="8"/>
+  <text x="570" y="228" text-anchor="middle">host dockerd builds everything</text>
+  <rect class="box" x="425" y="70" width="140" height="110" rx="8"/>
+  <text x="495" y="92" text-anchor="middle">jenkins</text>
+  <text class="small" x="495" y="112" text-anchor="middle">docker CLI only</text>
+  <text class="small" x="495" y="130" text-anchor="middle">+ mounted socket</text>
+  <rect class="box" x="585" y="70" width="140" height="50" rx="8"/>
+  <text x="655" y="100" text-anchor="middle">minikube</text>
+  <rect class="box-info" x="585" y="130" width="140" height="50" rx="8"/>
+  <text class="small" x="655" y="152" text-anchor="middle">build containers</text>
+  <text class="small" x="655" y="168" text-anchor="middle">(siblings)</text>
+  <path class="arrow-accent" d="M495,182 V202"/>
+</svg>
+<figcaption>Left: a real nested daemon, which needs a privileged container. Right: this project mounts the VM's
+<code>/var/run/docker.sock</code> and <code>docker</code> binary into Jenkins, so <code>docker build</code> inside a pipeline is
+executed by the <strong>VM's</strong> daemon and its containers sit next to Jenkins, not inside it. This pattern is often called
+<strong>Docker-outside-of-Docker</strong>.</figcaption>
+</figure>
+
+<h3>How Jenkins finds the library and the secrets</h3>
+<p>A <a class="term" href="glossary.html#shared-library">shared library</a> step never contains a password or a repo address of its own.
+It receives <em>names</em> as parameters, and Jenkins looks those names up. Three kinds of lookups happen in every build.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Mapping: the Jenkinsfile passes the credential IDs github-token, dockerhub-token and kubeconfig to the library steps; Jenkins resolves each ID to a stored secret: a GitHub personal access token, a Docker Hub token and the kubeconfig secret file">
+  <text class="title" x="380" y="22" text-anchor="middle">Credential IDs: the Jenkinsfile names them, Jenkins resolves them</text>
+  <text class="label" x="120" y="50" text-anchor="middle">Jenkinsfile call</text>
+  <text class="label" x="380" y="50" text-anchor="middle">library parameter</text>
+  <text class="label" x="640" y="50" text-anchor="middle">Jenkins credential (ID)</text>
+  <rect class="box" x="10" y="65" width="220" height="52" rx="8"/>
+  <text class="mono small" x="120" y="88" text-anchor="middle">gitCheckout(url, '*/main',</text>
+  <text class="mono small" x="120" y="104" text-anchor="middle">'github-token')</text>
+  <rect class="box" x="10" y="140" width="220" height="52" rx="8"/>
+  <text class="mono small" x="120" y="163" text-anchor="middle">dockerBuildAndPush(DOCKER_REPO,</text>
+  <text class="mono small" x="120" y="179" text-anchor="middle">'dockerhub-token')</text>
+  <rect class="box" x="10" y="215" width="220" height="52" rx="8"/>
+  <text class="mono small" x="120" y="246" text-anchor="middle">k8sDeploy('kubeconfig')</text>
+  <rect class="box2" x="280" y="72" width="200" height="38" rx="8"/>
+  <text class="mono" x="380" y="96" text-anchor="middle">credId</text>
+  <rect class="box2" x="280" y="147" width="200" height="38" rx="8"/>
+  <text class="mono" x="380" y="171" text-anchor="middle">registryCredId</text>
+  <rect class="box2" x="280" y="222" width="200" height="38" rx="8"/>
+  <text class="mono" x="380" y="246" text-anchor="middle">kubeconfigCredId</text>
+  <rect class="box-warn" x="530" y="65" width="220" height="52" rx="8"/>
+  <text x="640" y="88" text-anchor="middle">github-token</text>
+  <text class="small" x="640" y="105" text-anchor="middle">user + GitHub PAT</text>
+  <rect class="box-warn" x="530" y="140" width="220" height="52" rx="8"/>
+  <text x="640" y="163" text-anchor="middle">dockerhub-token</text>
+  <text class="small" x="640" y="180" text-anchor="middle">user + Docker Hub token</text>
+  <rect class="box-warn" x="530" y="215" width="220" height="52" rx="8"/>
+  <text x="640" y="238" text-anchor="middle">kubeconfig</text>
+  <text class="small" x="640" y="255" text-anchor="middle">secret file</text>
+  <path class="arrow" d="M232,91 H278"/>
+  <path class="arrow" d="M232,166 H278"/>
+  <path class="arrow" d="M232,241 H278"/>
+  <path class="arrow-accent" d="M482,91 H528"/>
+  <path class="arrow-accent" d="M482,166 H528"/>
+  <path class="arrow-accent" d="M482,241 H528"/>
+  <text class="small" x="380" y="288" text-anchor="middle">A typo in any ID = "Could not find credentials entry with ID ..." and a red stage</text>
+</svg>
+<figcaption>The three IDs are free text, but they must be spelled the same in Jenkins and in the Jenkinsfile.
+<strong>The secret stays in Jenkins; only its ID travels through your code.</strong></figcaption>
+</figure>
+
+<details class="primer"><summary>New to Jenkins plugins? Why three extra plugins are needed</summary>
+<p>Jenkins on its own knows very little; almost every pipeline step comes from a plugin. "Install suggested plugins" gives you
+Git, Pipeline, Credentials and GitHub support. This project needs three more:</p>
+<ul>
+<li><strong>Docker</strong> and <strong>Docker Pipeline</strong>: provide the <code>docker</code> object used in
+<code>dockerBuildAndPush</code> (<code>docker.build(...)</code>, <code>docker.withRegistry(...)</code>, <code>image.push(...)</code>).</li>
+<li><strong>Kubernetes</strong>: provides the <code>kubeconfig(credentialsId: ..., serverUrl: ...) { ... }</code> step used in
+<code>k8sDeploy</code>. The Kubernetes plugin's step reference on jenkins.io lists exactly four steps: <code>container</code>,
+<code>podTemplate</code>, <code>kubeconfig</code> ("Setup Kubernetes CLI (kubectl)") and <code>containerLog</code>.</li>
+</ul>
+<p>The video says the Kubernetes plugin is needed because "Jenkins uses Kubernetes internally". That is not the reason: this
+Jenkins runs as a plain Docker container, not in Kubernetes. The plugin is needed only for its <code>kubeconfig</code> step.</p>
+</details>
+
+<details class="primer"><summary>New to personal access tokens? Passwords for programs</summary>
+<p>A <a class="term" href="glossary.html#personal-access-token">personal access token</a> is a long random string that a program uses
+instead of your password. GitHub (classic tokens) lets you pick <em>scopes</em>, the actions the token may perform; Docker Hub lets
+you pick Read, Read/Write or Read/Write/Delete. Give a token the smallest power that works, set an expiry date, and revoke it when the
+project is over. A token pasted into a chat, a screenshot or a commit must be considered stolen: revoke it and create a new one.</p>
+</details>
+
+<details class="primer"><summary>New to base64 and kubeconfig files? Why the certificates get "converted"</summary>
+<p>The kubeconfig written by Minikube points to three files by <em>path</em>: the cluster's CA certificate, your client certificate
+and your client key, all under <code>/home/&lt;your-vm-user&gt;/.minikube/</code>. Those paths exist on the VM, not inside the
+Jenkins container, so Jenkins cannot use the file as it is. kubeconfig allows the same information to be written
+<em>inline</em> instead: the keys <code>certificate-authority-data</code>, <code>client-certificate-data</code> and
+<code>client-key-data</code> take the file contents encoded in <a class="term" href="glossary.html#base64">base64</a>, a way to write
+any bytes as one line of plain characters. Base64 is not encryption: the finished file contains your private client key in readable
+form, so it is a secret.</p>
+</details>
+
+<details class="primer"><summary>New to webhooks? Being called instead of asking</summary>
+<p>Without a <a class="term" href="glossary.html#webhook">webhook</a>, someone must click <em>Build Now</em> after every push (or Jenkins
+must ask GitHub every few minutes, called polling). With a webhook, GitHub itself sends an HTTP POST with a JSON description of the
+push to a URL you give it. Jenkins' GitHub plugin listens at <code>/github-webhook/</code>, finds the jobs that use that repository,
+and starts them.</p>
+</details>
+
+<h2>What you will do</h2>
+<ul>
+<li>Create an Ubuntu VM on GCP and open the ports you need with a <a class="term" href="glossary.html#firewall-rule">firewall rule</a>.</li>
+<li>Install Docker Engine, Minikube and kubectl on it and check each one.</li>
+<li>Run Jenkins as a container on the Minikube network, unlock it, create an admin user and add three plugins.</li>
+<li>Create a GitHub token and a Docker Hub token, store them as <a class="term" href="glossary.html#jenkins-credentials">Jenkins credentials</a>,
+register the library as a <a class="term" href="glossary.html#global-pipeline-library">global trusted pipeline library</a> and create the pipeline job.</li>
+<li>Turn Minikube's kubeconfig into a self-contained file and store it as a secret-file credential.</li>
+<li>Write the four-line Jenkinsfile, push it, run the first build and open the app.</li>
+<li>Add a GitHub webhook so every push starts the pipeline.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 150" role="img" aria-label="Timeline of the seven lectures: 80 VM and tools, 81 Jenkins, 82 credentials and library, 83 kubeconfig, 84 Jenkinsfile, 85 first deploy, 86 webhook">
+  <text class="title" x="380" y="22" text-anchor="middle">Seven lectures, one direction: server, Jenkins, wiring, pipeline</text>
+  <path class="line" d="M40,75 H720"/>
+  <circle class="dot-info" cx="60" cy="75" r="7"/>
+  <circle class="dot-info" cx="160" cy="75" r="7"/>
+  <circle class="dot-warn" cx="265" cy="75" r="7"/>
+  <circle class="dot-warn" cx="370" cy="75" r="7"/>
+  <circle class="dot" cx="475" cy="75" r="7"/>
+  <circle class="dot-ok" cx="585" cy="75" r="7"/>
+  <circle class="dot-ok" cx="695" cy="75" r="7"/>
+  <text class="label" x="60" y="55" text-anchor="middle">80</text>
+  <text class="label" x="160" y="55" text-anchor="middle">81</text>
+  <text class="label" x="265" y="55" text-anchor="middle">82</text>
+  <text class="label" x="370" y="55" text-anchor="middle">83</text>
+  <text class="label" x="475" y="55" text-anchor="middle">84</text>
+  <text class="label" x="585" y="55" text-anchor="middle">85</text>
+  <text class="label" x="695" y="55" text-anchor="middle">86</text>
+  <text class="small" x="60" y="100" text-anchor="middle">VM, Docker,</text>
+  <text class="small" x="60" y="115" text-anchor="middle">Minikube</text>
+  <text class="small" x="160" y="100" text-anchor="middle">Jenkins +</text>
+  <text class="small" x="160" y="115" text-anchor="middle">plugins</text>
+  <text class="small" x="265" y="100" text-anchor="middle">tokens,</text>
+  <text class="small" x="265" y="115" text-anchor="middle">library, job</text>
+  <text class="small" x="370" y="100" text-anchor="middle">kubeconfig</text>
+  <text class="small" x="370" y="115" text-anchor="middle">secret</text>
+  <text class="small" x="475" y="100" text-anchor="middle">Jenkinsfile</text>
+  <text class="small" x="585" y="100" text-anchor="middle">first</text>
+  <text class="small" x="585" y="115" text-anchor="middle">deployment</text>
+  <text class="small" x="695" y="100" text-anchor="middle">webhook</text>
+  <text class="small" x="380" y="140" text-anchor="middle">about 1 h 35 of video; budget an afternoon, most of it waiting for installs and the first build</text>
+</svg>
+<figcaption>Do the lectures in order: each one needs the previous one finished. <strong>The first green build only happens after all
+four connections (GitHub, Docker Hub, library, cluster) exist.</strong></figcaption>
+</figure>
+
+<h2>Lesson by lesson</h2>
+
+<h3>Lecture 80 · Preparing the Server with Docker and Kubernetes</h3>
+<p>The presenter first sketches the plan in OneNote: rent a VM, install Docker Engine, then use Docker to run Minikube, which gives a
+Kubernetes cluster where the app will be deployed. He picks GCP because new accounts get free credit (he mentions 300 dollars;
+in India the console showed the same amount in rupees, and GCP may hold a small refundable prepayment when you add a card). Then he
+creates the VM exactly as <code>DOCUMENTATION.md</code> lists it.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 330" role="img" aria-label="Simplified wireframe of the GCP Create instance form with the values the documentation lists: name, machine series E2, preset e2-standard-4 16 GB, boot disk Ubuntu 24.04 LTS x86/64 150 GB, allow HTTP and HTTPS traffic">
+  <rect class="ui-window" x="20" y="10" width="720" height="310" rx="8"/>
+  <rect class="ui-chrome" x="20" y="10" width="720" height="34" rx="8"/>
+  <text x="40" y="32">Compute Engine &#8250; VM instances &#8250; Create an instance</text>
+  <text class="label" x="44" y="72">Name</text>
+  <rect class="ui-field" x="220" y="56" width="300" height="26" rx="4"/>
+  <text class="small" x="232" y="74">any name you like</text>
+  <text class="label" x="44" y="108">Machine configuration</text>
+  <rect class="ui-field" x="220" y="92" width="140" height="26" rx="4"/>
+  <text class="small" x="232" y="110">Series: E2</text>
+  <rect class="ui-field" x="370" y="92" width="290" height="26" rx="4"/>
+  <text class="small" x="382" y="110">Preset: e2-standard-4 (4 vCPU, 16 GB)</text>
+  <text class="label" x="44" y="148">Boot disk (OS and storage)</text>
+  <rect class="ui-field" x="220" y="132" width="300" height="26" rx="4"/>
+  <text class="small" x="232" y="150">Ubuntu 24.04 LTS, x86/64</text>
+  <rect class="ui-field" x="530" y="132" width="130" height="26" rx="4"/>
+  <text class="small" x="542" y="150">Size: 150 GB</text>
+  <text class="label" x="44" y="188">Networking: firewall</text>
+  <rect class="ui-field" x="220" y="174" width="18" height="18" rx="3"/>
+  <text class="small" x="246" y="188">Allow HTTP traffic</text>
+  <rect class="ui-field" x="400" y="174" width="18" height="18" rx="3"/>
+  <text class="small" x="426" y="188">Allow HTTPS traffic</text>
+  <text class="label" x="44" y="224">Networking: IP forwarding</text>
+  <rect class="ui-field" x="220" y="210" width="18" height="18" rx="3"/>
+  <text class="small" x="246" y="224">turned on in the video, not needed (see callout)</text>
+  <rect class="ui-button" x="220" y="262" width="110" height="34" rx="6"/>
+  <text class="on-solid" x="275" y="284" text-anchor="middle">Create</text>
+  <rect class="ui-button-ghost" x="345" y="262" width="110" height="34" rx="6"/>
+  <text x="400" y="284" text-anchor="middle">Cancel</text>
+</svg>
+<figcaption>Illustration (simplified): only the fields the project's documentation sets. The console layout changes over time; look for
+these labels. <strong>Everything else stays at its default.</strong></figcaption>
+</figure>
+
+<ol class="steps">
+<li>In the GCP console search for <strong>VM instances</strong>. The first time, GCP asks you to enable the <em>Compute Engine API</em>;
+click <em>Enable</em> and wait one to three minutes for the green tick.</li>
+<li>Click <strong>Create instance</strong>. Give it any name; keep the default region and zone.</li>
+<li>Machine configuration: series <strong>E2</strong>, preset <strong>e2-standard-4</strong> (shown as "Standard, 16 GB": 4 vCPU and 16 GB
+memory).</li>
+<li>OS and storage: click <em>Change</em>, operating system <strong>Ubuntu</strong>, version <strong>Ubuntu 24.04 LTS</strong>, architecture
+<strong>x86/64</strong>, size <strong>150 GB</strong>. (The presenter avoids the newer non-LTS release because it was too fresh; today
+26.04 LTS also exists and Docker supports it, but stay on 24.04 to match the video.)</li>
+<li>Networking: tick <strong>Allow HTTP traffic</strong> and <strong>Allow HTTPS traffic</strong>. Click <strong>Create</strong> and wait for the
+green tick next to the instance.</li>
+<li>Click <strong>SSH</strong> on the instance row and authorise the browser window. Type <code>clear</code> whenever the screen gets busy.</li>
+</ol>
+
+<div class="callout warn"><strong>Video vs docs: IP forwarding is not needed.</strong> The presenter turns on <em>IP forwarding</em> and calls
+it very important for reaching Jenkins and the app. That setting lets the VM route packets for <em>other</em> machines (useful for a VPN
+or NAT gateway); it does nothing for incoming connections to programs on the VM itself. What opens ports 8080 and 5000 is the
+<strong>firewall rule</strong> created below. Leaving IP forwarding on does no harm here, but you can leave it off.</div>
+
+<div class="callout"><strong>Good to know: the <code>git clone</code> on the VM.</strong> The video clones the project repo onto the VM right
+after connecting. Nothing in the pipeline uses that copy (Jenkins checks out its own), so this step is optional. It is handy only if you
+want to look at the files on the VM.</div>
+
+<p><strong>Install Docker Engine.</strong> The presenter searches "Install Docker on Ubuntu", opens docs.docker.com and pastes the two
+command blocks of <em>Install using the apt repository</em>. Below is the current version of those blocks (December 2026). Docker's page has
+since switched from a one-line <code>docker.list</code> file to the newer <code>docker.sources</code> format, so your screen may look a bit
+different from the video; both do the same job.</p>
+<pre data-file="vm-docker-install.sh (run on the VM)" data-lang="sh" data-tag="from docs.docker.com, December 2026"><code># Step 1 (docs.docker.com, "Install using the apt repository"): add Docker's apt repository
+sudo apt update
+sudo apt install ca-certificates curl
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+
+sudo tee /etc/apt/sources.list.d/docker.sources &lt;&lt;EOT
+Types: deb
+URIs: https://download.docker.com/linux/ubuntu
+Suites: $(. /etc/os-release &amp;&amp; echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc
+EOT
+
+sudo apt update
+
+# Step 2: install Docker Engine and its plugins (answer Y)
+sudo apt install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+# Test (still needs sudo at this point)
+sudo docker run hello-world</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>sudo apt update</code></td><td><code>sudo</code> runs the command as the administrator (root); <code>apt</code> is Ubuntu's package manager; <code>update</code> downloads the latest list of available packages. Without it apt may try to install outdated versions.</td></tr>
+<tr><td>3</td><td><code>sudo apt install ca-certificates curl</code></td><td>Installs the trusted certificate bundle (for HTTPS downloads) and <code>curl</code>, a download tool used on line 5.</td></tr>
+<tr><td>4</td><td><code>sudo install -m 0755 -d /etc/apt/keyrings</code></td><td><code>install -d</code> creates a directory; <code>-m 0755</code> sets its permissions (everyone may read, only root may write). apt looks for repository signing keys there.</td></tr>
+<tr><td>5</td><td><code>sudo curl -fsSL ... -o /etc/apt/keyrings/docker.asc</code></td><td>Downloads Docker's public signing key. <code>-f</code> fail on HTTP errors, <code>-s</code> silent, <code>-S</code> but still show errors, <code>-L</code> follow redirects, <code>-o</code> write to this file. apt uses the key to check that packages really come from Docker.</td></tr>
+<tr><td>6</td><td><code>sudo chmod a+r ...docker.asc</code></td><td>Makes the key readable by all users (<code>a+r</code>), because apt reads it as a non-root helper.</td></tr>
+<tr><td>8-15</td><td><code>sudo tee /etc/apt/sources.list.d/docker.sources &lt;&lt;EOT ... EOT</code></td><td>Writes a small file that adds Docker's repository to apt. <code>tee</code> writes its input to the file (with sudo, so it may write in <code>/etc</code>); <code>&lt;&lt;EOT</code> feeds the following lines up to <code>EOT</code> as that input.</td></tr>
+<tr><td>9-10</td><td><code>Types: deb</code> / <code>URIs: ...</code></td><td>The repository holds binary <code>.deb</code> packages and lives at download.docker.com.</td></tr>
+<tr><td>11</td><td><code>Suites: $(. /etc/os-release &amp;&amp; echo ...)</code></td><td><code>$( ... )</code> runs a command and pastes its output. It reads <code>/etc/os-release</code> and prints the Ubuntu code name (<code>noble</code> for 24.04), so you get packages built for your release.</td></tr>
+<tr><td>12-14</td><td><code>Components</code>, <code>Architectures</code>, <code>Signed-By</code></td><td>Use the <code>stable</code> channel, only packages for this CPU (<code>dpkg --print-architecture</code> prints <code>amd64</code>), and trust only the key saved on line 5.</td></tr>
+<tr><td>17</td><td><code>sudo apt update</code></td><td>Reloads the package list, now including Docker's repository.</td></tr>
+<tr><td>20</td><td><code>sudo apt install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin</code></td><td>Installs the daemon (<code>docker-ce</code>), the command-line tool, the container runtime, the BuildKit builder plugin and the Compose plugin. Type <kbd>Y</kbd> when asked to continue.</td></tr>
+<tr><td>23</td><td><code>sudo docker run hello-world</code></td><td>Downloads a tiny test image and runs it. It prints "Hello from Docker!" if everything works. <code>sudo</code> is still needed at this point (see next block).</td></tr>
+</table></div>
+
+<details class="primer"><summary>New to the docker group? Why <code>docker run</code> says "permission denied" at first</summary>
+<p>The socket <code>/var/run/docker.sock</code> belongs to root and to a Linux group called <code>docker</code>. A normal user is in
+neither, so plain <code>docker run hello-world</code> fails with <em>permission denied while trying to connect to the Docker daemon
+socket</em>; the presenter shows exactly this before fixing it. Adding your user to the <code>docker</code> group removes the need for
+<code>sudo</code>. Be aware that membership is effectively root access to the VM, because a container can mount any host folder.</p>
+</details>
+
+<pre data-file="vm-docker-postinstall.sh (run on the VM)" data-lang="sh" data-tag="docs.docker.com post-installation steps"><code># docs.docker.com, "Post-installation steps for Linux": run Docker without sudo
+sudo groupadd docker
+sudo usermod -aG docker $USER
+newgrp docker
+docker run hello-world
+
+# Start Docker and containerd automatically when the VM boots
+sudo systemctl enable docker.service
+sudo systemctl enable containerd.service
+
+# Verify
+systemctl status docker
+docker ps
+docker ps -a</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>sudo groupadd docker</code></td><td>Creates the <code>docker</code> group. The package usually created it already; then the command just says the group exists, which is fine.</td></tr>
+<tr><td>3</td><td><code>sudo usermod -aG docker $USER</code></td><td><code>usermod</code> changes a user; <code>-a</code> append and <code>-G docker</code> add to the docker group (without <code>-a</code> you would be removed from your other groups); <code>$USER</code> is your own user name.</td></tr>
+<tr><td>4</td><td><code>newgrp docker</code></td><td>Starts a shell in which the new group is active, so you do not have to log out and back in.</td></tr>
+<tr><td>5</td><td><code>docker run hello-world</code></td><td>The same test without <code>sudo</code>. If it still says permission denied, close the SSH window and open a new one.</td></tr>
+<tr><td>8-9</td><td><code>sudo systemctl enable docker.service</code> / <code>containerd.service</code></td><td><code>systemctl enable</code> registers a service to start at boot. When you stop and restart the VM, Docker (and therefore Jenkins and Minikube's container) can come back.</td></tr>
+<tr><td>12</td><td><code>systemctl status docker</code></td><td>Shows the service state; look for green <strong>active (running)</strong>. Press <kbd>q</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> to leave.</td></tr>
+<tr><td>13-14</td><td><code>docker ps</code> / <code>docker ps -a</code></td><td>Lists running containers (none yet), then all containers including stopped ones: the two <code>hello-world</code> runs appear as <em>Exited</em>.</td></tr>
+</table></div>
+
+<p><strong>Install and start Minikube.</strong> On minikube.sigs.k8s.io the presenter selects Linux, x86-64, Stable, Binary download, copies the
+two commands, then starts the cluster.</p>
+<pre data-file="vm-minikube.sh (run on the VM)" data-lang="sh" data-tag="from the Minikube start page; documented kubectl form"><code># minikube.sigs.k8s.io/docs/start: Linux, x86-64, Stable, Binary download
+curl -LO https://github.com/kubernetes/minikube/releases/latest/download/minikube-linux-amd64
+sudo install minikube-linux-amd64 /usr/local/bin/minikube &amp;&amp; rm minikube-linux-amd64
+
+# Start a one-node Kubernetes cluster (it runs as a Docker container)
+minikube start
+
+# Verify
+minikube status
+minikube kubectl -- get nodes
+minikube kubectl -- cluster-info
+docker ps</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>curl -LO https://github.com/.../minikube-linux-amd64</code></td><td>Downloads the latest Minikube program. <code>-L</code> follows GitHub's redirect, <code>-O</code> saves under the name in the URL.</td></tr>
+<tr><td>3</td><td><code>sudo install minikube-linux-amd64 /usr/local/bin/minikube &amp;&amp; rm ...</code></td><td>Copies it to a folder on your <code>PATH</code> under the short name <code>minikube</code> and makes it executable; <code>&amp;&amp;</code> deletes the downloaded file only if the copy succeeded.</td></tr>
+<tr><td>6</td><td><code>minikube start</code></td><td>Creates the cluster. It detects Docker and uses the <em>docker driver</em>: it pulls a base image and starts one container called <code>minikube</code> on a new Docker network, also called <code>minikube</code>. It also writes <code>~/.kube/config</code>. This is why Docker had to be installed first.</td></tr>
+<tr><td>9</td><td><code>minikube status</code></td><td>Should show host, kubelet and apiserver <em>Running</em> and kubeconfig <em>Configured</em>.</td></tr>
+<tr><td>10-11</td><td><code>minikube kubectl -- get nodes</code> / <code>cluster-info</code></td><td>Runs a kubectl that Minikube downloads for you. The <code>--</code> separates Minikube's own options from kubectl's. Expect one node named <code>minikube</code> with status Ready, and the control plane address.</td></tr>
+<tr><td>12</td><td><code>docker ps</code></td><td>Now shows the <code>minikube</code> container: the whole cluster is that one container.</td></tr>
+</table></div>
+<div class="callout"><strong>Video vs docs: a typo in DOCUMENTATION.md.</strong> The docs write <code>minikubr kubectl get nodes</code>; the presenter notices
+the extra <code>r</code> and removes it. The block above uses the form from Minikube's own documentation, <code>minikube kubectl -- get
+nodes</code>. For a simple command like this, <code>minikube kubectl get nodes</code> without <code>--</code> also works, as in the video.</div>
+
+<p><strong>Install kubectl.</strong> The presenter opens "Install and Set Up kubectl on Linux" on kubernetes.io, skips the checksum
+steps and uses the shorter snap method further down the page (snap comes pre-installed on Ubuntu).</p>
+<pre data-file="vm-kubectl.sh (run on the VM)" data-lang="sh" data-tag="kubernetes.io, snap method"><code># kubernetes.io "Install kubectl on Linux", section "Install using other package management" (snap)
+sudo snap install kubectl --classic
+kubectl version --client
+
+# kubectl reads ~/.kube/config, which minikube start wrote, so this works too:
+kubectl get nodes</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>sudo snap install kubectl --classic</code></td><td>Installs kubectl as a snap package. <code>--classic</code> lets it access your files normally (it needs to read <code>~/.kube/config</code>).</td></tr>
+<tr><td>3</td><td><code>kubectl version --client</code></td><td>Prints the kubectl version without contacting a cluster: proof that the install worked.</td></tr>
+<tr><td>6</td><td><code>kubectl get nodes</code></td><td>Our addition: talks to Minikube's API server using the kubeconfig that <code>minikube start</code> wrote. One Ready node means kubectl and the cluster are connected.</td></tr>
+</table></div>
+
+<p><strong>Open the ports.</strong> At the end of the lecture (and again in lecture 81, when Jenkins does not load) the presenter searches
+<em>Firewall</em> in the console and creates one firewall rule.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Ingress means traffic coming in from the internet to the VM; the video's rule allows all ports from everywhere, a narrower rule allows only tcp 8080 and 5000 from your own IP">
+  <text class="title" x="380" y="22" text-anchor="middle">Ingress = traffic coming IN to the VM</text>
+  <rect class="box" x="20" y="60" width="150" height="50" rx="8"/>
+  <text x="95" y="90" text-anchor="middle">Internet</text>
+  <rect class="box-warn" x="250" y="45" width="250" height="80" rx="8"/>
+  <text x="375" y="70" text-anchor="middle">Video's rule</text>
+  <text class="small" x="375" y="90" text-anchor="middle">all instances, 0.0.0.0/0,</text>
+  <text class="small" x="375" y="106" text-anchor="middle">all protocols and ports</text>
+  <rect class="box-ok" x="250" y="150" width="250" height="80" rx="8"/>
+  <text x="375" y="175" text-anchor="middle">Safer rule (extension)</text>
+  <text class="small" x="375" y="195" text-anchor="middle">tcp:8080, tcp:5000 only,</text>
+  <text class="small" x="375" y="211" text-anchor="middle">from your IP/32</text>
+  <rect class="box2" x="580" y="80" width="160" height="110" rx="8"/>
+  <text x="660" y="110" text-anchor="middle">VM</text>
+  <text class="small" x="660" y="132" text-anchor="middle">8080 Jenkins</text>
+  <text class="small" x="660" y="150" text-anchor="middle">5000 app</text>
+  <text class="small" x="660" y="168" text-anchor="middle">22 SSH (default rule)</text>
+  <path class="arrow-bad" d="M172,85 H248"/>
+  <path class="arrow-ok" d="M172,100 C210,100 210,190 248,190"/>
+  <path class="arrow-bad" d="M502,85 H578"/>
+  <path class="arrow-ok" d="M502,190 C540,190 540,150 578,150"/>
+  <text class="small bad" x="540" y="76" text-anchor="middle">anyone, any port</text>
+</svg>
+<figcaption>The rule decides what may <em>enter</em>. The video opens everything to everyone, which the presenter himself calls insecure.
+<strong>A rule for just 8080 and 5000 from your own address works the same for this project.</strong></figcaption>
+</figure>
+
+<ol class="steps">
+<li>Console search: <strong>Firewall</strong> (VPC network, Firewall). Choose <strong>Create firewall rule</strong> (not "firewall policy").</li>
+<li>Name: anything, for example <code>allow-jenkins-and-app</code> (the video uses a name like "allow jenkins..."). Logs: off. Network:
+<code>default</code>. Priority: 1000.</li>
+<li>Direction of traffic: <strong>Ingress</strong>. Action on match: <strong>Allow</strong>. Targets: <strong>All instances in the network</strong>.</li>
+<li>Source filter: IPv4 ranges. Source IPv4 ranges: the video uses <code>0.0.0.0/0</code> (the whole internet). Safer: your own public
+address followed by <code>/32</code> (search "what is my IP" to find it).</li>
+<li>Protocols and ports: the video picks <strong>Allow all</strong>. Safer: <em>Specified protocols and ports</em>, TCP <code>8080,5000</code>.</li>
+<li>Click <strong>Create</strong>.</li>
+</ol>
+<div class="callout warn"><strong>Video vs this project: ingress and ports.</strong> The presenter explains <em>ingress</em> as "internal traffic". It
+means the opposite: traffic coming <strong>into</strong> the VM from outside (outgoing traffic is <em>egress</em>). He also lists Argo CD and a
+Streamlit app on port 8501; those belong to Project 5, where this recording was made. In this project only Jenkins (8080) and the Flask
+app (5000) need to be reachable.</div>
+<p>The same safer rule can be created from Cloud Shell with one command (an extension, not in the video):</p>
+<pre data-file="firewall-gcloud.sh (Cloud Shell)" data-lang="sh" data-tag="extension: narrower rule"><code># Not in the video: the same idea as the console rule, but only for Jenkins (8080) and the app (5000),
+# and only from your own IP address. Run it in Cloud Shell; replace &lt;YOUR_PUBLIC_IP&gt;.
+gcloud compute firewall-rules create allow-jenkins-and-app \
+  --network=default --direction=INGRESS --action=ALLOW \
+  --rules=tcp:8080,tcp:5000 \
+  --source-ranges=&lt;YOUR_PUBLIC_IP&gt;/32</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3</td><td><code>gcloud compute firewall-rules create allow-jenkins-and-app \</code></td><td><code>gcloud</code> is Google Cloud's command-line tool (pre-installed in Cloud Shell). This creates a firewall rule with the given name; <code>\</code> continues the command on the next line.</td></tr>
+<tr><td>4</td><td><code>--network=default --direction=INGRESS --action=ALLOW \</code></td><td>Same choices as in the console: default network, incoming traffic, allow.</td></tr>
+<tr><td>5</td><td><code>--rules=tcp:8080,tcp:5000 \</code></td><td>Only these two TCP ports are opened.</td></tr>
+<tr><td>6</td><td><code>--source-ranges=&lt;YOUR_PUBLIC_IP&gt;/32</code></td><td>Only connections from your address are let in. <code>/32</code> means exactly one address. Replace the placeholder.</td></tr>
+</table></div>
+
+<div class="callout ok"><strong>What you should see</strong><ul>
+<li><code>sudo docker run hello-world</code> and later <code>docker run hello-world</code> print "Hello from Docker!".</li>
+<li><code>systemctl status docker</code>: active (running).</li>
+<li><code>minikube status</code>: host, kubelet, apiserver Running; kubeconfig Configured. <code>docker ps</code> lists a <code>minikube</code> container.</li>
+<li><code>kubectl version --client</code> prints a version; <code>kubectl get nodes</code> shows one node <code>minikube</code>, Ready.</li>
+</ul></div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Choosing an Arm (aarch64) image or machine and then downloading the <code>amd64</code> Minikube binary: "cannot execute binary file". Keep x86/64 everywhere.</li>
+<li>Running <code>minikube start</code> with <code>sudo</code>: Minikube refuses to use the docker driver as root. Run it as your normal user after the docker group step.</li>
+<li>"permission denied ... docker.sock" right after <code>usermod</code>: run <code>newgrp docker</code> or open a new SSH window.</li>
+<li>A disk smaller than the documented size fills up quickly: the Minikube image, Jenkins and every app image you build share it.</li>
+</ul></div>
+
+<h3>Lecture 81 · Getting Jenkins Up and Running</h3>
+<p>The presenter explains the "DIND" idea: Jenkins itself runs in Docker, and Jenkins also needs Docker to build the app's image from its
+<code>Dockerfile</code>. He also insists that Jenkins and Minikube share a network so that they can talk. Then he runs the documented
+command.</p>
+<pre data-file="jenkins-run.sh (run on the VM)" data-lang="sh" data-tag="from DOCUMENTATION.md"><code># Which Docker networks exist? minikube start created one called "minikube".
+docker network ls
+
+# Run Jenkins as a container on the same network as Minikube
+docker run -d --name jenkins \
+  -p 8080:8080 \
+  -p 50000:50000 \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v $(which docker):/usr/bin/docker \
+  -u root \
+  -e DOCKER_GID=$(getent group docker | cut -d: -f3) \
+  --network minikube \
+  jenkins/jenkins:lts</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>docker network ls</code></td><td>Lists Docker networks. Expect <code>bridge</code>, <code>host</code>, <code>none</code> and <code>minikube</code>; the last one was created by <code>minikube start</code>.</td></tr>
+<tr><td>5</td><td><code>docker run -d --name jenkins \</code></td><td>Starts a new container in the background (<code>-d</code>, detached) and names it <code>jenkins</code>, so later commands can say <code>docker logs jenkins</code>.</td></tr>
+<tr><td>6</td><td><code>-p 8080:8080</code></td><td>Publishes the container's port 8080 (Jenkins' web UI) on the VM's port 8080. Format: <code>VM-port:container-port</code>.</td></tr>
+<tr><td>7</td><td><code>-p 50000:50000</code></td><td>Port for separate Jenkins agents (build machines) to connect. This project builds on the Jenkins container itself, so it is unused, but harmless.</td></tr>
+<tr><td>8</td><td><code>-v /var/run/docker.sock:/var/run/docker.sock</code></td><td>Mounts the VM's Docker socket into the container at the same path. Docker commands inside Jenkins are then executed by the VM's daemon (the right-hand picture above).</td></tr>
+<tr><td>9</td><td><code>-v $(which docker):/usr/bin/docker</code></td><td><code>which docker</code> prints the path of the VM's docker program; that file is mounted into the container so the <code>docker</code> command exists inside Jenkins. The <code>jenkins/jenkins</code> image does not include it.</td></tr>
+<tr><td>10</td><td><code>-u root</code></td><td>Runs Jenkins as root inside the container, so it may use the mounted socket (owned by root and the docker group) and, later, write <code>/usr/local/bin/kubectl</code> in the <code>installKubectl</code> step.</td></tr>
+<tr><td>11</td><td><code>-e DOCKER_GID=$(getent group docker | cut -d: -f3)</code></td><td>Sets an environment variable to the numeric id of the docker group (<code>getent</code> prints the group line, <code>cut</code> takes the third field). The official Jenkins image does not read this variable, and with <code>-u root</code> it is not needed: it is a leftover you can drop.</td></tr>
+<tr><td>12</td><td><code>--network minikube</code></td><td>Attaches Jenkins to the <code>minikube</code> network. That is what makes the cluster's API server address, <code>192.168.49.2:8443</code>, reachable from inside Jenkins (lecture 83).</td></tr>
+<tr><td>13</td><td><code>jenkins/jenkins:lts</code></td><td>The official image, long-term-support line: fewer, better-tested releases.</td></tr>
+</table></div>
+
+<div class="callout"><strong>Video vs reality: it is not Docker-in-Docker.</strong> The documentation's heading says "Run Jenkins in Docker (DIND
+Mode)". Real Docker-in-Docker starts a second Docker daemon inside a privileged container. This command starts no daemon: it lends Jenkins
+the VM's socket and binary, so images are built by the VM's Docker and appear in the VM's <code>docker images</code> list. The effect the
+presenter wants (Jenkins can run <code>docker build</code>) is the same. One consequence worth knowing: anyone who can edit a pipeline on
+this Jenkins can control the VM's Docker, and so the VM.</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 210" role="img" aria-label="Jenkins first start sequence: docker run, docker logs shows the initial admin password, browser opens port 8080 after the firewall rule, unlock, install suggested plugins, create admin user, install Docker, Docker Pipeline and Kubernetes plugins, docker restart jenkins, log in again">
+  <text class="title" x="380" y="22" text-anchor="middle">Jenkins first start, in order</text>
+  <rect class="box" x="10" y="45" width="135" height="56" rx="8"/>
+  <text x="77" y="70" text-anchor="middle">docker run</text>
+  <text class="small" x="77" y="88" text-anchor="middle">container up</text>
+  <rect class="box-warn" x="160" y="45" width="135" height="56" rx="8"/>
+  <text x="227" y="70" text-anchor="middle">docker logs</text>
+  <text class="small" x="227" y="88" text-anchor="middle">initial password</text>
+  <rect class="box" x="310" y="45" width="135" height="56" rx="8"/>
+  <text x="377" y="70" text-anchor="middle">IP:8080</text>
+  <text class="small" x="377" y="88" text-anchor="middle">needs firewall</text>
+  <rect class="box" x="460" y="45" width="135" height="56" rx="8"/>
+  <text x="527" y="70" text-anchor="middle">Unlock</text>
+  <text class="small" x="527" y="88" text-anchor="middle">paste password</text>
+  <rect class="box" x="610" y="45" width="140" height="56" rx="8"/>
+  <text x="680" y="70" text-anchor="middle">Suggested</text>
+  <text class="small" x="680" y="88" text-anchor="middle">plugins</text>
+  <rect class="box" x="610" y="135" width="140" height="56" rx="8"/>
+  <text x="680" y="160" text-anchor="middle">Admin user</text>
+  <text class="small" x="680" y="178" text-anchor="middle">your own password</text>
+  <rect class="box-info" x="400" y="135" width="190" height="56" rx="8"/>
+  <text x="495" y="160" text-anchor="middle">+3 plugins</text>
+  <text class="small" x="495" y="178" text-anchor="middle">Docker, Docker Pipeline, Kubernetes</text>
+  <rect class="box-warn" x="220" y="135" width="160" height="56" rx="8"/>
+  <text x="300" y="160" text-anchor="middle">docker restart</text>
+  <text class="small" x="300" y="178" text-anchor="middle">jenkins</text>
+  <rect class="box-ok" x="40" y="135" width="160" height="56" rx="8"/>
+  <text x="120" y="160" text-anchor="middle">Log in again</text>
+  <text class="small" x="120" y="178" text-anchor="middle">dashboard ready</text>
+  <path class="arrow" d="M147,73 H158"/>
+  <path class="arrow" d="M297,73 H308"/>
+  <path class="arrow" d="M447,73 H458"/>
+  <path class="arrow" d="M597,73 H608"/>
+  <path class="arrow" d="M680,103 V133"/>
+  <path class="arrow" d="M608,163 H592"/>
+  <path class="arrow" d="M398,163 H382"/>
+  <path class="arrow-ok" d="M218,163 H202"/>
+</svg>
+<figcaption>Follow the arrows: across the top, then back along the bottom. <strong>The page on port 8080 only opens once the firewall rule
+exists.</strong></figcaption>
+</figure>
+
+<pre data-file="jenkins-verify.sh (run on the VM)" data-lang="sh" data-tag="from DOCUMENTATION.md"><code># Is the container running? Then read the log to find the initial admin password.
+docker ps
+docker logs jenkins
+
+# After installing the Docker, Docker Pipeline and Kubernetes plugins:
+docker restart jenkins</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>docker ps</code></td><td>Now lists two containers: <code>minikube</code> and <code>jenkins</code> (with <code>0.0.0.0:8080-&gt;8080/tcp</code>).</td></tr>
+<tr><td>3</td><td><code>docker logs jenkins</code></td><td>Prints Jenkins' console output. Near the end, between lines of asterisks, is the <em>initial admin password</em> (a 32-character hex string). If it is not there yet, wait a few seconds and run it again; the presenter notes it sometimes takes two or three tries.</td></tr>
+<tr><td>6</td><td><code>docker restart jenkins</code></td><td>Restarts the container after the plugin installation so the plugins are loaded. Expect a "Jenkins is getting ready" page for 20-30 seconds.</td></tr>
+</table></div>
+
+<ol class="steps">
+<li>Copy the VM's <strong>External IP</strong> from the VM instances list and open <code>http://&lt;VM_EXTERNAL_IP&gt;:8080</code>. If it keeps loading,
+the firewall rule is missing (the presenter hits exactly this and creates the rule here).</li>
+<li>Paste the initial admin password, <strong>Continue</strong>, then <strong>Install suggested plugins</strong> and wait.</li>
+<li>Create the first admin user: user name, password, full name, e-mail (not verified). <strong>Save and Finish</strong>, <strong>Start using Jenkins</strong>.</li>
+<li>Open <strong>Manage Jenkins</strong> (now the gear icon at the top right; it used to be in the left menu). Ignore the security warning
+banner for now.</li>
+<li><strong>Plugins</strong>, <strong>Available plugins</strong>: search and tick <strong>Docker</strong>, <strong>Docker Pipeline</strong> and
+<strong>Kubernetes</strong>, then <strong>Install</strong>. Wait until every line shows Success.</li>
+<li>In the SSH window run <code>docker restart jenkins</code>, refresh the browser and log in with your new user.</li>
+</ol>
+<div class="callout warn"><strong>Never reuse the video's password.</strong> The presenter types his Jenkins user name and password on screen. Pick
+your own strong password; this Jenkins is on the public internet and controls Docker on your VM. The same goes for every token later on
+this page.</div>
+<div class="callout ok"><strong>What you should see</strong> The Jenkins dashboard ("Welcome to Jenkins!") with your user name at the top right,
+and under Manage Jenkins, Plugins, Installed plugins: Docker, Docker Pipeline, Kubernetes.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Starting the container twice: "Conflict. The container name /jenkins is already in use". Use <code>docker start jenkins</code>, or remove the old one with <code>docker rm -f jenkins</code> (this deletes its settings, since no volume was mounted for <code>/var/jenkins_home</code>).</li>
+<li>Forgetting <code>--network minikube</code>: everything works until the Deploy stage, which then times out reaching <code>192.168.49.2:8443</code>.</li>
+<li>Installing "Kubernetes CLI" instead of "Kubernetes": the CLI plugin offers <code>withKubeConfig</code>, not the <code>kubeconfig</code> step this library calls.</li>
+</ul></div>
+
+<h3>Lecture 82 · Connecting Jenkins to GitHub, DockerHub and the Library</h3>
+<p>The presenter lists four connections the pipeline needs: a GitHub credential for <code>gitCheckout</code>, a Docker Hub credential for
+<code>dockerBuildAndPush</code>, a kubeconfig credential for <code>k8sDeploy</code> (next lecture) and the link between Jenkins and the
+library repo. This lecture does three of them and creates the pipeline job.</p>
+
+<p><strong>1. GitHub token.</strong></p>
+<ol class="steps">
+<li>GitHub, your picture (top right), <strong>Settings</strong>, <strong>Developer settings</strong>, <strong>Personal access tokens</strong>,
+<strong>Tokens (classic)</strong>, <strong>Generate new token (classic)</strong>. Confirm your password or 2FA.</li>
+<li>Note: any name (for example "jenkins"). Choose an expiration date.</li>
+<li>Scopes: the documentation ticks <code>repo</code>, <code>workflow</code>, <code>admin:org</code>, <code>admin:public_key</code>,
+<code>admin:repo_hook</code> and <code>admin:org_hook</code>. See the callout: <code>repo</code> alone is enough.</li>
+<li><strong>Generate token</strong> and keep the tab open: GitHub shows the token only once.</li>
+</ol>
+<div class="callout warn"><strong>Video vs least privilege: far too many scopes.</strong> The documented scopes would let anyone holding the
+token administer your organisations, keys and hooks. Jenkins only <em>reads</em> code here. For a <strong>public</strong> project and library repo,
+checkout needs no special scope at all; for a <strong>private</strong> repo, <code>repo</code> is enough. The webhook in lecture 86 is created by
+you in the browser, so it needs no token scope either.</div>
+
+<p><strong>2. Docker Hub repository and token.</strong></p>
+<ol class="steps">
+<li>Sign in at hub.docker.com, <strong>Create repository</strong>, name it (the video uses <code>jenkins-shared-mlops-project</code>), visibility
+<strong>Public</strong>, <strong>Create</strong>. Its full name is <code>&lt;your-dockerhub-user&gt;/jenkins-shared-mlops-project</code>.</li>
+<li>Your avatar, <strong>Account settings</strong>, <strong>Personal access tokens</strong>, <strong>Generate new token</strong>. Description: any name;
+expiration as you like; access permissions <strong>Read &amp; Write</strong>.</li>
+<li><strong>Generate</strong> and copy the token (shown once).</li>
+</ol>
+<div class="callout"><strong>Video vs docs: Read, Write, Delete.</strong> The video picks Read, Write, Delete; the documentation says Read/Write. Pushing an
+image needs only Read &amp; Write, so prefer that.</div>
+
+<p><strong>3. Store both tokens in Jenkins.</strong></p>
+<ol class="steps">
+<li>Manage Jenkins, <strong>Credentials</strong>, the <strong>(global)</strong> domain under "System", <strong>Add Credentials</strong>.</li>
+<li>Kind: <strong>Username with password</strong>. Username: your GitHub user name. Password: the GitHub token. ID: <code>github-token</code>.
+Description: <code>github-token</code>. <strong>Create</strong>.</li>
+<li>Add another: Kind <strong>Username with password</strong>, Username: your Docker Hub user name, Password: the Docker Hub token, ID:
+<code>dockerhub-token</code>, Description: "DockerHub Access Token". <strong>Create</strong>.</li>
+</ol>
+
+<p><strong>4. Register the shared library.</strong></p>
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Sequence: the build reads @Library jenkins-shared, Jenkins looks up the global library with that name, fetches the main branch of the library repo from GitHub, compiles vars/*.groovy into steps, then the Jenkinsfile can call gitCheckout and the other steps">
+  <text class="title" x="380" y="22" text-anchor="middle">What @Library('jenkins-shared') _ triggers at the start of every build</text>
+  <text class="label" x="110" y="50" text-anchor="middle">Jenkinsfile</text>
+  <text class="label" x="380" y="50" text-anchor="middle">Jenkins</text>
+  <text class="label" x="650" y="50" text-anchor="middle">Library repo (GitHub)</text>
+  <path class="line dashed" d="M110,58 V240"/>
+  <path class="line dashed" d="M380,58 V240"/>
+  <path class="line dashed" d="M650,58 V240"/>
+  <path class="arrow" d="M112,80 H376"/>
+  <text class="small" x="245" y="74" text-anchor="middle">1. @Library('jenkins-shared')</text>
+  <rect class="box-info" x="290" y="92" width="180" height="34" rx="8"/>
+  <text class="small" x="380" y="113" text-anchor="middle">2. find library by that name</text>
+  <path class="arrow" d="M382,145 H646"/>
+  <text class="small" x="515" y="139" text-anchor="middle">3. git fetch, version main</text>
+  <path class="arrow-accent" d="M648,175 H384"/>
+  <text class="small" x="515" y="169" text-anchor="middle">4. vars/*.groovy</text>
+  <path class="arrow-ok" d="M378,210 H114"/>
+  <text class="small" x="245" y="204" text-anchor="middle">5. gitCheckout(), dockerBuildAndPush() ... exist</text>
+</svg>
+<figcaption>Time flows down. The name in the Jenkinsfile only works because the same name was registered under Global Trusted Pipeline
+Libraries. <strong>Wrong name: the build fails at once with "No library named jenkins-shared found".</strong></figcaption>
+</figure>
+<ol class="steps">
+<li>Manage Jenkins, <strong>System</strong>, scroll to <strong>Global Trusted Pipeline Libraries</strong> (there is also an "untrusted" section; use
+the trusted one, as in the video), <strong>Add</strong>.</li>
+<li>Name: <code>jenkins-shared</code> (exactly what the Jenkinsfile's <code>@Library</code> says). Default version: <code>main</code> (the branch
+of the library repo).</li>
+<li>Leave <strong>Load implicitly</strong> unticked: the Jenkinsfile loads the library itself with <code>@Library</code>. (Ticked, every pipeline
+on this Jenkins would get the library without asking.)</li>
+<li>Retrieval method: <strong>Modern SCM</strong>, Source Code Management: <strong>Git</strong>. Project Repository: the HTTPS URL of your
+library repo, e.g. <code>https://github.com/&lt;your-github-user&gt;/Jenkins-Shared-Library.git</code>. Credentials: <code>github-token</code>
+(needed only if the repo is private; the presenter adds it anyway).</li>
+<li><strong>Apply</strong> and <strong>Save</strong>.</li>
+</ol>
+
+<p><strong>5. Create the pipeline job.</strong></p>
+<ol class="steps">
+<li>Dashboard, <strong>New Item</strong>, any name (the docs say <code>gitops</code>), type <strong>Pipeline</strong>, <strong>OK</strong>.</li>
+<li>Section Pipeline: Definition <strong>Pipeline script from SCM</strong>, SCM <strong>Git</strong>, Repository URL: your <em>project</em> repo URL,
+Credentials: <code>github-token</code>.</li>
+<li>Branch Specifier: change the default <code>*/master</code> to <code>*/main</code>. Script Path: <code>Jenkinsfile</code>. <strong>Save</strong>.</li>
+</ol>
+<div class="callout ok"><strong>What you should see</strong> Two credentials (<code>github-token</code>, <code>dockerhub-token</code>) in the global
+list, a library <code>jenkins-shared</code> under System, and the new job on the dashboard. Building it now would fail: the project repo has no
+Jenkinsfile yet.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Pasting the token into Username and the user name into Password: checkout fails with "Authentication failed".</li>
+<li>Leaving <code>*/master</code>: "Couldn't find any revision to build".</li>
+<li>Giving the library the <em>project</em> repo URL (or the other way round in the job).</li>
+</ul></div>
+
+<h3>Lecture 83 · Giving Jenkins Access to the Cluster</h3>
+<div class="callout"><strong>Recorded for Project 5.</strong> This lecture (the only English one) was recorded for the course's YT SEO insights project:
+the terminal is inside that project's folder and the presenter mentions connecting Argo CD later. None of that applies here. The steps
+themselves are the same for this project.</div>
+<p>The goal: give Jenkins a <a class="term" href="glossary.html#kubeconfig">kubeconfig</a> it can use from inside its container. The presenter
+reads Minikube's file, swaps the three file paths for base64 data, saves the result on his laptop as a file called <code>config</code> and uploads it
+to Jenkins.</p>
+<pre data-file="kubeconfig-read.sh (run on the VM)" data-lang="sh" data-tag="from DOCUMENTATION.md"><code># On the VM: find and print the kubeconfig that minikube wrote
+cd ~
+ls -la
+ls -la .kube/
+cat .kube/config</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>cd ~</code></td><td>Goes to your home folder (<code>/home/&lt;your-vm-user&gt;</code>); <code>~</code> is its short name.</td></tr>
+<tr><td>3</td><td><code>ls -la</code></td><td>Lists all files including hidden ones (names starting with a dot), with details. You should see <code>.kube</code> and <code>.minikube</code>.</td></tr>
+<tr><td>4</td><td><code>ls -la .kube/</code></td><td>Inside are a <code>cache</code> folder (not needed) and the <code>config</code> file.</td></tr>
+<tr><td>5</td><td><code>cat .kube/config</code></td><td>Prints the file so you can copy it. Copy it exactly, without extra spaces at the start or end.</td></tr>
+</table></div>
+<p>The relevant part of what you see (paths shortened to placeholders):</p>
+<pre data-file="~/.kube/config (as Minikube wrote it)" data-lang="yaml" data-tag="structure, placeholders"><code>apiVersion: v1
+clusters:
+- cluster:
+    certificate-authority: /home/&lt;your-vm-user&gt;/.minikube/ca.crt
+    server: https://192.168.49.2:8443
+  name: minikube
+contexts:
+- context:
+    cluster: minikube
+    namespace: default
+    user: minikube
+  name: minikube
+current-context: minikube
+kind: Config
+preferences: {}
+users:
+- name: minikube
+  user:
+    client-certificate: /home/&lt;your-vm-user&gt;/.minikube/profiles/minikube/client.crt
+    client-key: /home/&lt;your-vm-user&gt;/.minikube/profiles/minikube/client.key</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>4</td><td><code>certificate-authority: /home/&lt;your-vm-user&gt;/.minikube/ca.crt</code></td><td>Path to the certificate that proves the API server is the real one. Valid only on the VM.</td></tr>
+<tr><td>5</td><td><code>server: https://192.168.49.2:8443</code></td><td>The API server: the <code>minikube</code> container's address on the <code>minikube</code> Docker network, port 8443.</td></tr>
+<tr><td>7-13</td><td><code>contexts</code>, <code>current-context: minikube</code></td><td>A context pairs a cluster with a user (and a default namespace). kubectl uses the current one.</td></tr>
+<tr><td>19-20</td><td><code>client-certificate</code>, <code>client-key</code></td><td>Paths to your identity: a certificate and its private key. Also valid only on the VM.</td></tr>
+</table></div>
+
+<pre data-file="kubeconfig-base64.sh (run on the VM)" data-lang="sh" data-tag="from DOCUMENTATION.md; user name replaced by a placeholder"><code># On the VM: print each certificate file as one long base64 line.
+# Replace &lt;your-vm-user&gt; with your Linux user name on the VM (the part before @ in the prompt).
+cat /home/&lt;your-vm-user&gt;/.minikube/ca.crt | base64 -w 0; echo
+cat /home/&lt;your-vm-user&gt;/.minikube/profiles/minikube/client.crt | base64 -w 0; echo
+cat /home/&lt;your-vm-user&gt;/.minikube/profiles/minikube/client.key | base64 -w 0; echo</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3</td><td><code>cat /home/&lt;your-vm-user&gt;/.minikube/ca.crt | base64 -w 0; echo</code></td><td><code>cat</code> prints the file, <code>|</code> pipes it into <code>base64</code>, which encodes it; <code>-w 0</code> means "no line wrapping", so you get one long line; <code>echo</code> adds a newline so your prompt does not stick to the end of it. Replace the placeholder with your VM user name (the part before <code>@</code> in the prompt); the documentation shows the presenter's own name there.</td></tr>
+<tr><td>4</td><td><code>... profiles/minikube/client.crt ...</code></td><td>The same for the client certificate.</td></tr>
+<tr><td>5</td><td><code>... profiles/minikube/client.key ...</code></td><td>The same for the private key. This line is a secret: anyone with it can control your cluster.</td></tr>
+</table></div>
+<ol class="steps">
+<li>Paste the copied kubeconfig into Notepad (or any editor).</li>
+<li>Rename the three keys by adding <code>-data</code>: <code>certificate-authority</code> becomes <code>certificate-authority-data</code>,
+<code>client-certificate</code> becomes <code>client-certificate-data</code>, <code>client-key</code> becomes <code>client-key-data</code>.</li>
+<li>Run the three base64 commands one at a time and replace each file path with the matching long line. Not a single character may be
+missing, and no spaces or line breaks may be added.</li>
+<li>Copy the whole edited text.</li>
+</ol>
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Before and after: the kubeconfig before has three file paths that only exist on the VM; after the edit the three keys end in -data and contain base64 text, so the file works anywhere, including inside the Jenkins container">
+  <text class="title" x="190" y="24" text-anchor="middle">Before: points to files</text>
+  <text class="title" x="570" y="24" text-anchor="middle">After: carries the files inside</text>
+  <rect class="box-bad" x="20" y="40" width="340" height="170" rx="8"/>
+  <text class="mono small" x="36" y="70">certificate-authority:</text>
+  <text class="mono small" x="52" y="88">/home/.../ca.crt</text>
+  <text class="mono small" x="36" y="116">client-certificate:</text>
+  <text class="mono small" x="52" y="134">/home/.../client.crt</text>
+  <text class="mono small" x="36" y="162">client-key:</text>
+  <text class="mono small" x="52" y="180">/home/.../client.key</text>
+  <text class="small bad" x="190" y="202" text-anchor="middle">paths do not exist in Jenkins</text>
+  <rect class="box-ok" x="400" y="40" width="340" height="170" rx="8"/>
+  <text class="mono small" x="416" y="70">certificate-authority-data:</text>
+  <text class="mono small" x="432" y="88">LS0tLS1CRUdJTi... (base64)</text>
+  <text class="mono small" x="416" y="116">client-certificate-data:</text>
+  <text class="mono small" x="432" y="134">LS0tLS1CRUdJTi... (base64)</text>
+  <text class="mono small" x="416" y="162">client-key-data:</text>
+  <text class="mono small" x="432" y="180">LS0tLS1CRUdJTi... (base64)</text>
+  <text class="small ok" x="570" y="202" text-anchor="middle">self-contained: works anywhere</text>
+  <path class="arrow-accent" d="M362,125 H398"/>
+</svg>
+<figcaption>Base64 of a PEM file always starts with <code>LS0tLS1CRUdJTi</code> (it encodes "-----BEGIN"); the rest is illustrative.
+<strong>The right-hand file contains your private key: treat it like a password.</strong></figcaption>
+</figure>
+<pre data-file="config (edited, uploaded to Jenkins)" data-lang="yaml" data-tag="structure, placeholders"><code>apiVersion: v1
+clusters:
+- cluster:
+    certificate-authority-data: &lt;one long base64 line from ca.crt&gt;
+    server: https://192.168.49.2:8443
+  name: minikube
+contexts:
+- context:
+    cluster: minikube
+    namespace: default
+    user: minikube
+  name: minikube
+current-context: minikube
+kind: Config
+preferences: {}
+users:
+- name: minikube
+  user:
+    client-certificate-data: &lt;one long base64 line from client.crt&gt;
+    client-key-data: &lt;one long base64 line from client.key&gt;</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>4</td><td><code>certificate-authority-data: ...</code></td><td>The CA certificate itself, base64-encoded. kubectl decodes it in memory; no file path needed.</td></tr>
+<tr><td>5</td><td><code>server: https://192.168.49.2:8443</code></td><td>Unchanged. Reachable from Jenkins only because Jenkins joined the <code>minikube</code> network (lecture 81).</td></tr>
+<tr><td>19-20</td><td><code>client-certificate-data</code>, <code>client-key-data</code></td><td>Your identity, inline. The <code>kubeconfig</code> step in <code>k8sDeploy</code> writes this file into the build and points kubectl at it.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 200" role="img" aria-label="How a kubectl command in a Jenkins build reaches the cluster: the kubeconfig step writes the secret file, kubectl reads the server address 192.168.49.2:8443, connects over the shared minikube Docker network, and the API server checks the client certificate">
+  <text class="title" x="380" y="22" text-anchor="middle">From the Deploy stage to the API server</text>
+  <rect class="box" x="10" y="60" width="160" height="70" rx="8"/>
+  <text x="90" y="88" text-anchor="middle">kubeconfig step</text>
+  <text class="small" x="90" y="108" text-anchor="middle">writes secret file</text>
+  <rect class="box" x="200" y="60" width="160" height="70" rx="8"/>
+  <text x="280" y="88" text-anchor="middle">kubectl apply</text>
+  <text class="small" x="280" y="108" text-anchor="middle">reads server + certs</text>
+  <rect class="box2" x="390" y="60" width="160" height="70" rx="8"/>
+  <text x="470" y="88" text-anchor="middle">minikube network</text>
+  <text class="small" x="470" y="108" text-anchor="middle">Docker bridge</text>
+  <rect class="box-ok" x="580" y="60" width="170" height="70" rx="8"/>
+  <text x="665" y="88" text-anchor="middle">192.168.49.2:8443</text>
+  <text class="small" x="665" y="108" text-anchor="middle">checks client cert</text>
+  <path class="arrow" d="M172,95 H198"/>
+  <path class="arrow" d="M362,95 H388"/>
+  <path class="arrow-ok" d="M552,95 H578"/>
+  <text class="small" x="380" y="165" text-anchor="middle">Without --network minikube the middle box is missing and kubectl waits until it times out.</text>
+</svg>
+<figcaption>All three pieces must be right: the secret file, the network and the certificates. <strong>The address 192.168.49.2 is private to
+the VM's Docker; it is not reachable from your laptop.</strong></figcaption>
+</figure>
+
+<p>To save the text as a file named exactly <code>config</code>, the presenter uses Git Bash on his Windows laptop:</p>
+<pre data-file="kubeconfig-save-gitbash.sh (Git Bash on your laptop)" data-lang="sh" data-tag="from DOCUMENTATION.md"><code># On your laptop, in Git Bash: create a file called "config" (no extension) and paste the edited kubeconfig
+cd ~/Downloads
+vi config
+# In vi: press i, paste, then Esc and type  :wq!  and Enter</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>cd ~/Downloads</code></td><td>Goes to your Downloads folder (the same path on every computer, which is why the docs use it).</td></tr>
+<tr><td>3</td><td><code>vi config</code></td><td>Opens the <code>vi</code> editor on a new file called <code>config</code>.</td></tr>
+<tr><td>4</td><td><code>i</code>, paste, <kbd>Esc</kbd>, <code>:wq!</code></td><td><code>i</code> enters insert mode; after pasting, <kbd>Esc</kbd> leaves it; <code>:wq!</code> writes the file and quits (<code>!</code> forces it).</td></tr>
+</table></div>
+<div class="callout"><strong>Video vs reality: "system file".</strong> The presenter says a file without an extension is a "system file", unlike a
+<code>.txt</code>. It is simply a file with no extension; Windows Explorer shows its type as "File". Notepad can save it too: in
+<em>Save as</em>, choose <em>Save as type: All files</em> and type the name <code>config</code> (or <code>"config"</code> with quotes) so
+Notepad does not add <code>.txt</code>. The name does not even matter to Jenkins, which stores the content.</div>
+<p>A shortcut that avoids the copy-and-replace work entirely (not in the video): kubectl can write the self-contained file for you.</p>
+<pre data-file="kubeconfig-flatten.sh (run on the VM)" data-lang="sh" data-tag="shortcut, not in the video"><code># Shortcut (not in the video): kubectl can embed the three files for you.
+# --minify keeps only the current context (minikube), --flatten replaces file paths with *-data fields.
+kubectl config view --flatten --minify &gt; ~/jenkins-kubeconfig
+# Copy it to your laptop from the browser SSH window (gear icon &gt; Download file), path: jenkins-kubeconfig</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3</td><td><code>kubectl config view --flatten --minify &gt; ~/jenkins-kubeconfig</code></td><td><code>config view</code> prints the merged kubeconfig; <code>--minify</code> keeps only the current context (minikube); <code>--flatten</code> replaces every certificate path with its <code>-data</code> field, base64-encoded; <code>&gt;</code> saves the output to a file. The result is the same as the hand-edited file.</td></tr>
+<tr><td>4</td><td>comment</td><td>Download it with the SSH window's <em>Download file</em> button and give the path <code>jenkins-kubeconfig</code>.</td></tr>
+</table></div>
+<ol class="steps">
+<li>Jenkins: Manage Jenkins, <strong>Credentials</strong>, (global), <strong>Add Credentials</strong>.</li>
+<li>Kind: <strong>Secret file</strong>. File: choose your <code>config</code> file. ID: <code>kubeconfig</code>. Description: <code>kubeconfig</code>.
+<strong>Create</strong>.</li>
+<li>Delete the local copy (and the Notepad window) once it is uploaded; it is a secret.</li>
+</ol>
+<div class="callout ok"><strong>What you should see</strong> A third global credential, kind Secret file, ID <code>kubeconfig</code>. Jenkins shows only the
+file name, never the content.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Forgetting to rename a key to <code>...-data</code>: kubectl then treats the base64 text as a file path and fails with "no such file or directory".</li>
+<li>A line break inside a base64 value (Notepad's word wrap is fine, a real Enter is not): "illegal base64 data".</li>
+<li>Re-creating the Minikube cluster later (<code>minikube delete</code>, <code>minikube start</code>) creates new certificates: upload a new kubeconfig.</li>
+</ul></div>
+
+<h3>Lecture 84 · Defining the Pipeline as Code</h3>
+<p>Back in VS Code, in the project repo, the presenter creates <code>Jenkinsfile</code> in the project root and pastes the structure from the
+documentation:</p>
+<pre data-file="Jenkinsfile (empty template from DOCUMENTATION.md)" data-lang="text" data-tag="template, does not run as is"><code>@Library('jenkins-shared') _
+
+pipeline {
+    agent any
+    environment {
+
+    }
+    stages {
+        stage('Checkout') {
+            steps {
+
+            }
+        }
+
+        stage('Build &amp; Push Image') {
+            steps {
+                
+            }
+        }
+
+        stage('Install Kubectl') {
+            steps {
+               
+            }
+        }
+
+        stage('Deploy to Kubernetes') {
+            steps {
+                
+            }
+        }
+    }
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>@Library('jenkins-shared') _</code></td><td>Loads the global library registered under that name. The <code>_</code> is required: an annotation must be attached to something, and <code>_</code> is a placeholder for "nothing to import by name".</td></tr>
+<tr><td>3-4</td><td><code>pipeline {</code> / <code>agent any</code></td><td>Starts a <a class="term" href="glossary.html#declarative-pipeline">declarative pipeline</a>; <code>agent any</code> runs it on any available executor, here the Jenkins container itself.</td></tr>
+<tr><td>5-7</td><td><code>environment { }</code></td><td>Variables for the whole pipeline. Empty in the template.</td></tr>
+<tr><td>8-32</td><td><code>stages { stage('...') { steps { } } }</code></td><td>Four <a class="term" href="glossary.html#pipeline-stage">stages</a> with empty <code>steps</code>, to be filled with one library call each.</td></tr>
+</table></div>
+<div class="callout"><strong>Good to know: two slips in DOCUMENTATION.md.</strong> The heading above this template says to paste it into
+<code>vars/gitCheckout.groovy</code>; that is a copy-paste leftover from the previous section. It belongs in <code>Jenkinsfile</code> at the root of
+the <strong>project</strong> repo. And the template only works once filled in: Declarative Pipeline rejects an empty <code>environment</code>
+block ("No variables specified for environment") and empty <code>steps</code> blocks.</div>
+<p>He then fills each part, copying the step names from the library files so the spelling is exact (<code>gitCheckout</code> with a lowercase
+<code>g</code> and uppercase <code>C</code>). The finished file, as in the video:</p>
+<pre data-file="Jenkinsfile" data-lang="text" data-tag="complete file, as in the video (commit 66ada25)"><code>@Library('jenkins-shared') _
+
+pipeline {
+    agent any
+    environment {
+        DOCKER_REPO = "dataguru97/jenkins-shared-mlops-project"
+    }
+    stages {
+        stage('Checkout') {
+            steps {
+                gitCheckout('https://github.com/data-guru0/MLOPS-Project-Code.git','*/main','github-token')
+
+            }
+        }
+
+        stage('Build &amp; Push Image') {
+            steps {
+                dockerBuildAndPush(DOCKER_REPO,'dockerhub-token')
+            }
+        }
+
+        stage('Install Kubectl') {
+            steps {
+               installKubectl()
+            }
+        }
+
+        stage('Deploy to Kubernetes') {
+            steps {
+                k8sDeploy('kubeconfig')
+            }
+        }
+    }
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>@Library('jenkins-shared') _</code></td><td>Must match the library name in Manage Jenkins, System.</td></tr>
+<tr><td>5-7</td><td><code>environment { DOCKER_REPO = "dataguru97/jenkins-shared-mlops-project" }</code></td><td>The Docker Hub repository, as <code>user/repo</code>. Use <code>&lt;your-dockerhub-user&gt;/jenkins-shared-mlops-project</code>. It becomes the image name: the presenter explains that naming the image after the repo is what lets the push land there.</td></tr>
+<tr><td>9-14</td><td><code>gitCheckout('https://github.com/data-guru0/MLOPS-Project-Code.git','*/main','github-token')</code></td><td>Three arguments in the order of the library's <code>call(String repoUrl, String branch, String credId)</code>: your project repo URL, the branch pattern, the GitHub credential ID.</td></tr>
+<tr><td>16-20</td><td><code>dockerBuildAndPush(DOCKER_REPO,'dockerhub-token')</code></td><td>Builds <code>DOCKER_REPO:latest</code> from the <code>Dockerfile</code> in the checked-out folder and pushes it with the Docker Hub credential.</td></tr>
+<tr><td>22-26</td><td><code>installKubectl()</code></td><td>No arguments: downloads kubectl into the Jenkins container (on every build).</td></tr>
+<tr><td>28-32</td><td><code>k8sDeploy('kubeconfig')</code></td><td>Credential ID of the secret file. The second parameter, the manifests folder, keeps its default <code>"k8s"</code>, which matches this repo; <code>k8sDeploy('kubeconfig', 'k8s')</code> would be the same.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 290" role="img" aria-label="Call map: each stage line in the Jenkinsfile calls a file in the library's vars folder; the file name becomes the step name and its call method runs">
+  <text class="title" x="380" y="22" text-anchor="middle">Each Jenkinsfile line runs one file of the library</text>
+  <rect class="zone" x="10" y="40" width="330" height="235" rx="8"/>
+  <text class="label" x="24" y="60">project repo: Jenkinsfile</text>
+  <rect class="box" x="30" y="72" width="290" height="40" rx="8"/>
+  <text class="mono small" x="175" y="97" text-anchor="middle">gitCheckout(url, '*/main', 'github-token')</text>
+  <rect class="box" x="30" y="122" width="290" height="40" rx="8"/>
+  <text class="mono small" x="175" y="147" text-anchor="middle">dockerBuildAndPush(DOCKER_REPO, ...)</text>
+  <rect class="box" x="30" y="172" width="290" height="40" rx="8"/>
+  <text class="mono small" x="175" y="197" text-anchor="middle">installKubectl()</text>
+  <rect class="box" x="30" y="222" width="290" height="40" rx="8"/>
+  <text class="mono small" x="175" y="247" text-anchor="middle">k8sDeploy('kubeconfig')</text>
+  <rect class="zone" x="420" y="40" width="330" height="235" rx="8"/>
+  <text class="label" x="434" y="60">library repo: vars/</text>
+  <rect class="box-info" x="440" y="72" width="290" height="40" rx="8"/>
+  <text class="mono small" x="585" y="97" text-anchor="middle">gitCheckout.groovy: checkout GitSCM</text>
+  <rect class="box-info" x="440" y="122" width="290" height="40" rx="8"/>
+  <text class="mono small" x="585" y="147" text-anchor="middle">dockerBuildAndPush.groovy</text>
+  <rect class="box-info" x="440" y="172" width="290" height="40" rx="8"/>
+  <text class="mono small" x="585" y="197" text-anchor="middle">installKubectl.groovy: curl</text>
+  <rect class="box-info" x="440" y="222" width="290" height="40" rx="8"/>
+  <text class="mono small" x="585" y="247" text-anchor="middle">k8sDeploy.groovy: kubectl apply</text>
+  <path class="arrow-accent" d="M322,92 H438"/>
+  <path class="arrow-accent" d="M322,142 H438"/>
+  <path class="arrow-accent" d="M322,192 H438"/>
+  <path class="arrow-accent" d="M322,242 H438"/>
+</svg>
+<figcaption>File name = step name, and <code>def call(...)</code> inside is what runs. <strong>A second project would reuse the right-hand column
+unchanged and only write its own four left-hand lines.</strong></figcaption>
+</figure>
+
+<p>For reference, here are the four library files those lines call (the same files you pushed to the library repo in lecture 79):</p>
+<pre data-file="vars/gitCheckout.groovy" data-lang="text" data-tag="complete file (library repo)"><code>def call(String repoUrl, String branch, String credId) {
+    echo "Checking out code from ${repoUrl}..."
+    checkout([
+        $class: 'GitSCM',
+        branches: [[name: branch]],
+        userRemoteConfigs: [[credentialsId: credId, url: repoUrl]]
+    ])
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>def call(String repoUrl, String branch, String credId) {</code></td><td>The method Jenkins runs for <code>gitCheckout(...)</code>; three text parameters.</td></tr>
+<tr><td>2</td><td><code>echo "Checking out code from ${repoUrl}..."</code></td><td>Prints a line in the build's console output; <code>${...}</code> inserts the value (like a Python f-string).</td></tr>
+<tr><td>3-7</td><td><code>checkout([$class: 'GitSCM', branches: [[name: branch]], userRemoteConfigs: [[credentialsId: credId, url: repoUrl]]])</code></td><td>Jenkins' built-in checkout step with the Git implementation: which branch, which URL, which credential.</td></tr>
+</table></div>
+<pre data-file="vars/dockerBuildAndPush.groovy" data-lang="text" data-tag="complete file (library repo)"><code>def call(String imageName, String registryCredId) {
+    echo "Building Docker image ${imageName}..."
+    def dockerImage = docker.build("${imageName}:latest")
+    
+    echo "Pushing Docker image to DockerHub..."
+    docker.withRegistry('https://registry.hub.docker.com', registryCredId) {
+        dockerImage.push('latest')
+    }
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>def call(String imageName, String registryCredId) {</code></td><td>Image name (here <code>DOCKER_REPO</code>) and the Docker Hub credential ID.</td></tr>
+<tr><td>3</td><td><code>def dockerImage = docker.build("${imageName}:latest")</code></td><td>Docker Pipeline plugin: runs <code>docker build -t name:latest .</code> in the workspace. Through the mounted socket, the VM's daemon does the work.</td></tr>
+<tr><td>6-8</td><td><code>docker.withRegistry('https://registry.hub.docker.com', registryCredId) { dockerImage.push('latest') }</code></td><td>Logs in to Docker Hub with the credential for the duration of the block and pushes the <code>latest</code> tag.</td></tr>
+</table></div>
+<pre data-file="vars/installKubectl.groovy" data-lang="text" data-tag="complete file (library repo)"><code>def call() {
+    sh '''
+    echo 'Installing kubectl...'
+    curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+    chmod +x kubectl
+    mv kubectl /usr/local/bin/kubectl
+    kubectl version --client
+    '''
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2, 8</td><td><code>sh ''' ... '''</code></td><td>Runs the lines between the triple quotes in a Linux shell. Single quotes: Groovy leaves <code>$(...)</code> alone, so the shell evaluates it.</td></tr>
+<tr><td>4</td><td><code>curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"</code></td><td>The inner curl reads the latest stable version number; the outer one downloads that kubectl.</td></tr>
+<tr><td>5-6</td><td><code>chmod +x kubectl</code> / <code>mv kubectl /usr/local/bin/kubectl</code></td><td>Makes it executable and moves it onto the PATH. Writing to <code>/usr/local/bin</code> works because Jenkins runs as root (<code>-u root</code>).</td></tr>
+<tr><td>7</td><td><code>kubectl version --client</code></td><td>Prints the version in the log as proof.</td></tr>
+</table></div>
+<pre data-file="vars/k8sDeploy.groovy" data-lang="text" data-tag="complete file (library repo)"><code>def call(String kubeconfigCredId, String manifestsPath = "k8s") {
+    echo "Deploying to Kubernetes..."
+    kubeconfig(credentialsId: kubeconfigCredId, serverUrl: "") {
+        sh """
+        kubectl apply -f ${manifestsPath}/deployment.yaml
+        kubectl apply -f ${manifestsPath}/service.yaml
+        """
+    }
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>def call(String kubeconfigCredId, String manifestsPath = "k8s") {</code></td><td>Second parameter has a default value, like a Python default argument.</td></tr>
+<tr><td>3</td><td><code>kubeconfig(credentialsId: kubeconfigCredId, serverUrl: "") {</code></td><td>Kubernetes plugin step: makes the secret-file credential the kubeconfig for the commands inside the block. Empty <code>serverUrl</code>: take the server from the file.</td></tr>
+<tr><td>4-7</td><td><code>sh """ kubectl apply -f ${manifestsPath}/deployment.yaml ... service.yaml """</code></td><td>Double quotes: Groovy fills in <code>${manifestsPath}</code> before the shell runs. <code>apply</code> creates or updates the Deployment and the Service.</td></tr>
+</table></div>
+
+<p>Last edit before pushing: the image line in <code>k8s/deployment.yaml</code> must name the same repository as <code>DOCKER_REPO</code>, with
+<code>:latest</code>. In the video's final commit it reads:</p>
+<pre data-file="k8s/deployment.yaml" data-lang="yaml" data-tag="complete file, image line edited in lecture 84"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flask-deployment
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: flask-app
+  template:
+    metadata:
+      labels:
+        app: flask-app
+    spec:
+      containers:
+        - name: flask-container
+          image: dataguru97/jenkins-shared-mlops-project:latest
+          ports:
+            - containerPort: 5000</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>4</td><td><code>name: flask-deployment</code></td><td>The Deployment's name; lecture 85's port-forward uses it.</td></tr>
+<tr><td>6</td><td><code>replicas: 1</code></td><td>One pod, which is why <code>kubectl get pods</code> shows one line.</td></tr>
+<tr><td>17</td><td><code>image: dataguru97/jenkins-shared-mlops-project:latest</code></td><td>Where Minikube pulls the image from. Replace with <code>&lt;your-dockerhub-user&gt;/jenkins-shared-mlops-project:latest</code>. (The documentation's version still says <code>dataguru97/shared-test:latest</code>, the name from the presenter's first commit.)</td></tr>
+<tr><td>19</td><td><code>containerPort: 5000</code></td><td>The port Flask listens on inside the container.</td></tr>
+</table></div>
+<pre data-file="git-push-jenkinsfile.sh (VS Code terminal, project repo)" data-lang="sh" data-tag="as in the video"><code># After writing the Jenkinsfile and fixing the image name in k8s/deployment.yaml
+git add .
+git commit -m "Add Jenkinsfile"
+git push origin main</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>git add .</code></td><td>Stages every changed file (the new Jenkinsfile and the edited deployment.yaml).</td></tr>
+<tr><td>3</td><td><code>git commit -m "Add Jenkinsfile"</code></td><td>Records them with a message.</td></tr>
+<tr><td>4</td><td><code>git push origin main</code></td><td>Uploads to GitHub. Refresh the repo page: the Jenkinsfile is there now.</td></tr>
+</table></div>
+<div class="callout"><strong>Good to know: the checkout happens twice.</strong> Because the job is "Pipeline script from SCM", Jenkins already
+checks out the project repo to read the Jenkinsfile. The <code>gitCheckout</code> stage then fetches the same repo again. It is harmless and it
+demonstrates a library step; in pipelines read from SCM the usual one-liner is <code>checkout scm</code>, which reuses the job's settings.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>"No such DSL method 'gitcheckout'": a spelling or case difference between the Jenkinsfile and the file name in <code>vars/</code>.</li>
+<li>Forgetting the <code>_</code> after <code>@Library(...)</code>: a compilation error before any stage runs.</li>
+<li>Different repository names in <code>DOCKER_REPO</code> and <code>deployment.yaml</code>: the push works, but the pod shows <code>ErrImagePull</code>.</li>
+</ul></div>
+
+<h3>Lecture 85 · First End-to-End Deployment through the Pipeline</h3>
+<p>With all connections in place, the presenter clicks <strong>Build Now</strong> on the job and opens <strong>Console Output</strong>. The checkout
+passes, then the image build takes most of the time because of the ML libraries; the whole run finishes green in about five minutes. He
+points out that the stages only work because the shared library was loaded, which was the goal of the project.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 360" role="img" aria-label="Sequence of the first build: Jenkins checks out from GitHub, asks the host Docker daemon to build the image, pushes it to Docker Hub, downloads kubectl, applies the manifests to the Minikube API server, and Minikube pulls the image from Docker Hub and starts the pod">
+  <text class="title" x="380" y="22" text-anchor="middle">One build, end to end (time flows down)</text>
+  <text class="label" x="70" y="48" text-anchor="middle">GitHub</text>
+  <text class="label" x="220" y="48" text-anchor="middle">Jenkins</text>
+  <text class="label" x="380" y="48" text-anchor="middle">VM dockerd</text>
+  <text class="label" x="540" y="48" text-anchor="middle">Docker Hub</text>
+  <text class="label" x="690" y="48" text-anchor="middle">Minikube</text>
+  <path class="line dashed" d="M70,56 V350"/>
+  <path class="line dashed" d="M220,56 V350"/>
+  <path class="line dashed" d="M380,56 V350"/>
+  <path class="line dashed" d="M540,56 V350"/>
+  <path class="line dashed" d="M690,56 V350"/>
+  <path class="arrow" d="M218,80 H74"/>
+  <text class="small" x="145" y="74" text-anchor="middle">1. checkout</text>
+  <path class="arrow" d="M222,115 H376"/>
+  <text class="small" x="300" y="109" text-anchor="middle">2. docker build</text>
+  <path class="arrow" d="M382,150 H536"/>
+  <text class="small" x="460" y="144" text-anchor="middle">3. push :latest</text>
+  <rect class="box-info" x="160" y="170" width="120" height="30" rx="8"/>
+  <text class="small" x="220" y="190" text-anchor="middle">4. get kubectl</text>
+  <path class="arrow" d="M222,230 H686"/>
+  <text class="small" x="455" y="224" text-anchor="middle">5. kubectl apply deployment.yaml, service.yaml</text>
+  <path class="arrow-accent" d="M688,265 H544"/>
+  <text class="small" x="615" y="259" text-anchor="middle">6. pull image</text>
+  <rect class="box-ok" x="625" y="285" width="130" height="34" rx="8"/>
+  <text class="small" x="690" y="307" text-anchor="middle">7. pod Running</text>
+</svg>
+<figcaption>Steps 1 to 5 are the four stages; 6 and 7 happen inside the cluster after the build is already green. <strong>A green build means
+"the manifests were accepted", not yet "the pod runs": check with <code>kubectl get pods</code>.</strong></figcaption>
+</figure>
+
+<pre data-file="deploy-check.sh (run on the VM)" data-lang="sh" data-tag="from DOCUMENTATION.md"><code># On the VM, after the pipeline is green
+kubectl get pods
+kubectl get svc
+
+# Make the app reachable from the internet while this command runs (Ctrl+C stops it)
+kubectl port-forward deployment/flask-deployment 5000:5000 --address 0.0.0.0
+# Then open http://&lt;VM_EXTERNAL_IP&gt;:5000</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>kubectl get pods</code></td><td>Lists pods. Expect one <code>flask-deployment-...</code> pod with STATUS Running (the video's was about 80 seconds old). One pod, because <code>replicas: 1</code>.</td></tr>
+<tr><td>3</td><td><code>kubectl get svc</code></td><td>Our addition: shows <code>flask-service</code> of type NodePort with <code>5000:30080/TCP</code>.</td></tr>
+<tr><td>6</td><td><code>kubectl port-forward deployment/flask-deployment 5000:5000 --address 0.0.0.0</code></td><td>Relays the VM's port 5000 to port 5000 of a pod of that Deployment. <code>--address 0.0.0.0</code> listens on all the VM's interfaces (the default is only 127.0.0.1), so the firewall-opened port 5000 reaches it from the internet. It runs until you press <kbd>Ctrl</kbd>+<kbd>C</kbd>.</td></tr>
+<tr><td>7</td><td>comment</td><td>Open <code>http://&lt;VM_EXTERNAL_IP&gt;:5000</code> in your browser.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Why port-forward: the NodePort 30080 is opened on the minikube container's IP 192.168.49.2, which is private to the VM; port-forward listens on the VM's port 5000, which the firewall lets through, and relays to the pod">
+  <text class="title" x="380" y="22" text-anchor="middle">Why the video uses port-forward instead of the NodePort</text>
+  <rect class="box-solid" x="10" y="95" width="120" height="50" rx="8"/>
+  <text class="on-solid" x="70" y="125" text-anchor="middle">Browser</text>
+  <rect class="zone" x="170" y="40" width="580" height="195" rx="8"/>
+  <text class="small" x="184" y="58">VM (external IP)</text>
+  <rect class="box-ok" x="200" y="80" width="170" height="50" rx="8"/>
+  <text x="285" y="102" text-anchor="middle">:5000 port-forward</text>
+  <text class="small" x="285" y="120" text-anchor="middle">0.0.0.0, while it runs</text>
+  <rect class="zone" x="420" y="70" width="310" height="150" rx="8"/>
+  <text class="small" x="434" y="88">minikube container 192.168.49.2</text>
+  <rect class="box-bad" x="440" y="100" width="130" height="44" rx="8"/>
+  <text x="505" y="127" text-anchor="middle">:30080 NodePort</text>
+  <rect class="box-ok" x="590" y="150" width="125" height="50" rx="8"/>
+  <text x="652" y="172" text-anchor="middle">pod</text>
+  <text class="small" x="652" y="190" text-anchor="middle">:5000 Flask</text>
+  <path class="arrow-ok" d="M132,112 H198"/>
+  <path class="arrow-ok" d="M372,112 C480,112 520,175 588,175"/>
+  <path class="arrow-bad" d="M132,135 C300,200 380,150 438,128"/>
+  <text class="small bad" x="300" y="200" text-anchor="middle">VM-IP:30080 does not reach 192.168.49.2</text>
+  <path class="line dashed" d="M572,122 C600,122 620,140 640,148"/>
+</svg>
+<figcaption>The NodePort exists, but on the Minikube node's private address inside the VM. <strong>port-forward bridges the gap, for testing
+only</strong>: it stops when the terminal closes and serves the app to anyone, with no login.</figcaption>
+</figure>
+
+<div class="callout ok"><strong>What you should see</strong> A green build with four green stages in the job page; in Console Output the
+<code>echo</code> lines from the library ("Checking out code from ...", "Building Docker image ...", "Installing kubectl...", "Deploying to
+Kubernetes...") and "Finished: SUCCESS"; a new image in your Docker Hub repo; one Running pod; the prediction form at
+<code>http://&lt;VM_EXTERNAL_IP&gt;:5000</code>. In the video the page first failed to load after he closed the port-forward window and loaded
+again once he restarted the command.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Pod in <code>ErrImagePull</code> / <code>ImagePullBackOff</code>: the image line in <code>deployment.yaml</code> does not match what was pushed, or the Docker Hub repo is private.</li>
+<li>Pod in <code>CrashLoopBackOff</code>: the app crashed at start; <code>kubectl logs deployment/flask-deployment</code> shows why (for example a missing <code>artifacts/models/model.pkl</code> if the artifacts were not committed).</li>
+<li>Browser times out on port 5000: the port-forward is not running, <code>--address 0.0.0.0</code> was left out, or the firewall rule does not include 5000.</li>
+<li>"permission denied" on <code>docker.sock</code> in the build log: Jenkins was started without <code>-u root</code>.</li>
+</ul></div>
+
+<h3>Lecture 86 · Triggering Builds Automatically on Every Push</h3>
+<div class="callout"><strong>Recorded for Project 5.</strong> The demo change is made in <code>app.py</code> of the YT SEO insights app (a Streamlit
+app) from the previous project. In this project, make the test change in <code>application.py</code>, in the template, or simply in the
+Jenkinsfile (for example an extra <code>echo</code>), as <code>DOCUMENTATION.md</code> suggests.</div>
+<p>Clicking Build Now after every push is the last manual step. A webhook removes it.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Webhook sequence: developer pushes to GitHub, GitHub sends a POST with JSON to Jenkins at /github-webhook/, Jenkins matches the repository to the job with the GitHub hook trigger enabled and starts a build">
+  <text class="title" x="380" y="22" text-anchor="middle">git push to running build, with nobody clicking</text>
+  <text class="label" x="90" y="50" text-anchor="middle">You (VS Code)</text>
+  <text class="label" x="380" y="50" text-anchor="middle">GitHub</text>
+  <text class="label" x="670" y="50" text-anchor="middle">Jenkins :8080</text>
+  <path class="line dashed" d="M90,58 V220"/>
+  <path class="line dashed" d="M380,58 V220"/>
+  <path class="line dashed" d="M670,58 V220"/>
+  <path class="arrow" d="M92,80 H376"/>
+  <text class="small" x="235" y="74" text-anchor="middle">1. git push origin main</text>
+  <path class="arrow-accent" d="M382,115 H666"/>
+  <text class="small" x="525" y="109" text-anchor="middle">2. POST /github-webhook/ (JSON)</text>
+  <path class="arrow" d="M668,145 H384"/>
+  <text class="small" x="525" y="139" text-anchor="middle">3. 200 OK (green tick in Recent Deliveries)</text>
+  <rect class="box-ok" x="575" y="165" width="190" height="40" rx="8"/>
+  <text class="small" x="670" y="183" text-anchor="middle">4. job with "GitHub hook trigger"</text>
+  <text class="small" x="670" y="198" text-anchor="middle">starts build #N</text>
+</svg>
+<figcaption>GitHub must be able to reach Jenkins from the internet on port 8080, so the firewall rule must allow GitHub's addresses too
+(a rule limited to your own IP blocks webhooks). <strong>Both halves are needed: the webhook in GitHub and the trigger in the job.</strong></figcaption>
+</figure>
+
+<ol class="steps">
+<li>GitHub, your <strong>project</strong> repo, <strong>Settings</strong>, <strong>Webhooks</strong>, <strong>Add webhook</strong> (confirm your password).</li>
+<li>Payload URL: <code>http://&lt;VM_EXTERNAL_IP&gt;:8080/github-webhook/</code>, with the trailing slash. Write <code>http://</code> once (the presenter's
+copy had it twice) and no stray characters (his first attempt failed because of extra backslashes).</li>
+<li>Content type: <code>application/json</code>. Secret: leave empty.</li>
+<li>SSL verification: <strong>Disable</strong>. This is only because this Jenkins speaks plain HTTP; GitHub warns that it is not recommended,
+and for a real setup you would put Jenkins behind HTTPS and keep verification on.</li>
+<li>Which events: <strong>Just the push event</strong>. Active: ticked. <strong>Add webhook</strong>. The first delivery shows red in
+<em>Recent Deliveries</em> until the Jenkins side exists.</li>
+<li>Jenkins, your job, <strong>Configure</strong>, section <strong>Triggers</strong> (older versions: Build Triggers): tick <strong>GitHub hook trigger for
+GITScm polling</strong>. <strong>Apply</strong>, <strong>Save</strong>.</li>
+<li>Make a small change, commit and push (below). Watch the job page: a new build starts by itself.</li>
+</ol>
+<pre data-file="webhook-test.sh (VS Code terminal, project repo)" data-lang="sh" data-tag="from DOCUMENTATION.md"><code># Make a small change (for example an echo in the Jenkinsfile), then push it
+git add .
+git commit -m "Test webhook trigger"
+git push origin main</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>git add .</code></td><td>Stages the small change.</td></tr>
+<tr><td>3</td><td><code>git commit -m "Test webhook trigger"</code></td><td>Records it. (The presenter first ran <code>git pull</code> because his local copy was behind GitHub; do the same if <code>push</code> is rejected.)</td></tr>
+<tr><td>4</td><td><code>git push origin main</code></td><td>The push that GitHub reports to Jenkins.</td></tr>
+</table></div>
+
+<div class="callout warn"><strong>Good to know: the second deployment does not update the app.</strong> The presenter aborted his automatic
+build (#9), so the video never shows what happens next. If you let it finish, Jenkins builds and pushes a new
+<code>...:latest</code> image, then <code>kubectl apply</code> sends the <em>same</em> <code>deployment.yaml</code> as before. Kubernetes sees no change
+in the Deployment, so it does not replace the pod, and the old pod keeps running the old image. The pull policy for <code>:latest</code> is
+Always, but a pull only happens when a pod is <em>created</em>. Three ways out: run <code>kubectl rollout restart deployment/flask-deployment</code>
+on the VM after each build; add a restart step to the library (below); or tag every image uniquely (for example with Jenkins'
+<code>BUILD_NUMBER</code>) and write that tag into the manifest.</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Before and after: without a restart, the new latest image is pushed but the running pod keeps the old image; with kubectl rollout restart, Kubernetes creates a new pod that pulls the new image">
+  <text class="title" x="190" y="24" text-anchor="middle">As in the video: apply only</text>
+  <text class="title" x="570" y="24" text-anchor="middle">Extension: apply + rollout restart</text>
+  <rect class="box" x="20" y="45" width="340" height="40" rx="8"/>
+  <text class="small" x="190" y="70" text-anchor="middle">build #2 pushes new :latest to Docker Hub</text>
+  <rect class="box" x="20" y="100" width="340" height="40" rx="8"/>
+  <text class="small" x="190" y="125" text-anchor="middle">kubectl apply: "deployment unchanged"</text>
+  <rect class="box-bad" x="20" y="155" width="340" height="50" rx="8"/>
+  <text x="190" y="177" text-anchor="middle">old pod, old image</text>
+  <text class="small" x="190" y="195" text-anchor="middle">your change is not live</text>
+  <rect class="box" x="400" y="45" width="340" height="40" rx="8"/>
+  <text class="small" x="570" y="70" text-anchor="middle">build #2 pushes new :latest to Docker Hub</text>
+  <rect class="box-info" x="400" y="100" width="340" height="40" rx="8"/>
+  <text class="small" x="570" y="125" text-anchor="middle">kubectl rollout restart deployment/flask-deployment</text>
+  <rect class="box-ok" x="400" y="155" width="340" height="50" rx="8"/>
+  <text x="570" y="177" text-anchor="middle">new pod pulls the new image</text>
+  <text class="small" x="570" y="195" text-anchor="middle">old pod removed when the new one is ready</text>
+  <path class="arrow" d="M190,87 V98"/>
+  <path class="arrow-bad" d="M190,142 V153"/>
+  <path class="arrow" d="M570,87 V98"/>
+  <path class="arrow-ok" d="M570,142 V153"/>
+</svg>
+<figcaption><code>latest</code> is only a label; Kubernetes compares manifests, not image contents. <strong>Something in the Deployment must
+change (a restart annotation or a new tag) for new pods to start.</strong></figcaption>
+</figure>
+<p>An optional library step for the restart (not in the video), in the shared-library style: add it to the library repo's <code>vars/</code>
+folder and push it.</p>
+<pre data-file="vars/k8sRestart.groovy" data-lang="text" data-tag="extension, not in the video"><code>def call(String kubeconfigCredId, String deploymentName) {
+    echo "Restarting ${deploymentName} so its pods pull the new :latest image..."
+    kubeconfig(credentialsId: kubeconfigCredId, serverUrl: "") {
+        sh """
+        kubectl rollout restart deployment/${deploymentName}
+        kubectl rollout status deployment/${deploymentName} --timeout=180s
+        """
+    }
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>def call(String kubeconfigCredId, String deploymentName) {</code></td><td>Same credential ID as <code>k8sDeploy</code>, plus the Deployment's name, so other projects can reuse it.</td></tr>
+<tr><td>3</td><td><code>kubeconfig(credentialsId: kubeconfigCredId, serverUrl: "") {</code></td><td>The same Kubernetes-plugin step as in <code>k8sDeploy</code>.</td></tr>
+<tr><td>5</td><td><code>kubectl rollout restart deployment/${deploymentName}</code></td><td>Adds a restart timestamp to the pod template, which counts as a change: Kubernetes starts new pods (pulling <code>:latest</code> again) and removes the old ones.</td></tr>
+<tr><td>6</td><td><code>kubectl rollout status deployment/${deploymentName} --timeout=180s</code></td><td>Waits until the new pod is ready, so a crash turns the stage red instead of passing silently.</td></tr>
+</table></div>
+<p>And the stage to add to the Jenkinsfile, after "Deploy to Kubernetes":</p>
+<pre data-file="Jenkinsfile (extra stage)" data-lang="text" data-tag="extension, not in the video"><code>        stage('Restart Deployment') {
+            steps {
+                k8sRestart('kubeconfig', 'flask-deployment')
+            }
+        }</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-5</td><td><code>stage('Restart Deployment') { steps { k8sRestart('kubeconfig', 'flask-deployment') } }</code></td><td>A fifth stage calling the new step with the existing credential ID and the Deployment name from <code>deployment.yaml</code>.</td></tr>
+</table></div>
+<div class="callout ok"><strong>What you should see</strong> In GitHub, Webhooks, Recent Deliveries: a green tick and response 200 for the push.
+In Jenkins: a new build that started without a click; its first line says it was "Started by GitHub push by ...".</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Missing trailing slash or a typo in the payload URL: red delivery with 404 or 302.</li>
+<li>Red delivery "failed to connect": port 8080 is not open to GitHub (firewall limited to your IP) or the VM is stopped (its external IP may also change after a stop unless you reserve it).</li>
+<li>Green delivery but no build: the job's "GitHub hook trigger for GITScm polling" box is not ticked, or the job points at a different repo URL.</li>
+</ul></div>
+
+<h3>Clean up when you are done</h3>
+<p>The VM bills against your credit every hour it runs, and the tokens remain valid until you revoke them. When you have finished:</p>
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Clean-up checklist: stop or delete the VM, delete the firewall rule, revoke the GitHub token, revoke the Docker Hub token, delete the Jenkins credentials, delete the webhook">
+  <text class="title" x="380" y="22" text-anchor="middle">Clean-up checklist</text>
+  <rect class="box-bad" x="20" y="45" width="230" height="74" rx="8"/>
+  <text x="135" y="72" text-anchor="middle">Stop or delete the VM</text>
+  <text class="small" x="135" y="92" text-anchor="middle">stopped: disk still billed</text>
+  <text class="small" x="135" y="108" text-anchor="middle">deleted: nothing billed</text>
+  <rect class="box-warn" x="265" y="45" width="230" height="74" rx="8"/>
+  <text x="380" y="72" text-anchor="middle">Delete the firewall rule</text>
+  <text class="small" x="380" y="92" text-anchor="middle">especially an all-ports,</text>
+  <text class="small" x="380" y="108" text-anchor="middle">0.0.0.0/0 rule</text>
+  <rect class="box-warn" x="510" y="45" width="230" height="74" rx="8"/>
+  <text x="625" y="72" text-anchor="middle">Revoke the GitHub token</text>
+  <text class="small" x="625" y="92" text-anchor="middle">Developer settings,</text>
+  <text class="small" x="625" y="108" text-anchor="middle">Tokens (classic)</text>
+  <rect class="box-warn" x="20" y="135" width="230" height="74" rx="8"/>
+  <text x="135" y="162" text-anchor="middle">Revoke the Docker Hub token</text>
+  <text class="small" x="135" y="182" text-anchor="middle">Account settings,</text>
+  <text class="small" x="135" y="198" text-anchor="middle">Personal access tokens</text>
+  <rect class="box" x="265" y="135" width="230" height="74" rx="8"/>
+  <text x="380" y="162" text-anchor="middle">Delete Jenkins credentials</text>
+  <text class="small" x="380" y="182" text-anchor="middle">if Jenkins keeps running:</text>
+  <text class="small" x="380" y="198" text-anchor="middle">the kubeconfig is a key</text>
+  <rect class="box" x="510" y="135" width="230" height="74" rx="8"/>
+  <text x="625" y="162" text-anchor="middle">Delete the webhook</text>
+  <text class="small" x="625" y="182" text-anchor="middle">otherwise every push</text>
+  <text class="small" x="625" y="198" text-anchor="middle">logs a failed delivery</text>
+</svg>
+<figcaption>Red: costs money. Orange: security. <strong>Deleting the VM also deletes Jenkins, Minikube and the kubeconfig in one go.</strong></figcaption>
+</figure>
+
+<h2>What you built</h2>
+<p>A complete CI/CD chain on one GCP VM. Docker Engine runs two containers side by side on the <code>minikube</code> network: a one-node
+Kubernetes cluster and Jenkins, which borrows the VM's Docker through the mounted socket. Jenkins holds three credentials by ID, knows
+your shared library by name, and runs a four-stage pipeline whose real work lives in the library repo. One push to GitHub now checks out the
+code, builds and pushes the image, installs kubectl and applies the manifests, and the app answers on port 5000 while the port-forward
+runs.</p>
+<div class="recap"><strong>Recap</strong><ul>
+<li>VM: e2-standard-4 (16 GB), Ubuntu 24.04 LTS x86/64, 150 GB; a firewall rule for ingress on 8080 and 5000 is what makes Jenkins and the app reachable (IP forwarding is not needed).</li>
+<li>Docker Engine from docs.docker.com, the docker group for sudo-less use, Minikube with the docker driver, kubectl via snap.</li>
+<li>Jenkins runs as a container with the host's <code>docker.sock</code> and <code>docker</code> binary mounted (socket mounting, not true Docker-in-Docker), as root, on the <code>minikube</code> network.</li>
+<li>Plugins Docker, Docker Pipeline and Kubernetes (for the <code>kubeconfig</code> step). Credentials <code>github-token</code>, <code>dockerhub-token</code>, <code>kubeconfig</code>; library <code>jenkins-shared</code>, version <code>main</code>; job from SCM on <code>*/main</code>.</li>
+<li>The kubeconfig must be self-contained (<code>-data</code> keys with base64, or <code>kubectl config view --flatten --minify</code>) and is a secret.</li>
+<li>Jenkinsfile: <code>@Library('jenkins-shared') _</code> plus one library call per stage; the image name in <code>deployment.yaml</code> must match <code>DOCKER_REPO</code>.</li>
+<li>Webhook: <code>http://&lt;VM_EXTERNAL_IP&gt;:8080/github-webhook/</code>, JSON, push event, plus "GitHub hook trigger for GITScm polling" in the job. Add a rollout restart, or unique tags, so later builds really update the pod.</li>
+<li>Use the smallest token scopes, never show passwords or tokens, and clean up the VM, firewall rule and tokens afterwards.</li>
+</ul></div>
+
+<nav class="pager">
+<a class="prev" href="21-p06-app-docker-k8s-library.html"><small>← Previous · Step 21</small>Project 6 · Flask app, Dockerfile, Kubernetes files and the shared library</a>
+<a class="next" href="23-p06-build.html"><small>Next · Step 23 →</small>Project 6 · Project Build: the ML app and its shared-library pipeline from an empty folder</a>
+</nav>
+</main>
+</body>
+</html>

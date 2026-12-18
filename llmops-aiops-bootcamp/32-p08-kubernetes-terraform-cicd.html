@@ -1,0 +1,2497 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>32 · Project 8 · Kubernetes manifests, Terraform and the GitHub Actions pipelines</title>
+<meta name="description" content="ConfigMaps, Secrets, the migration Job, Deployments, Services, Ingress, HPA, the Terraform for VPC, EKS, RDS and ElastiCache, and the reusable CI/CD workflow.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261218">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261218" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">LLMOps &amp; AIOps Bootcamp · Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 32/68</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 32 of 68 · Section 9 · lectures 127-134</div>
+  <h1>Project 8 · Kubernetes manifests, Terraform and the GitHub Actions pipelines</h1>
+  <p class="lead">ConfigMaps, Secrets, the migration Job, Deployments, Services, Ingress, HPA, the Terraform for VPC, EKS, RDS and ElastiCache, and the reusable CI/CD workflow.</p>
+  <span class="video-link extra">Udemy · 8 lectures · 1 h 53</span>
+</section>
+<p>The five services of the pull request reviewer now exist as Python code with a Dockerfile each. This part of Project 8 writes
+everything that runs them in the cloud, and nothing in it is application code: twelve
+<a class="term" href="glossary.html#yaml">YAML</a> files that tell <a class="term" href="glossary.html#kubernetes">Kubernetes</a> which
+containers to start and how to connect them, three <a class="term" href="glossary.html#terraform">Terraform</a> files that create the
+AWS network, the <a class="term" href="glossary.html#eks">EKS</a> cluster, the PostgreSQL database, Redis and the image registries, and
+seven <a class="term" href="glossary.html#github-actions">GitHub Actions</a> workflows that test, build, push and roll out each service
+on every push, plus a weekly evaluation run.</p>
+<p>The eight lectures are code walkthroughs: the presenter opens each file and explains it, and the actual deployment happens later
+(on the next page). This page embeds every file in full, explains each line, and adds what the video leaves out: which settings are
+decorative, which are missing, what each block costs, and where the files still contain the presenter's own account and region.</p>
+
+<div class="callout warn"><strong>What we could verify for this page, and how.</strong> All files come from the presenter's repository
+(<code>data-guru0/GitHub-PR-Code-AI-Reviewer</code>, commit <code>ec578db</code>, 5 May 2026). His AWS account number was replaced by the
+placeholder <code>123456789012</code> and the two filled-in secret values by placeholders; the line numbers are unchanged.
+<ul>
+<li><strong>Kubernetes manifests:</strong> checked with <code>kubeconform -strict</code> against the Kubernetes 1.32 schemas (the
+cluster version in <code>main.tf</code>): <strong>19 resources in 13 files, all valid</strong>; the two Claude variant files (<code>claude/infra/k8s/</code>) were checked
+the same way: 2 resources, valid.</li>
+<li><strong>Terraform:</strong> <code>terraform init -backend=false</code> and <code>terraform validate</code> with Terraform 1.17.3 in Docker:
+<strong>"Success! The configuration is valid."</strong> The constraints resolved to the AWS provider 5.100.0, the EKS module 20.37.2 and the
+VPC module 5.21.0. <code>terraform fmt -check</code> only reports alignment of <code>=</code> signs.</li>
+<li><strong>Workflows:</strong> <code>actionlint</code> 1.7.12: no errors; 21 informational shellcheck notes (SC2086, variables used without
+quotes in <code>service-ci.yml</code>).</li>
+<li><strong>Service code cross-checks:</strong> which environment variables each service really reads, and which hostnames it calls, were
+read from the code and confirmed by the local test suite of this project (36 tests, PostgreSQL 15 and Redis 7 in Docker).</li>
+</ul>
+<strong>Not verified:</strong> <code>terraform apply</code>, the EKS cluster, RDS, ElastiCache, the load balancers, image pushes and any real
+GitHub Actions run. Those need a paid AWS account, and this guide never creates cloud resources.</div>
+
+<h2>The concepts the instructor introduces</h2>
+<p>Three tools, three jobs. Terraform builds the <em>empty stage</em> on AWS (network, cluster, database, Redis, registries). GitHub Actions
+puts the <em>actors</em> on it (container images in <a class="term" href="glossary.html#ecr">ECR</a>, and the newest image into each
+running <a class="term" href="glossary.html#k8s-deployment">Deployment</a>). The Kubernetes manifests are the <em>script</em> that says
+how many copies of each actor run, what they may read, and who may talk to whom. In this project you apply the manifests by hand with
+<a class="term" href="glossary.html#kubectl">kubectl</a>; the pipelines only swap images.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Three tools: Terraform creates AWS resources, GitHub Actions builds images into ECR and updates deployments, kubectl applies the manifests into the EKS cluster">
+  <text class="title" x="380" y="22" text-anchor="middle">Who creates what in Project 8</text>
+  <rect class="box-info" x="20" y="45" width="210" height="70" rx="8"/>
+  <text class="title" x="125" y="72" text-anchor="middle">Terraform</text>
+  <text class="small" x="125" y="92" text-anchor="middle">infra/terraform/*.tf</text>
+  <text class="small" x="125" y="106" text-anchor="middle">run once from your laptop</text>
+  <rect class="box-info" x="275" y="45" width="210" height="70" rx="8"/>
+  <text class="title" x="380" y="72" text-anchor="middle">kubectl apply</text>
+  <text class="small" x="380" y="92" text-anchor="middle">infra/k8s/*.yaml</text>
+  <text class="small" x="380" y="106" text-anchor="middle">by hand, one file at a time</text>
+  <rect class="box-info" x="530" y="45" width="210" height="70" rx="8"/>
+  <text class="title" x="635" y="72" text-anchor="middle">GitHub Actions</text>
+  <text class="small" x="635" y="92" text-anchor="middle">.github/workflows/*.yml</text>
+  <text class="small" x="635" y="106" text-anchor="middle">on every push to main</text>
+  <rect class="zone" x="20" y="150" width="720" height="135" rx="8"/>
+  <text class="label" x="34" y="170">AWS account (us-east-1 in the course)</text>
+  <rect class="box" x="40" y="185" width="170" height="80" rx="8"/>
+  <text x="125" y="210" text-anchor="middle">VPC, EKS, RDS,</text>
+  <text x="125" y="228" text-anchor="middle">ElastiCache, S3</text>
+  <text class="small" x="125" y="250" text-anchor="middle">+ 6 ECR repositories</text>
+  <rect class="box-ok" x="275" y="185" width="210" height="80" rx="8"/>
+  <text x="380" y="210" text-anchor="middle">Pods, Services, Jobs,</text>
+  <text x="380" y="228" text-anchor="middle">Ingress, HPA</text>
+  <text class="small" x="380" y="250" text-anchor="middle">inside the EKS cluster</text>
+  <rect class="box" x="550" y="185" width="170" height="80" rx="8"/>
+  <text x="635" y="210" text-anchor="middle">Images in ECR</text>
+  <text class="small" x="635" y="230" text-anchor="middle">tags: commit SHA</text>
+  <text class="small" x="635" y="246" text-anchor="middle">and latest</text>
+  <path class="arrow" d="M125,117 V183"/>
+  <path class="arrow" d="M380,117 V183"/>
+  <path class="arrow" d="M635,117 V183"/>
+  <path class="arrow-accent" d="M548,215 H487"/>
+  <text class="small accent" x="517" y="207" text-anchor="middle">set image</text>
+</svg>
+<figcaption>Terraform makes the AWS resources, you apply the manifests once, and from then on the pipelines push a new image and point
+the matching Deployment at it. <strong>The pipelines never apply the YAML files; a change to a manifest needs another
+<code>kubectl apply</code>.</strong></figcaption>
+</figure>
+
+<details class="primer"><summary>New to Kubernetes objects? The six kinds used on this page</summary>
+<p>Every YAML document starts with <code>apiVersion</code> and <code>kind</code> (what sort of object it is), then <code>metadata.name</code>
+(its name) and a <code>spec</code> (what you want). Kubernetes keeps comparing what you asked for with what is running and fixes the
+difference. The kinds in this project:</p>
+<ul>
+<li><a class="term" href="glossary.html#configmap">ConfigMap</a>: plain settings (key/value), such as the Redis address.</li>
+<li><a class="term" href="glossary.html#k8s-secret">Secret</a>: sensitive settings (keys, passwords). Same idea, handled more carefully.</li>
+<li><a class="term" href="glossary.html#k8s-deployment">Deployment</a>: "keep N copies of this container running". Each copy is a
+<a class="term" href="glossary.html#pod">pod</a>; N is the number of <a class="term" href="glossary.html#replica">replicas</a>.</li>
+<li><a class="term" href="glossary.html#k8s-service">Service</a>: one stable name and address in front of a group of pods.</li>
+<li><a class="term" href="glossary.html#k8s-job">Job</a>: run a pod until it finishes, then stop (database migration, evaluation).</li>
+<li><a class="term" href="glossary.html#ingress">Ingress</a> and <a class="term" href="glossary.html#hpa">HorizontalPodAutoscaler</a>:
+HTTP entry from the internet, and automatic scaling of a Deployment.</li>
+</ul>
+<p>Pods find their Service by <a class="term" href="glossary.html#label">labels</a>: the Deployment stamps <code>app: gateway</code> on each
+pod, and the Service's <a class="term" href="glossary.html#label-selector">selector</a> picks every pod with that label.</p>
+</details>
+
+<details class="primer"><summary>New to Infrastructure as Code? Why write the cloud down as files</summary>
+<p><a class="term" href="glossary.html#iac">Infrastructure as Code</a> means describing servers, networks and databases in text files
+instead of clicking them together in a web console. Terraform reads <code>.tf</code> files written in
+<a class="term" href="glossary.html#hcl">HCL</a>, compares them with what exists (remembered in its
+<a class="term" href="glossary.html#terraform-state">state file</a>), and creates, changes or deletes resources until reality matches. The
+same files can rebuild everything in another account, and one command removes it all again. That matters here: this project costs
+money every hour it runs.</p>
+</details>
+
+<details class="primer"><summary>New to GitHub Actions? Workflows, jobs, steps and secrets</summary>
+<p>A <em>workflow</em> is a YAML file in <code>.github/workflows/</code>. Its <code>on:</code> block says when it runs (a push, a pull request,
+a timetable, a button). It has <em>jobs</em>, each running on a fresh virtual machine from GitHub (a <em>runner</em>, here
+<code>ubuntu-latest</code>), and each job has <em>steps</em>: either a shell command (<code>run:</code>) or a ready-made action
+(<code>uses:</code>). Jobs run in parallel unless one <code>needs:</code> another. Values you must not write in the file, such as the role to
+assume in AWS, are stored as <a class="term" href="glossary.html#github-secret">repository secrets</a> and read as
+<code>${{ secrets.NAME }}</code>.</p>
+</details>
+
+<h3>From 13 files to 19 objects</h3>
+<p>The <code>infra/k8s/</code> folder holds twelve manifests (and, in the repository, an empty stray file named <code>kubectl</code> that you
+can delete). Some files contain several objects separated by <code>---</code>, so the cluster ends up with 19 of them. This map shows them
+all, grouped by what they do.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 400" role="img" aria-label="Map of the Kubernetes objects: config and secret at the top, five Deployments with their Services, two worker Deployments without Services, two Jobs, the HPA attached to the orchestrator, and the Ingress plus the gateway-lb Service as the two public entries">
+  <text class="title" x="380" y="22" text-anchor="middle">The 19 objects in the cluster (12 manifests)</text>
+  <rect class="zone" x="20" y="38" width="720" height="350" rx="8"/>
+  <text class="label" x="34" y="58">EKS cluster, namespace default</text>
+  <rect class="box2" x="40" y="70" width="200" height="40" rx="8"/>
+  <text x="140" y="95" text-anchor="middle">ConfigMap app-config</text>
+  <rect class="box-warn" x="260" y="70" width="200" height="40" rx="8"/>
+  <text x="360" y="95" text-anchor="middle">Secret app-secrets</text>
+  <rect class="box-info" x="480" y="70" width="240" height="40" rx="8"/>
+  <text x="600" y="88" text-anchor="middle">Ingress gateway-ingress</text>
+  <text class="small" x="600" y="103" text-anchor="middle">+ Service gateway-lb (LoadBalancer)</text>
+  <text class="label" x="40" y="138">Deployment + ClusterIP Service (2 replicas each)</text>
+  <rect class="box-ok" x="40" y="148" width="128" height="46" rx="8"/>
+  <text x="104" y="168" text-anchor="middle">gateway</text>
+  <text class="small" x="104" y="184" text-anchor="middle">:8000</text>
+  <rect class="box-ok" x="178" y="148" width="128" height="46" rx="8"/>
+  <text x="242" y="168" text-anchor="middle">webhook</text>
+  <text class="small" x="242" y="184" text-anchor="middle">:8001</text>
+  <rect class="box-ok" x="316" y="148" width="128" height="46" rx="8"/>
+  <text x="380" y="168" text-anchor="middle">orchestrator</text>
+  <text class="small" x="380" y="184" text-anchor="middle">:8002</text>
+  <rect class="box-ok" x="454" y="148" width="128" height="46" rx="8"/>
+  <text x="518" y="168" text-anchor="middle">reviewer</text>
+  <text class="small" x="518" y="184" text-anchor="middle">:8003</text>
+  <rect class="box-ok" x="592" y="148" width="128" height="46" rx="8"/>
+  <text x="656" y="168" text-anchor="middle">learner</text>
+  <text class="small" x="656" y="184" text-anchor="middle">:8004</text>
+  <text class="label" x="40" y="226">Celery workers (Deployment only, no Service)</text>
+  <rect class="box" x="40" y="236" width="200" height="46" rx="8"/>
+  <text x="140" y="256" text-anchor="middle">webhook-worker</text>
+  <text class="small" x="140" y="272" text-anchor="middle">2 replicas, queue webhook</text>
+  <rect class="box" x="260" y="236" width="200" height="46" rx="8"/>
+  <text x="360" y="256" text-anchor="middle">learner-worker</text>
+  <text class="small" x="360" y="272" text-anchor="middle">1 replica, queue learning</text>
+  <rect class="box-info" x="480" y="236" width="240" height="46" rx="8"/>
+  <text x="600" y="256" text-anchor="middle">HPA orchestrator-hpa</text>
+  <text class="small" x="600" y="272" text-anchor="middle">2 to 6 orchestrator pods at 70% CPU</text>
+  <path class="arrow" d="M440,196 L560,234"/>
+  <text class="label" x="40" y="314">Jobs (run once, then stop)</text>
+  <rect class="box2" x="40" y="324" width="200" height="46" rx="8"/>
+  <text x="140" y="344" text-anchor="middle">Job db-migrate</text>
+  <text class="small" x="140" y="360" text-anchor="middle">alembic upgrade head</text>
+  <rect class="box2" x="260" y="324" width="200" height="46" rx="8"/>
+  <text x="360" y="344" text-anchor="middle">Job evaluate</text>
+  <text class="small" x="360" y="360" text-anchor="middle">RAGAS, started by evaluate.yml</text>
+  <text class="small" x="600" y="340" text-anchor="middle">config 2 + services 10 + gateway-lb 1</text>
+  <text class="small" x="600" y="356" text-anchor="middle">+ Ingress 1 + workers 2 + HPA 1 + Jobs 2 = 19</text>
+</svg>
+<figcaption>Green: the five HTTP services, each a Deployment plus a ClusterIP Service (10 objects). <strong>Only the gateway is
+reachable from outside, and it is exposed twice: by the Ingress and by the extra <code>gateway-lb</code> Service.</strong></figcaption>
+</figure>
+
+<h3>How a setting reaches a container</h3>
+<p>The services read their settings from environment variables (through <code>pydantic-settings</code> in Python). Kubernetes fills those
+variables from the ConfigMap and the Secret. This project uses the shortest form,
+<a class="term" href="glossary.html#envfrom">envFrom</a>, which copies <em>every</em> key of both objects into <em>every</em> container that
+lists them. It is convenient and it is also the reason every pod can read every key.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="The ConfigMap with six keys and the Secret with seven keys both flow through envFrom into all seven Deployments, so the gateway also receives the OpenAI key and the database URL">
+  <text class="title" x="380" y="22" text-anchor="middle">envFrom: all keys into all pods</text>
+  <rect class="box2" x="20" y="45" width="230" height="90" rx="8"/>
+  <text class="title" x="135" y="68" text-anchor="middle">app-config (6 keys)</text>
+  <text class="small mono" x="135" y="88" text-anchor="middle">LANGFUSE_HOST, REDIS_URL</text>
+  <text class="small mono" x="135" y="104" text-anchor="middle">4 x *_SERVICE_URL</text>
+  <text class="small" x="135" y="122" text-anchor="middle">(the 4 URLs are never read)</text>
+  <rect class="box-warn" x="20" y="155" width="230" height="100" rx="8"/>
+  <text class="title" x="135" y="178" text-anchor="middle">app-secrets (7 keys)</text>
+  <text class="small mono" x="135" y="198" text-anchor="middle">GITHUB_WEBHOOK_SECRET</text>
+  <text class="small mono" x="135" y="214" text-anchor="middle">GITHUB_APP_ID, ..._PRIVATE_KEY</text>
+  <text class="small mono" x="135" y="230" text-anchor="middle">OPENAI_API_KEY, LANGFUSE_* x2</text>
+  <text class="small mono" x="135" y="246" text-anchor="middle">DATABASE_URL</text>
+  <path class="arrow" d="M252,90 L390,140"/>
+  <path class="arrow" d="M252,205 L390,160"/>
+  <rect class="box-info" x="392" y="125" width="96" height="50" rx="8"/>
+  <text x="440" y="155" text-anchor="middle">envFrom</text>
+  <path class="arrow" d="M490,150 H520"/>
+  <rect class="box" x="522" y="45" width="218" height="210" rx="8"/>
+  <text class="small" x="631" y="66" text-anchor="middle">each Deployment gets all 13 vars</text>
+  <text x="631" y="92" text-anchor="middle">gateway</text>
+  <text class="small bad" x="631" y="108" text-anchor="middle">needs 1, gets OpenAI key too</text>
+  <text x="631" y="132" text-anchor="middle">webhook, webhook-worker</text>
+  <text x="631" y="156" text-anchor="middle">orchestrator</text>
+  <text class="small ok" x="631" y="172" text-anchor="middle">the one that needs the LLM key</text>
+  <text x="631" y="196" text-anchor="middle">reviewer</text>
+  <text x="631" y="220" text-anchor="middle">learner, learner-worker</text>
+  <text class="small" x="631" y="242" text-anchor="middle">(Jobs use secretKeyRef instead)</text>
+</svg>
+<figcaption>Every Deployment lists the same two <code>envFrom</code> sources. <strong>A bug or leak in the smallest service (the gateway)
+would expose the OpenAI key and the database password too.</strong> The two Jobs show the stricter alternative: they pick single keys
+with <code>secretKeyRef</code>.</figcaption>
+</figure>
+
+<details class="primer"><summary>New to probes? How Kubernetes knows a container is healthy</summary>
+<p>A container can be running and still be useless (stuck, or still starting). Kubernetes asks it regularly. A
+<a class="term" href="glossary.html#liveness-probe">liveness probe</a> answers "is it alive?"; if it fails several times in a row, the
+container is restarted. A <a class="term" href="glossary.html#readiness-probe">readiness probe</a> answers "may it receive requests?";
+while it fails, the pod stays up but its Service sends it no traffic. Both can be an HTTP request (here <code>GET /health</code>, the
+<a class="term" href="glossary.html#health-endpoint">health endpoint</a> each service has) or a command run inside the container (the
+Celery workers).</p>
+</details>
+
+<h2>What you will do</h2>
+<ul>
+<li>Write the ConfigMap, the Secret and the database migration Job (lecture 127).</li>
+<li>Write the gateway and webhook Deployments and Services, and the Ingress that creates the AWS load balancer (128).</li>
+<li>Write the webhook worker and the orchestrator, reviewer and learner manifests, and replace the account number and region in every image
+line (129).</li>
+<li>Write the learner worker, the evaluation Job and the autoscaler, and learn the three kinds of autoscaling (130).</li>
+<li>Learn what Infrastructure as Code is and the four Terraform commands (131).</li>
+<li>Write <code>variables.tf</code> and <code>outputs.tf</code> (132) and walk through the 339-line <code>main.tf</code> (133).</li>
+<li>Write one reusable CI/CD workflow, five small callers and the weekly evaluation workflow (134).</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 140" role="img" aria-label="Timeline of lectures 127 to 134: four Kubernetes lectures, three Terraform lectures, one GitHub Actions lecture">
+  <text class="title" x="380" y="22" text-anchor="middle">Eight lectures, three tools</text>
+  <path class="line" d="M40,70 H720"/>
+  <circle class="dot-info" cx="70" cy="70" r="7"/>
+  <circle class="dot-info" cx="155" cy="70" r="7"/>
+  <circle class="dot-info" cx="240" cy="70" r="7"/>
+  <circle class="dot-info" cx="325" cy="70" r="7"/>
+  <circle class="dot-ok" cx="420" cy="70" r="7"/>
+  <circle class="dot-ok" cx="505" cy="70" r="7"/>
+  <circle class="dot-ok" cx="590" cy="70" r="7"/>
+  <circle class="dot-warn" cx="690" cy="70" r="7"/>
+  <text class="label" x="70" y="52" text-anchor="middle">127</text>
+  <text class="label" x="155" y="52" text-anchor="middle">128</text>
+  <text class="label" x="240" y="52" text-anchor="middle">129</text>
+  <text class="label" x="325" y="52" text-anchor="middle">130</text>
+  <text class="label" x="420" y="52" text-anchor="middle">131</text>
+  <text class="label" x="505" y="52" text-anchor="middle">132</text>
+  <text class="label" x="590" y="52" text-anchor="middle">133</text>
+  <text class="label" x="690" y="52" text-anchor="middle">134</text>
+  <text class="small" x="70" y="96" text-anchor="middle">config</text>
+  <text class="small" x="155" y="96" text-anchor="middle">entry</text>
+  <text class="small" x="240" y="96" text-anchor="middle">services</text>
+  <text class="small" x="325" y="96" text-anchor="middle">scale</text>
+  <text class="small" x="420" y="96" text-anchor="middle">IaC</text>
+  <text class="small" x="505" y="96" text-anchor="middle">vars</text>
+  <text class="small" x="590" y="96" text-anchor="middle">main.tf</text>
+  <text class="small" x="690" y="96" text-anchor="middle">CI/CD</text>
+  <text class="small" x="197" y="124" text-anchor="middle">Kubernetes (infra/k8s, 45 min)</text>
+  <text class="small" x="505" y="124" text-anchor="middle">Terraform (infra/terraform, 48 min)</text>
+  <text class="small" x="690" y="124" text-anchor="middle">Actions (20 min)</text>
+</svg>
+<figcaption>About 1 h 53 of video. <strong>No command is run against AWS in these lectures; they prepare the files for the next
+page.</strong></figcaption>
+</figure>
+
+<h2>Lesson by lesson</h2>
+
+<h3>Lecture 127 · Kubernetes ConfigMaps Secrets and Migration Jobs</h3>
+<p>The presenter splits the infrastructure work in two: Kubernetes first, Terraform after. He creates the folder <code>infra/k8s/</code>
+("k8s" is the usual short form of Kubernetes: K, eight letters, s) and plans to cover the manifests three per video. This lecture: the
+settings (ConfigMap), the secrets (Secret) and the one-off database migration (Job).</p>
+
+<h4>configmap.yaml: the non-secret settings</h4>
+<pre data-file="infra/k8s/configmap.yaml" data-lang="yaml" data-tag="complete file · repo ec578db"><code>apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+data:
+  LANGFUSE_HOST: "https://us.cloud.langfuse.com"
+  REDIS_URL: "redis://&lt;your-redis-endpoint&gt;:6379/0"
+  WEBHOOK_SERVICE_URL: "http://webhook:8001"
+  ORCHESTRATOR_SERVICE_URL: "http://orchestrator:8002"
+  REVIEWER_SERVICE_URL: "http://reviewer:8003"
+  LEARNER_SERVICE_URL: "http://learner:8004"</code></pre>
+<h4>Line by line</h4>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-2</td><td><code>apiVersion: v1</code>, <code>kind: ConfigMap</code></td><td>A ConfigMap belongs to the core API group, version <code>v1</code>. It stores plain key/value text.</td></tr>
+<tr><td>3-4</td><td><code>metadata: name: app-config</code></td><td>The name the Deployments use in <code>configMapRef</code>. It must match exactly.</td></tr>
+<tr><td>5</td><td><code>data:</code></td><td>The keys below become environment variables in every container that loads the ConfigMap with <code>envFrom</code>.</td></tr>
+<tr><td>6</td><td><code>LANGFUSE_HOST</code></td><td>The <a class="term" href="glossary.html#langfuse">Langfuse</a> server that receives the LLM traces. It depends on the region you picked when you signed up: <code>https://us.cloud.langfuse.com</code> for the US region (the presenter's choice), <code>https://cloud.langfuse.com</code> for the EU region.</td></tr>
+<tr><td>7</td><td><code>REDIS_URL</code></td><td>The <a class="term" href="glossary.html#redis">Redis</a> address used by <a class="term" href="glossary.html#celery">Celery</a> as its broker. Its host comes from the Terraform output <code>redis_endpoint</code> (ElastiCache) during deployment; <code>/0</code> is database number 0.</td></tr>
+<tr><td>8-11</td><td><code>WEBHOOK_SERVICE_URL</code> ... <code>LEARNER_SERVICE_URL</code></td><td>The internal addresses of four services, built from their Service names and ports. See the callout: no code reads them.</td></tr>
+</table></div>
+
+<div class="callout"><strong>Video vs code: the four <code>*_SERVICE_URL</code> entries are decorative.</strong> The presenter says the services
+need these addresses to talk to each other. The code never reads them: the gateway posts to <code>http://webhook:8001/events</code>, the
+webhook worker to <code>http://orchestrator:8002/analyze</code> and <code>http://learner:8004/learn</code>, the orchestrator to
+<code>http://reviewer:8003/post-review</code>, all written directly in the Python files. It still works because the Kubernetes Services are
+named exactly <code>webhook</code>, <code>orchestrator</code>, <code>reviewer</code> and <code>learner</code>, and cluster DNS resolves those
+names. Changing a URL in the ConfigMap therefore changes nothing; renaming a Service breaks the chain.</div>
+
+<h4>secret.yaml: the keys and passwords</h4>
+<pre data-file="infra/k8s/secret.yaml" data-lang="yaml" data-tag="complete file · two values replaced by placeholders"><code>apiVersion: v1
+kind: Secret
+metadata:
+  name: app-secrets
+type: Opaque
+stringData:
+  GITHUB_WEBHOOK_SECRET: "&lt;your-webhook-secret&gt;"
+  GITHUB_APP_ID: ""
+  GITHUB_APP_PRIVATE_KEY: 
+  OPENAI_API_KEY: ""
+  LANGFUSE_PUBLIC_KEY: ""
+  LANGFUSE_SECRET_KEY: ""
+  DATABASE_URL: "postgresql+asyncpg://dbadmin:&lt;your-db-password&gt;@&lt;your-rds-endpoint&gt;/codereviewer"</code></pre>
+<h4>Line by line</h4>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>kind: Secret</code></td><td>Like a ConfigMap, but Kubernetes treats it as sensitive (not shown by default, can be encrypted at rest, can be limited with <a class="term" href="glossary.html#rbac">RBAC</a>).</td></tr>
+<tr><td>4</td><td><code>name: app-secrets</code></td><td>Referenced by every Deployment (<code>secretRef</code>) and by both Jobs (<code>secretKeyRef</code>).</td></tr>
+<tr><td>5</td><td><code>type: Opaque</code></td><td>"Arbitrary user data", the general-purpose kind of Secret.</td></tr>
+<tr><td>6</td><td><code>stringData:</code></td><td>Lets you write the values as plain text; Kubernetes stores them Base64-encoded under <code>data</code>. With <code>data:</code> you would have to encode them yourself. Base64 is an encoding, not encryption.</td></tr>
+<tr><td>7</td><td><code>GITHUB_WEBHOOK_SECRET</code></td><td>The shared secret for the <a class="term" href="glossary.html#hmac">HMAC</a> check in the gateway; the same string goes into the GitHub App settings.</td></tr>
+<tr><td>8-9</td><td><code>GITHUB_APP_ID</code>, <code>GITHUB_APP_PRIVATE_KEY</code></td><td>The <a class="term" href="glossary.html#github-app">GitHub App</a>'s number and its <a class="term" href="glossary.html#private-key-pem">private key</a>. The orchestrator and the reviewer use them to sign a <a class="term" href="glossary.html#jwt">JWT</a> and get an installation token. Line 9 has no value at all yet; a multi-line PEM key is pasted later as a YAML block (<code>|</code> followed by the indented key lines).</td></tr>
+<tr><td>10</td><td><code>OPENAI_API_KEY</code></td><td>Used by the orchestrator's four agents and by the evaluation Job.</td></tr>
+<tr><td>11-12</td><td><code>LANGFUSE_PUBLIC_KEY</code>, <code>LANGFUSE_SECRET_KEY</code></td><td>The key pair of a Langfuse project, for tracing.</td></tr>
+<tr><td>13</td><td><code>DATABASE_URL</code></td><td>The full connection string: driver <code>postgresql+asyncpg</code>, user <code>dbadmin</code> (fixed in <code>main.tf</code>), your RDS password, the RDS endpoint from the Terraform output, database <code>codereviewer</code>.</td></tr>
+</table></div>
+
+<div class="callout warn"><strong>Good to know: a secrets file does not belong in Git.</strong> The presenter keeps <code>secret.yaml</code>
+in his (private) repository so students can copy it, and says so. Once you put real values in it, add <code>infra/k8s/secret.yaml</code> to
+<code>.gitignore</code>: the repository's <code>.gitignore</code> covers <code>.env</code>, <code>*.pem</code> and <code>*.tfstate</code>, but not
+this file. You apply it from your own machine with <code>kubectl apply -f</code>; GitHub never needs it. He mentions a secrets manager as the
+more secure option (AWS Secrets Manager, or HashiCorp Vault) without using one. In the downloaded repository two values were already filled in;
+this guide shows placeholders.</div>
+
+<div class="callout" data-prov="claude"><strong>Claude + Gemini version.</strong> If you use the Claude variant of the orchestrator and the
+evaluation (no OpenAI account), the Secret carries <code>ANTHROPIC_API_KEY</code> instead of <code>OPENAI_API_KEY</code>; everything else is
+identical. The file below is the one to apply in that case. Model used by the variant: <code>claude-haiku-5-5</code>.</div>
+<pre data-file="claude/infra/k8s/secret.yaml" data-lang="yaml" data-tag="Claude + Gemini · no OpenAI key"><code>apiVersion: v1
+kind: Secret
+metadata:
+  name: app-secrets
+type: Opaque
+stringData:
+  GITHUB_WEBHOOK_SECRET: "&lt;your-webhook-secret&gt;"
+  GITHUB_APP_ID: ""
+  GITHUB_APP_PRIVATE_KEY: 
+  ANTHROPIC_API_KEY: ""
+  LANGFUSE_PUBLIC_KEY: ""
+  LANGFUSE_SECRET_KEY: ""
+  DATABASE_URL: "postgresql+asyncpg://dbadmin:&lt;your-db-password&gt;@&lt;your-rds-endpoint&gt;/codereviewer"</code></pre>
+
+<h4>migration-job.yaml: create the tables once</h4>
+<p>The tables (<code>pull_requests</code>, <code>findings</code>, <code>patterns</code>) are created by the
+<a class="term" href="glossary.html#alembic">Alembic</a> migration written earlier in the project. Something must run
+<code>alembic upgrade head</code> against RDS, which is not reachable from your laptop (it has no public address). The answer is a
+<a class="term" href="glossary.html#k8s-job">Job</a> inside the cluster, which sits in the same network as the database.</p>
+<pre data-file="infra/k8s/migration-job.yaml" data-lang="yaml" data-tag="complete file · account number replaced"><code>apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-migrate
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/webhook:latest
+          workingDir: /db
+          command: ["alembic", "-c", "/db/alembic.ini", "upgrade", "head"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: DATABASE_URL</code></pre>
+<h4>Line by line</h4>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-4</td><td><code>batch/v1</code>, <code>Job</code>, <code>db-migrate</code></td><td>A Job runs pods until one finishes successfully. The name is <code>db-migrate</code> (with a hyphen).</td></tr>
+<tr><td>6</td><td><code>backoffLimit: 3</code></td><td>If the pod fails, Kubernetes starts a new one, at most 3 more times, waiting longer each time. After that the Job is marked Failed.</td></tr>
+<tr><td>7-9</td><td><code>template</code> ... <code>restartPolicy: Never</code></td><td>The pod template. <code>Never</code> means a failed container is not restarted in place; the Job creates a fresh pod instead. A Job must use <code>Never</code> or <code>OnFailure</code>.</td></tr>
+<tr><td>11-12</td><td><code>name: migrate</code>, <code>image: ...webhook:latest</code></td><td>Uses the <strong>webhook</strong> service's image from ECR. That image contains the Alembic files because <code>services/webhook/Dockerfile</code> has the line <code>COPY db/ /db/</code>, and Alembic is in the webhook's requirements.</td></tr>
+<tr><td>13</td><td><code>workingDir: /db</code></td><td>The container starts in <code>/db</code>, where <code>alembic.ini</code> and <code>migrations/</code> were copied.</td></tr>
+<tr><td>14</td><td><code>command: ["alembic", "-c", "/db/alembic.ini", "upgrade", "head"]</code></td><td>Replaces the image's normal start command (uvicorn) with the migration: read the config file, apply every revision up to the newest (<code>head</code>), then exit.</td></tr>
+<tr><td>15-20</td><td><code>env</code> ... <code>secretKeyRef</code></td><td>Sets only one variable, <code>DATABASE_URL</code>, taken from the key of the same name in <code>app-secrets</code>. The migration's <code>env.py</code> reads it.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 210" role="img" aria-label="Life of the db-migrate Job: pod created from the webhook image, runs alembic upgrade head against RDS, exits 0 and the Job is Complete; on failure a new pod is created up to three more times">
+  <text class="title" x="380" y="22" text-anchor="middle">The db-migrate Job, start to finish</text>
+  <rect class="box" x="20" y="50" width="150" height="56" rx="8"/>
+  <text x="95" y="74" text-anchor="middle">kubectl apply</text>
+  <text class="small" x="95" y="92" text-anchor="middle">migration-job.yaml</text>
+  <rect class="box-info" x="200" y="50" width="160" height="56" rx="8"/>
+  <text x="280" y="74" text-anchor="middle">pod starts</text>
+  <text class="small" x="280" y="92" text-anchor="middle">image webhook:latest</text>
+  <rect class="box-info" x="390" y="50" width="170" height="56" rx="8"/>
+  <text x="475" y="74" text-anchor="middle">alembic upgrade head</text>
+  <text class="small" x="475" y="92" text-anchor="middle">tables created in RDS</text>
+  <rect class="box-ok" x="590" y="50" width="150" height="56" rx="8"/>
+  <text x="665" y="74" text-anchor="middle">exit 0</text>
+  <text class="small" x="665" y="92" text-anchor="middle">Job: Complete</text>
+  <path class="arrow" d="M172,78 H198"/>
+  <path class="arrow" d="M362,78 H388"/>
+  <path class="arrow-ok" d="M562,78 H588"/>
+  <path class="arrow-bad" d="M475,108 V150 H300"/>
+  <rect class="box-bad" x="130" y="130" width="168" height="56" rx="8"/>
+  <text x="214" y="154" text-anchor="middle">exit non-zero</text>
+  <text class="small" x="214" y="172" text-anchor="middle">new pod, up to 3 retries</text>
+  <path class="arrow-bad" d="M214,128 L262,108"/>
+  <text class="small" x="540" y="150">Run it again later? Delete the old</text>
+  <text class="small" x="540" y="166">Job first: a finished Job is not</text>
+  <text class="small" x="540" y="182">re-run by a second apply.</text>
+</svg>
+<figcaption>A Job is "run once". <strong>Alembic only applies revisions that are missing, so running the Job again is safe; but you must
+delete the completed Job before applying it again.</strong></figcaption>
+</figure>
+
+<div class="callout"><strong>Good to know: why the webhook image?</strong> The presenter does not explain the choice. Any image that contains
+Python, Alembic, asyncpg and the <code>db/</code> folder would do, and only the webhook's Dockerfile copies <code>db/</code>. The webhook
+pipeline pushes a fresh <code>latest</code> tag on every build, so the Job always gets the current migrations. It also means the webhook pipeline
+must have run at least once before you can migrate the database.</div>
+
+<div class="callout ok"><strong>What you should see</strong> (after the deployment on the next page) <code>kubectl get jobs</code> lists
+<code>db-migrate</code> with completions <code>1/1</code>, and <code>kubectl logs job/db-migrate</code> ends with Alembic's
+<code>Running upgrade  -&gt; 0001, initial</code> line. In this guide's local test, the same migration produced four tables (the three above plus
+<code>alembic_version</code>) in PostgreSQL 15.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Applying the Job before the webhook image exists in ECR: the pod stays in <code>ImagePullBackOff</code>.</li>
+<li>Applying it before filling <code>DATABASE_URL</code>: the key exists (so the pod starts) but the connection fails, and after 3 retries the Job is Failed.</li>
+<li>A password with <code>@</code>, <code>:</code> or <code>/</code> inside <code>DATABASE_URL</code>: it must be URL-encoded (for example <code>@</code> as <code>%40</code>), or the URL is parsed wrongly.</li>
+<li>Leaving the presenter's account number in the image line (see lecture 129).</li>
+</ul></div>
+
+<h3>Lecture 128 · Kubernetes Ingress Gateway and Webhook Services</h3>
+<p>Now the first two services. The gateway is the only door from the internet; the webhook service sits behind it. The presenter explains a
+<a class="term" href="glossary.html#k8s-deployment">Deployment</a>, the three <a class="term" href="glossary.html#k8s-service">Service</a>
+types and the two probes, then shows the Ingress without going through it line by line. This page does go through it.</p>
+
+<h4>gateway.yaml: one Deployment and two Services</h4>
+<pre data-file="infra/k8s/gateway.yaml" data-lang="yaml" data-tag="complete file · account number replaced"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gateway
+  template:
+    metadata:
+      labels:
+        app: gateway
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: gateway
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/gateway:latest
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: app-config
+            - secretRef:
+                name: app-secrets
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+spec:
+  selector:
+    app: gateway
+  ports:
+    - port: 8000
+      targetPort: 8000
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway-lb
+spec:
+  selector:
+    app: gateway
+  ports:
+    - port: 80
+      targetPort: 8000
+  type: LoadBalancer</code></pre>
+<h4>Line by line</h4>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-4</td><td><code>apps/v1</code>, <code>Deployment</code>, <code>gateway</code></td><td>A Deployment keeps a set of identical pods running and replaces them one by one when the image changes (a rolling update). Its name is what the pipeline targets with <code>kubectl set image deployment/gateway</code>.</td></tr>
+<tr><td>6</td><td><code>replicas: 2</code></td><td>Two pods: if one crashes or is being replaced, the other keeps answering, and the load is shared.</td></tr>
+<tr><td>7-9</td><td><code>selector: matchLabels: app: gateway</code></td><td>Which pods this Deployment owns: those labelled <code>app: gateway</code>. It must match the template labels on line 13.</td></tr>
+<tr><td>10-13</td><td><code>template</code> ... <code>labels</code></td><td>The blueprint for each pod, starting with its label.</td></tr>
+<tr><td>14-17</td><td><code>prometheus.io/scrape</code>, <code>port</code>, <code>path</code></td><td>Annotations (notes for other programs). The Prometheus Helm chart installed later has a scrape job that looks for pods with <code>scrape: "true"</code> and reads <code>/metrics</code> on the given port. The <code>app</code> label then appears in the Grafana panels.</td></tr>
+<tr><td>20-21</td><td><code>name: gateway</code>, <code>image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/gateway:latest</code></td><td>The container name (the pipeline's <code>set image</code> uses it) and the <a class="term" href="glossary.html#image-uri">image URI</a>: account, region, repository, tag. Replace the account and, if needed, the region.</td></tr>
+<tr><td>22-23</td><td><code>containerPort: 8000</code></td><td>The port uvicorn listens on, as in the gateway's Dockerfile. Mostly informative; the Service's <code>targetPort</code> is what counts.</td></tr>
+<tr><td>24-28</td><td><code>envFrom</code>: <code>configMapRef</code>, <code>secretRef</code></td><td>Every key of <code>app-config</code> and <code>app-secrets</code> becomes an environment variable. The gateway only needs <code>GITHUB_WEBHOOK_SECRET</code>.</td></tr>
+<tr><td>29-35</td><td><code>resources</code>: requests 200m / 256Mi, limits 500m / 512Mi</td><td><a class="term" href="glossary.html#requests-limits">Requests</a> are what the scheduler reserves on a node (0.2 CPU, 256 MiB); limits are the ceiling (0.5 CPU; above 512 MiB the container is killed). The HPA's 70% is measured against the request.</td></tr>
+<tr><td>36-41</td><td><code>livenessProbe</code>: <code>GET /health</code>, delay 10 s, every 30 s</td><td>After 10 s, Kubernetes calls <code>/health</code> every 30 s. Three failures in a row (the default threshold) restart the container.</td></tr>
+<tr><td>42-47</td><td><code>readinessProbe</code>: delay 5 s, every 10 s</td><td>Decides whether the pod receives traffic. Checked more often so a new pod joins quickly.</td></tr>
+<tr><td>48</td><td><code>---</code></td><td>Starts a second YAML document in the same file.</td></tr>
+<tr><td>49-59</td><td>Service <code>gateway</code>, <code>type: ClusterIP</code>, 8000 to 8000</td><td>An internal address and DNS name (<code>gateway</code>) inside the cluster. The Ingress forwards to it.</td></tr>
+<tr><td>61-71</td><td>Service <code>gateway-lb</code>, <code>type: LoadBalancer</code>, 80 to 8000</td><td>Asks AWS for a public load balancer that listens on port 80 and forwards to port 8000 of the gateway pods. This creates a second public entry (see the callout after the Ingress).</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Comparison of liveness and readiness probes: a failing liveness probe restarts the container, a failing readiness probe removes the pod from the Service but keeps it running">
+  <text class="title" x="380" y="22" text-anchor="middle">Two questions, two reactions</text>
+  <rect class="box" x="20" y="40" width="350" height="175" rx="8"/>
+  <text class="title" x="195" y="64" text-anchor="middle">livenessProbe: "are you alive?"</text>
+  <text class="small mono" x="195" y="86" text-anchor="middle">GET /health :8000, first after 10 s, every 30 s</text>
+  <rect class="box-ok" x="40" y="100" width="140" height="36" rx="8"/>
+  <text x="110" y="123" text-anchor="middle">200 OK</text>
+  <rect class="box-bad" x="210" y="100" width="140" height="36" rx="8"/>
+  <text x="280" y="123" text-anchor="middle">3 failures</text>
+  <text class="small" x="110" y="160" text-anchor="middle">nothing happens</text>
+  <text class="small bad" x="280" y="160" text-anchor="middle">container restarted</text>
+  <text class="small" x="195" y="196" text-anchor="middle">workers: exec celery inspect ping, every 120 s</text>
+  <rect class="box" x="390" y="40" width="350" height="175" rx="8"/>
+  <text class="title" x="565" y="64" text-anchor="middle">readinessProbe: "can you serve?"</text>
+  <text class="small mono" x="565" y="86" text-anchor="middle">GET /health :8000, first after 5 s, every 10 s</text>
+  <rect class="box-ok" x="410" y="100" width="140" height="36" rx="8"/>
+  <text x="480" y="123" text-anchor="middle">200 OK</text>
+  <rect class="box-warn" x="580" y="100" width="140" height="36" rx="8"/>
+  <text x="650" y="123" text-anchor="middle">failure</text>
+  <text class="small" x="480" y="160" text-anchor="middle">pod gets traffic</text>
+  <text class="small warn" x="650" y="160" text-anchor="middle">no traffic, keeps running</text>
+  <text class="small" x="565" y="196" text-anchor="middle">workers have none: they take no requests</text>
+</svg>
+<figcaption>Both probes call the same <code>/health</code> route here. <strong>Liveness restarts, readiness only takes the pod out of the
+Service.</strong> Both default to three failures before acting.</figcaption>
+</figure>
+
+<details class="primer"><summary>New to Service types? ClusterIP, NodePort and LoadBalancer</summary>
+<p>A <strong>ClusterIP</strong> Service (the default) gets an address that only works inside the cluster, plus a DNS name equal to the Service
+name. A <a class="term" href="glossary.html#nodeport">NodePort</a> Service additionally opens the same high port (30000-32767) on every node,
+which is handy for quick tests. A <strong>LoadBalancer</strong> Service additionally asks the cloud for an external load balancer with a public
+address. Each kind includes the previous one. The presenter calls NodePort "for testing"; that is a common use, not a rule.</p>
+</details>
+
+<h4>webhook.yaml: internal only</h4>
+<pre data-file="infra/k8s/webhook.yaml" data-lang="yaml" data-tag="complete file · account number replaced"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: webhook
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: webhook
+  template:
+    metadata:
+      labels:
+        app: webhook
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8001"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: webhook
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/webhook:latest
+          ports:
+            - containerPort: 8001
+          envFrom:
+            - configMapRef:
+                name: app-config
+            - secretRef:
+                name: app-secrets
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8001
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8001
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: webhook
+spec:
+  selector:
+    app: webhook
+  ports:
+    - port: 8001
+      targetPort: 8001
+  type: ClusterIP</code></pre>
+<p>Lines 1-47 follow the gateway's Deployment exactly, with three differences: the name and labels are <code>webhook</code> (lines 4, 9, 13, 20),
+the image is <code>.../webhook:latest</code> (line 21), and every port is <code>8001</code> (lines 16, 23, 39, 45). Lines 49-59 create a single
+ClusterIP Service named <code>webhook</code> on port 8001: the name that the gateway's code calls (<code>http://webhook:8001/events</code>).
+There is no LoadBalancer here because nobody outside the cluster should reach the webhook service directly; requests must pass the gateway's
+signature check first.</p>
+
+<h4>ingress.yaml: the public door</h4>
+<pre data-file="infra/k8s/ingress.yaml" data-lang="yaml" data-tag="complete file"><code>apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gateway-ingress
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}]'
+    alb.ingress.kubernetes.io/healthcheck-path: /health
+spec:
+  ingressClassName: alb
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  number: 8000</code></pre>
+<h4>Line by line</h4>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-4</td><td><code>networking.k8s.io/v1</code>, <code>Ingress</code>, <code>gateway-ingress</code></td><td>An Ingress is a set of HTTP routing rules. By itself it does nothing; an ingress controller reads it and builds a real load balancer.</td></tr>
+<tr><td>6</td><td><code>scheme: internet-facing</code></td><td>The <a class="term" href="glossary.html#aws-load-balancer-controller">AWS Load Balancer Controller</a> creates a public Application Load Balancer (ALB) rather than an internal one.</td></tr>
+<tr><td>7</td><td><code>target-type: ip</code></td><td>The ALB sends traffic straight to the pod IP addresses (possible on EKS because pods get real VPC addresses), not to a node port.</td></tr>
+<tr><td>8</td><td><code>listen-ports: '[{"HTTP": 80}]'</code></td><td>Listen on plain HTTP port 80. No HTTPS: there is no certificate in this project.</td></tr>
+<tr><td>9</td><td><code>healthcheck-path: /health</code></td><td>The ALB checks each pod at <code>/health</code> and only sends traffic to healthy ones.</td></tr>
+<tr><td>11</td><td><code>ingressClassName: alb</code></td><td>Which controller handles this Ingress: the AWS Load Balancer Controller, installed with Helm during deployment.</td></tr>
+<tr><td>12-21</td><td><code>rules</code>, <code>path: /</code>, <code>Prefix</code>, service <code>gateway</code> port 8000</td><td>Every path (everything starts with <code>/</code>) goes to the ClusterIP Service <code>gateway</code> on port 8000. GitHub will post to <code>http://&lt;alb-address&gt;/webhook/github</code>.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Two public doors to the gateway: the Ingress creates an ALB that targets gateway pod IPs through the gateway ClusterIP service, and the gateway-lb LoadBalancer service creates a second AWS load balancer; behind the gateway, webhook, orchestrator and reviewer are internal only">
+  <text class="title" x="380" y="22" text-anchor="middle">Request path, and the second door</text>
+  <rect class="box-solid" x="20" y="120" width="120" height="50" rx="8"/>
+  <text class="on-solid" x="80" y="150" text-anchor="middle">GitHub</text>
+  <rect class="box-info" x="180" y="60" width="170" height="56" rx="8"/>
+  <text x="265" y="84" text-anchor="middle">ALB (from Ingress)</text>
+  <text class="small" x="265" y="102" text-anchor="middle">port 80, the one to use</text>
+  <rect class="box-warn" x="180" y="180" width="170" height="56" rx="8"/>
+  <text x="265" y="204" text-anchor="middle">LB from gateway-lb</text>
+  <text class="small" x="265" y="222" text-anchor="middle">port 80, redundant</text>
+  <path class="arrow" d="M142,138 L178,95"/>
+  <path class="line dashed" d="M142,152 L178,200"/>
+  <rect class="zone" x="375" y="40" width="365" height="245" rx="8"/>
+  <text class="label" x="389" y="60">EKS cluster (only the gateway is public)</text>
+  <rect class="box-ok" x="395" y="115" width="140" height="56" rx="8"/>
+  <text x="465" y="139" text-anchor="middle">gateway pods</text>
+  <text class="small" x="465" y="157" text-anchor="middle">x2, :8000, HMAC</text>
+  <path class="arrow" d="M352,88 L393,130"/>
+  <path class="line dashed" d="M352,208 L393,160"/>
+  <rect class="box" x="580" y="70" width="140" height="44" rx="8"/>
+  <text x="650" y="97" text-anchor="middle">webhook :8001</text>
+  <rect class="box" x="580" y="140" width="140" height="44" rx="8"/>
+  <text x="650" y="167" text-anchor="middle">orchestrator :8002</text>
+  <rect class="box" x="580" y="210" width="140" height="44" rx="8"/>
+  <text x="650" y="237" text-anchor="middle">reviewer :8003</text>
+  <path class="arrow" d="M537,135 L578,98"/>
+  <path class="arrow" d="M650,116 V138"/>
+  <path class="arrow" d="M650,186 V208"/>
+  <text class="small" x="465" y="200" text-anchor="middle">webhook to orchestrator</text>
+  <text class="small" x="465" y="216" text-anchor="middle">goes through Redis and</text>
+  <text class="small" x="465" y="232" text-anchor="middle">the webhook-worker</text>
+</svg>
+<figcaption>The Ingress's ALB reaches the gateway pods through the <code>gateway</code> Service; the <code>gateway-lb</code> Service creates a
+second, independent AWS load balancer. <strong>Only one public door is needed; each extra load balancer is billed by the hour.</strong></figcaption>
+</figure>
+
+<div class="callout warn"><strong>Video vs design: the gateway is exposed twice.</strong> The presenter presents both the Ingress and the
+<code>gateway-lb</code> Service as part of the setup. They do the same job: each one makes AWS create its own load balancer with its own public
+address in front of the same gateway pods (with the AWS Load Balancer Controller installed, a LoadBalancer Service normally becomes a Network
+Load Balancer). Use one address for the GitHub App webhook, and consider deleting <code>gateway-lb</code> (lines 60-71) to save the cost of the
+second load balancer. Both are plain HTTP, which is acceptable only because every request is checked with the HMAC signature.</div>
+
+<div class="callout ok"><strong>What you should see</strong> (after deployment) <code>kubectl get pods</code> shows two
+<code>gateway-...</code> and two <code>webhook-...</code> pods with <code>READY 1/1</code>; <code>kubectl get svc</code> shows
+<code>gateway-lb</code> with an <code>EXTERNAL-IP</code> host name; <code>kubectl get ingress</code> shows an <code>ADDRESS</code> ending in
+<code>elb.amazonaws.com</code> after a few minutes.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>The Ingress has no address: the AWS Load Balancer Controller is not installed, or the public subnets lack the
+<code>kubernetes.io/role/elb</code> tag (Terraform adds it).</li>
+<li>Pods <code>READY 0/1</code> forever: the readiness probe fails. Check <code>kubectl describe pod</code> and the logs; often the app crashed
+on start because a setting is missing.</li>
+<li>Selector and label do not match (a typo in <code>app:</code>): the Service has no endpoints and requests time out.</li>
+</ul></div>
+
+<h3>Lecture 129 · Kubernetes Manifests Webhook Worker Orchestrator Reviewer and Learner</h3>
+<p>Four more manifests. The first is different: a Celery worker has no HTTP port, so it gets no Service and its health check is a command.
+The other three are copies of the webhook manifest with a new name, port and image.</p>
+
+<h4>webhook-worker.yaml: the background worker</h4>
+<pre data-file="infra/k8s/webhook-worker.yaml" data-lang="yaml" data-tag="complete file · account number replaced"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: webhook-worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: webhook-worker
+  template:
+    metadata:
+      labels:
+        app: webhook-worker
+    spec:
+      containers:
+        - name: webhook-worker
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/webhook:latest
+          command: ["celery", "-A", "worker", "worker", "--loglevel=info", "-Q", "webhook"]
+          envFrom:
+            - configMapRef:
+                name: app-config
+            - secretRef:
+                name: app-secrets
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            exec:
+              command: ["celery", "-A", "worker", "inspect", "ping", "--timeout=10"]
+            initialDelaySeconds: 60
+            periodSeconds: 120
+            timeoutSeconds: 30
+            failureThreshold: 3</code></pre>
+<h4>Line by line</h4>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>4-13</td><td><code>webhook-worker</code>, <code>replicas: 2</code>, labels</td><td>Two worker pods, so two pull requests can be processed at the same time and one crash does not stop the queue.</td></tr>
+<tr><td>17</td><td><code>image: ...webhook:latest</code></td><td>The same image as the webhook web service: it contains <code>worker.py</code> with the Celery tasks <code>analyze_pr</code> and <code>trigger_learning</code>.</td></tr>
+<tr><td>18</td><td><code>command: ["celery", "-A", "worker", "worker", "--loglevel=info", "-Q", "webhook"]</code></td><td>Starts a <a class="term" href="glossary.html#celery-worker">Celery worker</a> instead of uvicorn: <code>-A worker</code> loads the Celery app from <code>worker.py</code>, the second <code>worker</code> is the sub-command, <code>-Q webhook</code> listens only on the <a class="term" href="glossary.html#task-queue">queue</a> named <code>webhook</code>.</td></tr>
+<tr><td>19-30</td><td><code>envFrom</code>, <code>resources</code></td><td>Same settings and the same CPU/memory budget as the web services; the worker needs <code>REDIS_URL</code> from the ConfigMap.</td></tr>
+<tr><td>31-33</td><td><code>livenessProbe: exec: celery -A worker inspect ping --timeout=10</code></td><td>Runs a command inside the container: it asks the workers, through Redis, to answer a ping. Exit code 0 means alive.</td></tr>
+<tr><td>34-37</td><td>delay 60 s, every 120 s, timeout 30 s, 3 failures</td><td>Generous timings: starting Celery and answering through Redis is slower than an HTTP call, and a too-eager probe would restart healthy workers.</td></tr>
+</table></div>
+
+<div class="callout"><strong>Good to know: three queues, two listeners.</strong> The webhook code routes <code>analyze_pr</code> to the queue
+<code>webhook</code> and <code>trigger_learning</code> to the queue <code>learning</code>; Celery also has its default queue <code>celery</code>, which
+nobody uses here. This worker listens to <code>webhook</code> only. The <code>learning</code> queue is served by the learner worker of lecture 130,
+which has a problem described there.</div>
+
+<h4>orchestrator.yaml, reviewer.yaml, learner.yaml</h4>
+<pre data-file="infra/k8s/orchestrator.yaml" data-lang="yaml" data-tag="complete file · account number replaced"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orchestrator
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: orchestrator
+  template:
+    metadata:
+      labels:
+        app: orchestrator
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8002"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: orchestrator
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/orchestrator:latest
+          ports:
+            - containerPort: 8002
+          envFrom:
+            - configMapRef:
+                name: app-config
+            - secretRef:
+                name: app-secrets
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8002
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8002
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orchestrator
+spec:
+  selector:
+    app: orchestrator
+  ports:
+    - port: 8002
+      targetPort: 8002
+  type: ClusterIP</code></pre>
+<pre data-file="infra/k8s/reviewer.yaml" data-lang="yaml" data-tag="complete file · account number replaced"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reviewer
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: reviewer
+  template:
+    metadata:
+      labels:
+        app: reviewer
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8003"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: reviewer
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/reviewer:latest
+          ports:
+            - containerPort: 8003
+          envFrom:
+            - configMapRef:
+                name: app-config
+            - secretRef:
+                name: app-secrets
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8003
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8003
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: reviewer
+spec:
+  selector:
+    app: reviewer
+  ports:
+    - port: 8003
+      targetPort: 8003
+  type: ClusterIP</code></pre>
+<pre data-file="infra/k8s/learner.yaml" data-lang="yaml" data-tag="complete file · account number replaced"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: learner
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: learner
+  template:
+    metadata:
+      labels:
+        app: learner
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8004"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: learner
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/learner:latest
+          ports:
+            - containerPort: 8004
+          envFrom:
+            - configMapRef:
+                name: app-config
+            - secretRef:
+                name: app-secrets
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8004
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8004
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: learner
+spec:
+  selector:
+    app: learner
+  ports:
+    - port: 8004
+      targetPort: 8004
+  type: ClusterIP</code></pre>
+<p>The three files were compared with a script: apart from the name, the port and the image they are identical, line for line, to each other and
+to <code>webhook.yaml</code>.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>4, 9, 13, 20, 52, 55</td><td><code>orchestrator</code> / <code>reviewer</code> / <code>learner</code></td><td>The Deployment name, the label, the container name and the Service name. The Service name is the host name the other services call (<code>http://reviewer:8003/post-review</code>, <code>http://learner:8004/learn</code>, <code>http://orchestrator:8002/analyze</code>).</td></tr>
+<tr><td>16, 23, 39, 45, 57-58</td><td><code>8002</code> / <code>8003</code> / <code>8004</code></td><td>The port each Dockerfile starts uvicorn on: annotation for Prometheus, container port, both probes and the Service.</td></tr>
+<tr><td>21</td><td><code>image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/&lt;service&gt;:latest</code></td><td>Each service's own ECR repository.</td></tr>
+<tr><td>6</td><td><code>replicas: 2</code></td><td>Two pods each. For the orchestrator, the HPA of lecture 130 takes over this number (between 2 and 6).</td></tr>
+<tr><td>29-35</td><td>200m/256Mi, 500m/512Mi</td><td>The same budget for all. The orchestrator runs four LLM calls per pull request, but it mostly waits on the network, so its CPU use stays modest.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Anatomy of an image URI: account id, dkr.ecr, region, amazonaws.com, repository name, tag; the account id and region appear in eight manifest lines and the region also in the workflows">
+  <text class="title" x="380" y="22" text-anchor="middle">What to replace in every image line</text>
+  <rect class="box-warn" x="20" y="45" width="130" height="44" rx="8"/>
+  <text class="mono" x="85" y="72" text-anchor="middle">123456789012</text>
+  <rect class="box2" x="155" y="45" width="80" height="44" rx="8"/>
+  <text class="mono" x="195" y="72" text-anchor="middle">.dkr.ecr.</text>
+  <rect class="box-warn" x="240" y="45" width="100" height="44" rx="8"/>
+  <text class="mono" x="290" y="72" text-anchor="middle">us-east-1</text>
+  <rect class="box2" x="345" y="45" width="150" height="44" rx="8"/>
+  <text class="mono" x="420" y="72" text-anchor="middle">.amazonaws.com/</text>
+  <rect class="box-ok" x="500" y="45" width="120" height="44" rx="8"/>
+  <text class="mono" x="560" y="72" text-anchor="middle">orchestrator</text>
+  <rect class="box-ok" x="625" y="45" width="115" height="44" rx="8"/>
+  <text class="mono" x="682" y="72" text-anchor="middle">:latest</text>
+  <text class="small" x="85" y="108" text-anchor="middle">your account</text>
+  <text class="small" x="290" y="108" text-anchor="middle">your region</text>
+  <text class="small" x="560" y="108" text-anchor="middle">repository</text>
+  <text class="small" x="682" y="108" text-anchor="middle">tag</text>
+  <rect class="box" x="20" y="130" width="350" height="105" rx="8"/>
+  <text class="title" x="195" y="152" text-anchor="middle">8 image lines in infra/k8s</text>
+  <text class="small" x="195" y="174" text-anchor="middle">migration-job, gateway, webhook,</text>
+  <text class="small" x="195" y="190" text-anchor="middle">webhook-worker, orchestrator, reviewer,</text>
+  <text class="small" x="195" y="206" text-anchor="middle">learner, learner-worker</text>
+  <text class="small" x="195" y="224" text-anchor="middle">(evaluate-job uses IMAGE_PLACEHOLDER)</text>
+  <rect class="box" x="390" y="130" width="350" height="105" rx="8"/>
+  <text class="title" x="565" y="152" text-anchor="middle">Region also hard-coded in</text>
+  <text class="small" x="565" y="174" text-anchor="middle">service-ci.yml (lines 38, 42, 59, 61, 64)</text>
+  <text class="small" x="565" y="190" text-anchor="middle">evaluate.yml (lines 21, 27, 33, 40)</text>
+  <text class="small" x="565" y="206" text-anchor="middle">variables.tf default (line 4)</text>
+  <text class="small" x="565" y="224" text-anchor="middle">the account comes from a secret there</text>
+</svg>
+<figcaption>Orange parts are yours to change. <strong>The account number appears in all eight image lines, not only in the four files the
+video edits on screen; a single forgotten line leaves a pod in <code>ImagePullBackOff</code>.</strong></figcaption>
+</figure>
+
+<div class="callout warn"><strong>Video vs repo: where the account number hides.</strong> The presenter warns that his 12-digit account
+number must be replaced in the image lines of the orchestrator, reviewer, learner, workers and migration Job. It is in <strong>eight</strong>
+lines in total (the gateway and webhook files too), and if you work in another region the region must change in the same lines and in both
+workflow files. He also lists the secret file among the files to fix; it contains no image line. A quick check before applying:
+<code>grep -n "dkr.ecr" infra/k8s/*.yaml</code> must show only your own account and region.</div>
+
+<div class="callout warn"><strong>Good to know: every pod gets every secret.</strong> Because all seven Deployments use <code>envFrom</code>
+with the whole Secret, the gateway, the reviewer and the learner can all read the OpenAI key. What each service actually reads (from its
+<code>Settings</code> class): gateway <code>GITHUB_WEBHOOK_SECRET</code>; webhook and learner <code>DATABASE_URL</code>, <code>REDIS_URL</code>;
+reviewer <code>DATABASE_URL</code>, <code>GITHUB_APP_ID</code>, <code>GITHUB_APP_PRIVATE_KEY</code>; orchestrator those plus
+<code>OPENAI_API_KEY</code> and <code>REDIS_URL</code> (and the Langfuse keys for tracing). For
+<a class="term" href="glossary.html#least-privilege">least privilege</a>, replace <code>secretRef</code> with individual <code>env</code> entries
+using <code>secretKeyRef</code>, as the two Jobs already do.</div>
+
+<div class="callout ok"><strong>What you should see</strong> (after deployment) <code>kubectl get deploy</code> lists seven Deployments, each
+<code>READY 2/2</code> except <code>learner-worker</code> (<code>1/1</code>); <code>kubectl get svc</code> lists the five ClusterIP Services plus
+<code>gateway-lb</code> and the built-in <code>kubernetes</code> Service.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Changing the port in only some of the six places of one file: the probes fail and the pod restarts in a loop.</li>
+<li>Renaming a Service (for example <code>reviewer-svc</code>): the calling code still uses <code>http://reviewer:8003</code> and fails with a
+name-resolution error.</li>
+<li>Worker pods restarting every few minutes: the exec probe cannot reach Redis (wrong <code>REDIS_URL</code>).</li>
+</ul></div>
+
+<h3>Lecture 130 · Kubernetes Learner Worker HPA and LLM Evaluation Jobs</h3>
+<p>The last three manifests: the worker for the learning queue, the evaluation Job, and the autoscaler. The presenter also explains the three
+kinds of autoscaling with a drawing, and suggests (as an option he does not build) a pipeline that re-applies a manifest whenever it changes.</p>
+
+<h4>learner-worker.yaml</h4>
+<pre data-file="infra/k8s/learner-worker.yaml" data-lang="yaml" data-tag="complete file · account number replaced"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: learner-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: learner-worker
+  template:
+    metadata:
+      labels:
+        app: learner-worker
+    spec:
+      containers:
+        - name: learner-worker
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/learner:latest
+          command: ["celery", "-A", "worker", "worker", "--loglevel=info", "-Q", "learning"]
+          envFrom:
+            - configMapRef:
+                name: app-config
+            - secretRef:
+                name: app-secrets
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            exec:
+              command: ["celery", "-A", "worker", "inspect", "ping", "--timeout=10"]
+            initialDelaySeconds: 60
+            periodSeconds: 120
+            timeoutSeconds: 30
+            failureThreshold: 3</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>4, 6</td><td><code>learner-worker</code>, <code>replicas: 1</code></td><td>One pod: learning happens once per merged pull request, which is rare compared with reviews.</td></tr>
+<tr><td>17</td><td><code>image: ...learner:latest</code></td><td>The learner service's image, which contains <code>services/learner/worker.py</code>.</td></tr>
+<tr><td>18</td><td><code>-Q learning</code></td><td>Listens on the <code>learning</code> queue, where the webhook service puts <code>trigger_learning</code> messages when a pull request is merged.</td></tr>
+<tr><td>19-37</td><td><code>envFrom</code>, <code>resources</code>, exec probe</td><td>Identical to the webhook worker.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Celery queues in Redis: the webhook queue is consumed by webhook-worker which knows analyze_pr; the learning queue is consumed by learner-worker whose code has no trigger_learning task, so the message is rejected as unregistered">
+  <text class="title" x="380" y="22" text-anchor="middle">Which worker can run which task</text>
+  <rect class="box" x="20" y="60" width="170" height="130" rx="8"/>
+  <text class="title" x="105" y="84" text-anchor="middle">webhook service</text>
+  <text class="small mono" x="105" y="110" text-anchor="middle">analyze_pr</text>
+  <text class="small" x="105" y="126" text-anchor="middle">PR opened / pushed</text>
+  <text class="small mono" x="105" y="152" text-anchor="middle">trigger_learning</text>
+  <text class="small" x="105" y="168" text-anchor="middle">PR merged</text>
+  <rect class="zone" x="230" y="45" width="210" height="160" rx="8"/>
+  <text class="label" x="244" y="65">Redis (ElastiCache)</text>
+  <rect class="box2" x="250" y="80" width="170" height="40" rx="8"/>
+  <text x="335" y="105" text-anchor="middle">queue webhook</text>
+  <rect class="box2" x="250" y="145" width="170" height="40" rx="8"/>
+  <text x="335" y="170" text-anchor="middle">queue learning</text>
+  <path class="arrow" d="M192,110 L248,100"/>
+  <path class="arrow" d="M192,158 L248,165"/>
+  <rect class="box-ok" x="480" y="70" width="260" height="60" rx="8"/>
+  <text x="610" y="95" text-anchor="middle">webhook-worker (x2)</text>
+  <text class="small ok" x="610" y="115" text-anchor="middle">has analyze_pr: calls orchestrator</text>
+  <rect class="box-bad" x="480" y="140" width="260" height="60" rx="8"/>
+  <text x="610" y="165" text-anchor="middle">learner-worker (x1)</text>
+  <text class="small bad" x="610" y="185" text-anchor="middle">no task defined: "unregistered task"</text>
+  <path class="arrow-ok" d="M422,100 H478"/>
+  <path class="arrow-bad" d="M422,165 H478"/>
+  <text class="small" x="380" y="232" text-anchor="middle">Verified locally with real Redis and a real Celery worker (fix: define the task)</text>
+</svg>
+<figcaption>The <code>trigger_learning</code> task body exists only in the webhook's <code>worker.py</code>. <strong>The learner worker
+receives the message but cannot run it, so merged pull requests never update the patterns table in the course code.</strong></figcaption>
+</figure>
+
+<div class="callout warn"><strong>Video vs code: the learner worker has nothing to run.</strong> <code>services/learner/worker.py</code>
+creates a Celery app but defines no task. When a merged pull request puts <code>trigger_learning</code> on the <code>learning</code> queue, this
+worker logs <code>Received unregistered task of type 'trigger_learning'</code> and drops it. This was reproduced locally with Redis 7 and a real
+Celery worker. Two possible fixes: add the task to the learner's <code>worker.py</code> (a few lines that POST to
+<code>http://learner:8004/learn</code>: <code>@app.task(name="trigger_learning")</code> over a function that posts <code>{"repo_full_name": ..., "pr_id": ...}</code> with <code>httpx</code>), or start this Deployment from the webhook image, which does define it.</div>
+
+<h4>evaluate-job.yaml</h4>
+<pre data-file="infra/k8s/evaluate-job.yaml" data-lang="yaml" data-tag="complete file"><code>apiVersion: batch/v1
+kind: Job
+metadata:
+  name: evaluate
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: evaluate
+          image: IMAGE_PLACEHOLDER
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: DATABASE_URL
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: OPENAI_API_KEY</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-4</td><td><code>Job</code> named <code>evaluate</code></td><td>Runs the <a class="term" href="glossary.html#ragas">RAGAS</a> evaluation script once and stops.</td></tr>
+<tr><td>6</td><td><code>backoffLimit: 0</code></td><td>No retry at all: a failed evaluation (for example a score under 0.7) marks the Job Failed immediately. The presenter does not mention this line.</td></tr>
+<tr><td>9</td><td><code>restartPolicy: Never</code></td><td>As in the migration Job.</td></tr>
+<tr><td>12</td><td><code>image: IMAGE_PLACEHOLDER</code></td><td>Not a real image. The <code>evaluate.yml</code> workflow replaces this word with the ECR address of the freshly built <code>evaluate</code> image (using <code>sed</code>) before applying the file. Applying this file by hand as it is fails.</td></tr>
+<tr><td>13-18</td><td><code>DATABASE_URL</code> from the Secret</td><td>The script reads the stored <strong>findings</strong> (the presenter says "patterns"; the script queries the findings table).</td></tr>
+<tr><td>19-23</td><td><code>OPENAI_API_KEY</code> from the Secret</td><td>RAGAS uses an LLM as a judge and OpenAI embeddings for answer relevancy.</td></tr>
+</table></div>
+
+<div class="callout"><strong>Good to know: the evaluation runs in the cluster, not on the GitHub runner.</strong> The workflow only builds the
+image and starts this Job; the scoring itself happens in a pod on EKS. That is necessary: the RDS database has no public address, so a GitHub runner
+could not read the findings. The scores appear in the workflow log because the workflow prints <code>kubectl logs job/evaluate</code>.</div>
+
+<div class="callout" data-prov="claude"><strong>Claude + Gemini version.</strong> The Claude variant of <code>evaluate.py</code> uses
+<code>claude-haiku-5-5</code> as the RAGAS judge and the local <code>sentence-transformers/all-MiniLM-L6-v2</code> model for embeddings, so the
+Job needs <code>ANTHROPIC_API_KEY</code> instead of the OpenAI key. In a real run on this guide's machine it scored faithfulness 0.0 and answer
+relevancy 0.30 on three sample findings and exited with code 1 (below the 0.7 threshold), because the script gives the judge only file names as
+context.</div>
+<pre data-file="claude/infra/k8s/evaluate-job.yaml" data-lang="yaml" data-tag="Claude + Gemini · no OpenAI key"><code>apiVersion: batch/v1
+kind: Job
+metadata:
+  name: evaluate
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: evaluate
+          image: IMAGE_PLACEHOLDER
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: DATABASE_URL
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: ANTHROPIC_API_KEY</code></pre>
+
+<h4>Three kinds of autoscaling</h4>
+<p>Several pull requests can arrive at once. The presenter first draws "one pod per task", then corrects himself: pods are not created per task;
+an autoscaler adds identical pods when the existing ones are too busy. He names three kinds and picks the first.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 240" role="img" aria-label="Comparison of HPA which adds pods, VPA which makes pods bigger, and Cluster Autoscaler which adds nodes to the same cluster">
+  <text class="title" x="380" y="22" text-anchor="middle">HPA, VPA and Cluster Autoscaler</text>
+  <rect class="box-ok" x="20" y="40" width="230" height="185" rx="8"/>
+  <text class="title" x="135" y="64" text-anchor="middle">HPA (used here)</text>
+  <text class="small" x="135" y="82" text-anchor="middle">more pods of the same size</text>
+  <rect class="box" x="45" y="100" width="40" height="40" rx="6"/>
+  <rect class="box" x="95" y="100" width="40" height="40" rx="6"/>
+  <rect class="box-info" x="145" y="100" width="40" height="40" rx="6"/>
+  <rect class="box-info" x="195" y="100" width="40" height="40" rx="6"/>
+  <text class="small" x="135" y="166" text-anchor="middle">2 pods become 4</text>
+  <text class="small" x="135" y="190" text-anchor="middle">needs metrics-server</text>
+  <text class="small" x="135" y="208" text-anchor="middle">built into Kubernetes</text>
+  <rect class="box" x="265" y="40" width="230" height="185" rx="8"/>
+  <text class="title" x="380" y="64" text-anchor="middle">VPA</text>
+  <text class="small" x="380" y="82" text-anchor="middle">same pods, bigger requests</text>
+  <rect class="box" x="300" y="110" width="30" height="30" rx="6"/>
+  <path class="arrow" d="M336,125 H364"/>
+  <rect class="box-info" x="370" y="96" width="58" height="58" rx="6"/>
+  <text class="small" x="380" y="176" text-anchor="middle">e.g. 256Mi becomes 512Mi</text>
+  <text class="small" x="380" y="194" text-anchor="middle">pods are recreated</text>
+  <text class="small" x="380" y="212" text-anchor="middle">separate add-on</text>
+  <rect class="box" x="510" y="40" width="230" height="185" rx="8"/>
+  <text class="title" x="625" y="64" text-anchor="middle">Cluster Autoscaler</text>
+  <text class="small" x="625" y="82" text-anchor="middle">more nodes (EC2 machines)</text>
+  <rect class="zone" x="530" y="96" width="190" height="56" rx="8"/>
+  <rect class="box" x="545" y="106" width="50" height="36" rx="6"/>
+  <rect class="box" x="600" y="106" width="50" height="36" rx="6"/>
+  <rect class="box-info" x="655" y="106" width="50" height="36" rx="6"/>
+  <text class="small" x="625" y="176" text-anchor="middle">same cluster, extra node</text>
+  <text class="small" x="625" y="194" text-anchor="middle">when pods cannot be placed</text>
+  <text class="small" x="625" y="212" text-anchor="middle">not installed in this project</text>
+</svg>
+<figcaption>Highlighted boxes are what the autoscaler adds. <strong>The Cluster Autoscaler adds nodes to the existing cluster; it does not create
+a new cluster</strong> (a slip in the video). The node group's min 1 / max 3 in Terraform only sets the limits; nothing changes the node count
+automatically here.</figcaption>
+</figure>
+
+<h4>hpa.yaml</h4>
+<pre data-file="infra/k8s/hpa.yaml" data-lang="yaml" data-tag="complete file"><code>apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: orchestrator-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: orchestrator
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-4</td><td><code>autoscaling/v2</code>, <code>HorizontalPodAutoscaler</code>, <code>orchestrator-hpa</code></td><td>Version 2 of the autoscaling API, which supports several metric types.</td></tr>
+<tr><td>6-9</td><td><code>scaleTargetRef</code>: Deployment <code>orchestrator</code></td><td>Which Deployment to scale. The HPA changes that Deployment's replica count.</td></tr>
+<tr><td>10-11</td><td><code>minReplicas: 2</code>, <code>maxReplicas: 6</code></td><td>Never fewer than 2 pods (matching <code>orchestrator.yaml</code>), never more than 6.</td></tr>
+<tr><td>12-18</td><td><code>type: Resource</code>, <code>cpu</code>, <code>Utilization</code>, <code>averageUtilization: 70</code></td><td>Target: average CPU use of the pods at 70% of their CPU <em>request</em> (200m, so about 140m per pod). Above it, the HPA adds pods; well below it, it removes them (after a cool-down of a few minutes).</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Illustrative chart: as average CPU utilization rises above 70 percent, the number of orchestrator replicas steps up from 2 towards 6; without metrics-server the HPA target shows unknown and nothing scales">
+  <text class="title" x="380" y="22" text-anchor="middle">How the HPA reacts (illustrative numbers)</text>
+  <path class="line" d="M60,210 H460"/>
+  <path class="line" d="M60,210 V50"/>
+  <text class="small" x="260" y="236" text-anchor="middle">time (load rising, then falling)</text>
+  <text class="small" x="50" y="56" text-anchor="end">6</text>
+  <text class="small" x="50" y="146" text-anchor="end">3</text>
+  <text class="small" x="50" y="186" text-anchor="end">2</text>
+  <text class="small" x="30" y="120" text-anchor="middle">pods</text>
+  <path class="arrow-accent" d="M60,180 H140 V150 H200 V110 H260 V60 H330 V110 H390 V180 H455"/>
+  <path class="line dashed" d="M60,60 H460"/>
+  <text class="small" x="470" y="64">max 6</text>
+  <text class="small" x="470" y="184">min 2</text>
+  <rect class="box-bad" x="530" y="60" width="210" height="110" rx="8"/>
+  <text class="title" x="635" y="84" text-anchor="middle">No metrics-server?</text>
+  <text class="small mono" x="635" y="106" text-anchor="middle">TARGETS &lt;unknown&gt;/70%</text>
+  <text class="small" x="635" y="128" text-anchor="middle">HPA cannot read CPU,</text>
+  <text class="small" x="635" y="144" text-anchor="middle">stays at 2 pods forever</text>
+  <text class="small" x="635" y="200" text-anchor="middle">Check: kubectl get hpa</text>
+</svg>
+<figcaption>Each step up happens when average CPU stays above 70% of the request. <strong>The whole mechanism depends on metrics-server,
+which EKS does not install by default and which the course never installs.</strong></figcaption>
+</figure>
+
+<div class="callout warn"><strong>Missing in the video: metrics-server.</strong> A CPU-based HPA reads pod CPU usage from the
+<a class="term" href="glossary.html#metrics-server">metrics-server</a> add-on. EKS clusters do not include it by default, and neither the
+lectures nor the README install it. Without it, <code>kubectl get hpa</code> shows <code>&lt;unknown&gt;/70%</code> and the orchestrator never
+scales. Install it after the cluster exists, for example with
+<code>kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml</code> (or the EKS add-on of the
+same name), then check <code>kubectl top pods</code>. Also note: the orchestrator spends most of its time waiting for OpenAI and GitHub, so CPU may
+stay low while work piles up in the Redis queue. Scaling on queue length would follow the load better (that needs an extra tool such as KEDA).</div>
+
+<div class="callout"><strong>Good to know: will it all fit?</strong> The cluster has two <code>t3.medium</code> nodes (2 vCPU and 4 GiB each).
+The 13 application pods request 13 x 200m = 2.6 CPU and 13 x 256Mi, about 3.3 GiB, before the system pods (CoreDNS, the VPC CNI, kube-proxy) and,
+later, Prometheus, Grafana and the load balancer controller. With the default VPC CNI a <code>t3.medium</code> can also hold at most 17 pods.
+It fits, but with little room: if pods stay <code>Pending</code>, <code>kubectl describe pod</code> says why, and raising <code>desired_size</code> to 3
+in <code>main.tf</code> is the simple fix (it costs one more node).</div>
+
+<div class="callout ok"><strong>What you should see</strong> (after deployment, with metrics-server installed) <code>kubectl get hpa</code>
+shows <code>orchestrator-hpa</code> with a real percentage such as <code>3%/70%</code>, <code>MINPODS 2</code>, <code>MAXPODS 6</code>,
+<code>REPLICAS 2</code>.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Applying <code>evaluate-job.yaml</code> by hand: <code>IMAGE_PLACEHOLDER</code> is not an image, the pod fails with <code>InvalidImageName</code>.
+Let the workflow apply it.</li>
+<li>Editing <code>replicas</code> in <code>orchestrator.yaml</code> and re-applying while the HPA runs: the HPA overrides it again.</li>
+<li>Expecting the learner worker to learn: without the fix above, merged pull requests are never learned from.</li>
+</ul></div>
+
+<h3>Lecture 131 · How Terraform Works: Infrastructure as Code Fundamentals</h3>
+<p>A theory lecture with no commands, reused from the presenter's other Terraform material (he says so in the next lecture). If you already know
+Terraform, you can skip it. What it covers, in short:</p>
+<ul>
+<li><strong>Who makes it.</strong> Terraform is made by <a class="term" href="glossary.html#hashicorp">HashiCorp</a>, which also makes Vault, a
+"safe" for credentials: in production, keys are read from a vault instead of being copied around in <code>.env</code> files.</li>
+<li><strong>The three service models</strong> (see the diagram): <a class="term" href="glossary.html#iaas">IaaS</a> (you rent machines and run
+everything on them), <a class="term" href="glossary.html#paas">PaaS</a> (you upload code, the platform runs it, for example AWS Lambda) and
+<a class="term" href="glossary.html#saas">SaaS</a> (you just use finished software, for example Gmail).</li>
+<li><strong>The idea.</strong> Instead of shopping for every part of a gaming PC yourself, you hand over a written list and someone assembles it.
+The list is the <code>.tf</code> file; Terraform is the assembler.</li>
+<li><strong>A realistic example.</strong> 6 S3 buckets, 10 virtual machines, 4 pipelines and 3 IAM users with different rights take an hour or two
+of clicking, and about as long again to delete (the console asks for confirmation each time). With Terraform you describe them once, run
+<code>terraform apply</code>, and later <code>terraform destroy</code>.</li>
+<li><strong>The four commands</strong> and the usual three files: <code>main.tf</code>, <code>variables.tf</code>, <code>outputs.tf</code>.</li>
+<li><strong>Prerequisite.</strong> Terraform uses the AWS credentials of the <a class="term" href="glossary.html#aws-cli">AWS CLI</a>
+(<code>aws configure</code>) on your machine.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Stacked layers application, runtime, operating system, servers and network; IaaS leaves you everything above the servers, PaaS only the application, SaaS nothing">
+  <text class="title" x="380" y="22" text-anchor="middle">Who manages which layer</text>
+  <text class="small" x="130" y="66" text-anchor="end">your code / app</text>
+  <text class="small" x="130" y="106" text-anchor="end">runtime, Docker, k8s</text>
+  <text class="small" x="130" y="146" text-anchor="end">operating system</text>
+  <text class="small" x="130" y="186" text-anchor="end">servers, network</text>
+  <text class="title" x="235" y="222" text-anchor="middle">IaaS</text>
+  <rect class="box-warn" x="140" y="45" width="190" height="34" rx="6"/>
+  <text class="small" x="235" y="67" text-anchor="middle">you</text>
+  <rect class="box-warn" x="140" y="85" width="190" height="34" rx="6"/>
+  <text class="small" x="235" y="107" text-anchor="middle">you</text>
+  <rect class="box-warn" x="140" y="125" width="190" height="34" rx="6"/>
+  <text class="small" x="235" y="147" text-anchor="middle">you</text>
+  <rect class="box-info" x="140" y="165" width="190" height="34" rx="6"/>
+  <text class="small" x="235" y="187" text-anchor="middle">provider</text>
+  <text class="small" x="235" y="242" text-anchor="middle">e.g. EC2, EKS worker nodes</text>
+  <text class="title" x="440" y="222" text-anchor="middle">PaaS</text>
+  <rect class="box-warn" x="345" y="45" width="190" height="34" rx="6"/>
+  <text class="small" x="440" y="67" text-anchor="middle">you</text>
+  <rect class="box-info" x="345" y="85" width="190" height="34" rx="6"/>
+  <text class="small" x="440" y="107" text-anchor="middle">provider</text>
+  <rect class="box-info" x="345" y="125" width="190" height="34" rx="6"/>
+  <text class="small" x="440" y="147" text-anchor="middle">provider</text>
+  <rect class="box-info" x="345" y="165" width="190" height="34" rx="6"/>
+  <text class="small" x="440" y="187" text-anchor="middle">provider</text>
+  <text class="small" x="440" y="242" text-anchor="middle">e.g. AWS Lambda</text>
+  <text class="title" x="645" y="222" text-anchor="middle">SaaS</text>
+  <rect class="box-info" x="550" y="45" width="190" height="34" rx="6"/>
+  <text class="small" x="645" y="67" text-anchor="middle">provider</text>
+  <rect class="box-info" x="550" y="85" width="190" height="34" rx="6"/>
+  <text class="small" x="645" y="107" text-anchor="middle">provider</text>
+  <rect class="box-info" x="550" y="125" width="190" height="34" rx="6"/>
+  <text class="small" x="645" y="147" text-anchor="middle">provider</text>
+  <rect class="box-info" x="550" y="165" width="190" height="34" rx="6"/>
+  <text class="small" x="645" y="187" text-anchor="middle">provider</text>
+  <text class="small" x="645" y="242" text-anchor="middle">e.g. Gmail</text>
+</svg>
+<figcaption>Orange: you manage it; blue: the provider does. <strong>Terraform can create resources at any of these levels (machines, managed
+databases, Lambda functions); it is a tool for describing infrastructure, not itself a service model.</strong></figcaption>
+</figure>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 200" role="img" aria-label="Terraform workflow: init downloads providers and modules, plan shows the changes, apply creates resources and writes the state file, destroy deletes everything recorded in the state">
+  <text class="title" x="380" y="22" text-anchor="middle">The four commands</text>
+  <rect class="box" x="20" y="50" width="160" height="70" rx="8"/>
+  <text class="title" x="100" y="76" text-anchor="middle">terraform init</text>
+  <text class="small" x="100" y="96" text-anchor="middle">downloads AWS provider</text>
+  <text class="small" x="100" y="110" text-anchor="middle">and the 2 modules</text>
+  <rect class="box" x="210" y="50" width="160" height="70" rx="8"/>
+  <text class="title" x="290" y="76" text-anchor="middle">terraform plan</text>
+  <text class="small" x="290" y="96" text-anchor="middle">shows what would be</text>
+  <text class="small" x="290" y="110" text-anchor="middle">added / changed / deleted</text>
+  <rect class="box-ok" x="400" y="50" width="160" height="70" rx="8"/>
+  <text class="title" x="480" y="76" text-anchor="middle">terraform apply</text>
+  <text class="small" x="480" y="96" text-anchor="middle">creates resources,</text>
+  <text class="small" x="480" y="110" text-anchor="middle">15-25 min here</text>
+  <rect class="box-bad" x="590" y="50" width="150" height="70" rx="8"/>
+  <text class="title" x="665" y="76" text-anchor="middle">terraform destroy</text>
+  <text class="small" x="665" y="96" text-anchor="middle">deletes all of it,</text>
+  <text class="small" x="665" y="110" text-anchor="middle">EKS takes 10-15 min</text>
+  <path class="arrow" d="M182,85 H208"/>
+  <path class="arrow" d="M372,85 H398"/>
+  <path class="arrow" d="M562,85 H588"/>
+  <rect class="box2" x="300" y="145" width="260" height="40" rx="8"/>
+  <text x="430" y="170" text-anchor="middle">terraform.tfstate (what exists)</text>
+  <path class="line dashed" d="M480,122 V143"/>
+  <path class="line dashed" d="M665,122 V165 H562"/>
+</svg>
+<figcaption>The state file is Terraform's memory of what it created; <code>destroy</code> deletes exactly what is recorded there. <strong>Keep
+the folder (and its state file) until you have destroyed everything.</strong> The presenter's "one or two minutes" for destroy is far too short for
+an EKS cluster.</figcaption>
+</figure>
+
+<div class="callout"><strong>Video vs precise terms.</strong> The presenter calls Terraform a tool that "sets up infrastructure as a service".
+More precisely, it is an <a class="term" href="glossary.html#iac">Infrastructure as Code</a> tool: you declare resources (IaaS machines and
+managed services alike) in code. He also suggests letting ChatGPT write the <code>.tf</code> files; that works for small things, but always read
+<code>terraform plan</code> before applying generated code. <a class="term" href="glossary.html#opentofu">OpenTofu</a> is an open-source fork that
+reads the same files.</div>
+
+<h3>Lecture 132 · Terraform Variables and Outputs</h3>
+<p>The folder <code>infra/terraform/</code> has three files. This lecture covers the two small ones: the inputs and the results.</p>
+
+<h4>variables.tf: four inputs</h4>
+<pre data-file="infra/terraform/variables.tf" data-lang="text" data-tag="complete file · repo ec578db"><code>variable "region" {
+  description = "AWS region"
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "cluster_name" {
+  description = "EKS cluster name"
+  type        = string
+}
+
+variable "db_password" {
+  description = "RDS master password"
+  type        = string
+  sensitive   = true
+}
+
+variable "environment" {
+  description = "Deployment environment"
+  type        = string
+  default     = "staging"
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-5</td><td><code>variable "region"</code>, default <code>"us-east-1"</code></td><td>A <a class="term" href="glossary.html#tf-variable">Terraform variable</a>, used in <code>main.tf</code> as <code>var.region</code>. Defined once so you change the region in one place. The workflows and manifests do not read it, so they must be edited separately.</td></tr>
+<tr><td>7-10</td><td><code>variable "cluster_name"</code>, no default</td><td>Terraform asks for it at <code>apply</code> (or you pass <code>-var cluster_name=...</code>). Write it down: the same name is needed for the GitHub secret <code>EKS_CLUSTER_NAME</code>, for <code>aws eks update-kubeconfig</code> and for the Helm install of the load balancer controller. It also prefixes the VPC, database and Redis names.</td></tr>
+<tr><td>12-16</td><td><code>variable "db_password"</code>, <code>sensitive = true</code></td><td>The RDS master password. <code>sensitive</code> hides it in Terraform's output (it is still stored in the state file). You will need it again inside <code>DATABASE_URL</code>.</td></tr>
+<tr><td>18-22</td><td><code>variable "environment"</code>, default <code>"staging"</code></td><td>Only used as a tag (<code>Environment = ...</code>) on resources. The README passes <code>production</code>; any word works.</td></tr>
+</table></div>
+
+<h4>outputs.tf: eight results</h4>
+<pre data-file="infra/terraform/outputs.tf" data-lang="text" data-tag="complete file · repo ec578db"><code>output "eks_cluster_endpoint" {
+  description = "EKS cluster endpoint"
+  value       = module.eks.cluster_endpoint
+}
+
+output "rds_endpoint" {
+  description = "RDS instance endpoint"
+  value       = aws_db_instance.postgres.endpoint
+}
+
+output "redis_endpoint" {
+  description = "ElastiCache Redis endpoint"
+  value       = "${aws_elasticache_cluster.redis.cache_nodes[0].address}:${aws_elasticache_cluster.redis.cache_nodes[0].port}"
+}
+
+output "ecr_gateway_url" {
+  description = "ECR repository URL for gateway"
+  value       = aws_ecr_repository.gateway.repository_url
+}
+
+output "ecr_webhook_url" {
+  description = "ECR repository URL for webhook"
+  value       = aws_ecr_repository.webhook.repository_url
+}
+
+output "ecr_orchestrator_url" {
+  description = "ECR repository URL for orchestrator"
+  value       = aws_ecr_repository.orchestrator.repository_url
+}
+
+output "ecr_reviewer_url" {
+  description = "ECR repository URL for reviewer"
+  value       = aws_ecr_repository.reviewer.repository_url
+}
+
+output "ecr_learner_url" {
+  description = "ECR repository URL for learner"
+  value       = aws_ecr_repository.learner.repository_url
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-4</td><td><code>eks_cluster_endpoint</code></td><td>The cluster's API address (from the EKS module's output <code>cluster_endpoint</code>). For information; kubectl gets it through <code>update-kubeconfig</code>.</td></tr>
+<tr><td>6-9</td><td><code>rds_endpoint</code></td><td>Host and port of the database (<code>host:5432</code>). Goes into <code>DATABASE_URL</code> in <code>secret.yaml</code>.</td></tr>
+<tr><td>11-14</td><td><code>redis_endpoint</code></td><td>Built from the first cache node's address and port with <code>${...}</code> interpolation. Goes into <code>REDIS_URL</code> in <code>configmap.yaml</code> as <code>redis://&lt;endpoint&gt;/0</code>.</td></tr>
+<tr><td>16-39</td><td><code>ecr_gateway_url</code> ... <code>ecr_learner_url</code></td><td>The five service registries (<code>&lt;account&gt;.dkr.ecr.&lt;region&gt;.amazonaws.com/&lt;name&gt;</code>). They show which account and region your image lines must contain.</td></tr>
+</table></div>
+<p>After <code>apply</code>, <code>terraform output</code> prints them all again, and <code>terraform output -raw rds_endpoint</code> prints one value
+without quotes, handy for copying.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Data flow: variables.tf inputs region, cluster_name, db_password, environment go into main.tf; main.tf produces outputs; rds_endpoint goes to secret.yaml, redis_endpoint to configmap.yaml, cluster_name to the GitHub secret EKS_CLUSTER_NAME, ECR URLs to the image lines">
+  <text class="title" x="380" y="22" text-anchor="middle">Where the inputs and outputs go</text>
+  <rect class="box2" x="20" y="45" width="180" height="125" rx="8"/>
+  <text class="title" x="110" y="68" text-anchor="middle">variables.tf</text>
+  <text class="small mono" x="110" y="92" text-anchor="middle">region</text>
+  <text class="small mono" x="110" y="110" text-anchor="middle">cluster_name</text>
+  <text class="small mono" x="110" y="128" text-anchor="middle">db_password</text>
+  <text class="small mono" x="110" y="146" text-anchor="middle">environment</text>
+  <rect class="box-info" x="240" y="70" width="140" height="70" rx="8"/>
+  <text class="title" x="310" y="100" text-anchor="middle">main.tf</text>
+  <text class="small" x="310" y="120" text-anchor="middle">339 lines</text>
+  <rect class="box2" x="420" y="45" width="140" height="125" rx="8"/>
+  <text class="title" x="490" y="68" text-anchor="middle">outputs.tf</text>
+  <text class="small mono" x="490" y="92" text-anchor="middle">rds_endpoint</text>
+  <text class="small mono" x="490" y="110" text-anchor="middle">redis_endpoint</text>
+  <text class="small mono" x="490" y="128" text-anchor="middle">ecr_*_url x5</text>
+  <text class="small mono" x="490" y="146" text-anchor="middle">eks_endpoint</text>
+  <path class="arrow" d="M202,105 H238"/>
+  <path class="arrow" d="M382,105 H418"/>
+  <rect class="box-warn" x="600" y="45" width="140" height="40" rx="8"/>
+  <text class="small" x="670" y="69" text-anchor="middle">secret.yaml DB URL</text>
+  <rect class="box-warn" x="600" y="95" width="140" height="40" rx="8"/>
+  <text class="small" x="670" y="119" text-anchor="middle">configmap REDIS_URL</text>
+  <rect class="box-warn" x="600" y="145" width="140" height="40" rx="8"/>
+  <text class="small" x="670" y="169" text-anchor="middle">8 image lines</text>
+  <path class="arrow" d="M562,88 L598,66"/>
+  <path class="arrow" d="M562,106 L598,114"/>
+  <path class="arrow" d="M562,126 L598,162"/>
+  <rect class="box-warn" x="20" y="205" width="300" height="44" rx="8"/>
+  <text class="small" x="170" y="225" text-anchor="middle">cluster_name: GitHub secret EKS_CLUSTER_NAME,</text>
+  <text class="small" x="170" y="240" text-anchor="middle">update-kubeconfig, Helm clusterName</text>
+  <path class="arrow" d="M110,172 V203"/>
+  <rect class="box-warn" x="360" y="205" width="300" height="44" rx="8"/>
+  <text class="small" x="510" y="231" text-anchor="middle">db_password: inside DATABASE_URL</text>
+  <path class="arrow" d="M202,150 C300,190 420,180 480,203"/>
+</svg>
+<figcaption>Orange boxes are the places you paste values by hand after <code>apply</code>. <strong>The Redis and database endpoints are the
+two outputs the application cannot run without.</strong></figcaption>
+</figure>
+
+<div class="callout"><strong>Video vs repo: eight outputs.</strong> The presenter speaks of "about ten" outputs; there are eight. There is no
+output for the sixth ECR repository (<code>evaluate</code>), which the evaluation workflow addresses through the <code>AWS_ACCOUNT_ID</code> secret.
+Strictly, only <code>cluster_name</code> and <code>db_password</code> must be typed at <code>apply</code>; the other two variables have defaults.</div>
+
+<h3>Lecture 133 · Writing the Main Terraform Configuration</h3>
+<p>The walkthrough of <code>main.tf</code>, block by block. The presenter assumes some Terraform knowledge and does not read every line; the table
+below does. The file is long, so it is shown complete once and then explained by line ranges.</p>
+<pre data-file="infra/terraform/main.tf" data-lang="text" data-tag="complete file · repo ec578db"><code>terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~&gt; 5.0"
+    }
+  }
+}
+
+provider "aws" {
+  region = var.region
+}
+
+data "aws_caller_identity" "current" {}
+
+module "vpc" {
+  source  = "terraform-aws-modules/vpc/aws"
+  version = "~&gt; 5.0"
+
+  name = "${var.cluster_name}-vpc"
+  cidr = "10.0.0.0/16"
+
+  azs            = ["${var.region}a", "${var.region}b"]
+  public_subnets = ["10.0.1.0/24", "10.0.2.0/24"]
+
+  enable_nat_gateway      = false
+  enable_dns_hostnames    = true
+  enable_dns_support      = true
+  map_public_ip_on_launch = true
+
+  manage_default_security_group  = true
+  default_security_group_ingress = []
+  default_security_group_egress  = []
+
+  public_subnet_tags = {
+    "kubernetes.io/cluster/${var.cluster_name}" = "shared"
+    "kubernetes.io/role/elb"                    = "1"
+  }
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+module "eks" {
+  source  = "terraform-aws-modules/eks/aws"
+  version = "~&gt; 20.0"
+
+  cluster_name    = var.cluster_name
+  cluster_version = "1.32"
+
+  vpc_id     = module.vpc.vpc_id
+  subnet_ids = module.vpc.public_subnets
+
+  cluster_endpoint_public_access = true
+
+  enable_cluster_creator_admin_permissions = true
+
+  access_entries = {
+    github-actions = {
+      principal_arn = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/github-actions-ai-reviewer"
+      policy_associations = {
+        admin = {
+          policy_arn   = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+          access_scope = {
+            type = "cluster"
+          }
+        }
+      }
+    }
+  }
+
+  node_security_group_additional_rules = {
+    ingress_nlb_grafana = {
+      description = "Allow NLB to reach Grafana pod"
+      protocol    = "tcp"
+      from_port   = 3000
+      to_port     = 3000
+      type        = "ingress"
+      cidr_blocks = ["0.0.0.0/0"]
+    }
+    ingress_nlb_http = {
+      description = "Allow NLB health checks and HTTP traffic"
+      protocol    = "tcp"
+      from_port   = 80
+      to_port     = 80
+      type        = "ingress"
+      cidr_blocks = ["0.0.0.0/0"]
+    }
+  }
+
+  eks_managed_node_groups = {
+    default = {
+      instance_types = ["t3.medium"]
+
+      min_size     = 1
+      max_size     = 3
+      desired_size = 2
+    }
+  }
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+resource "aws_security_group" "rds" {
+  name        = "${var.cluster_name}-rds-sg"
+  description = "Allow PostgreSQL access from within VPC"
+  vpc_id      = module.vpc.vpc_id
+
+  lifecycle {
+    create_before_destroy = true
+  }
+
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["10.0.0.0/16"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+resource "aws_security_group" "elasticache" {
+  name        = "${var.cluster_name}-redis-sg"
+  description = "Allow Redis access from within VPC"
+  vpc_id      = module.vpc.vpc_id
+
+  lifecycle {
+    create_before_destroy = true
+  }
+
+  ingress {
+    from_port   = 6379
+    to_port     = 6379
+    protocol    = "tcp"
+    cidr_blocks = ["10.0.0.0/16"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+resource "aws_db_subnet_group" "main" {
+  name       = "${var.cluster_name}-db-subnet"
+  subnet_ids = module.vpc.public_subnets
+}
+
+resource "aws_db_instance" "postgres" {
+  identifier        = "${var.cluster_name}-postgres"
+  engine            = "postgres"
+  engine_version    = "15"
+  instance_class    = "db.t3.micro"
+  allocated_storage = 20
+  db_name           = "codereviewer"
+  username          = "dbadmin"
+  password          = var.db_password
+  multi_az          = false
+  publicly_accessible = false
+  skip_final_snapshot = true
+
+  db_subnet_group_name   = aws_db_subnet_group.main.name
+  vpc_security_group_ids = [aws_security_group.rds.id]
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+resource "aws_elasticache_subnet_group" "main" {
+  name       = "${var.cluster_name}-cache-subnet"
+  subnet_ids = module.vpc.public_subnets
+}
+
+resource "aws_elasticache_cluster" "redis" {
+  cluster_id           = "${var.cluster_name}-redis"
+  engine               = "redis"
+  engine_version       = "7.0"
+  node_type            = "cache.t3.micro"
+  num_cache_nodes      = 1
+  parameter_group_name = "default.redis7"
+
+  subnet_group_name  = aws_elasticache_subnet_group.main.name
+  security_group_ids = [aws_security_group.elasticache.id]
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+resource "null_resource" "cleanup_k8s_lb" {
+  depends_on = [module.eks]
+
+  triggers = {
+    cluster_name = var.cluster_name
+    region       = var.region
+  }
+
+  provisioner "local-exec" {
+    when    = destroy
+    command = &lt;&lt;-EOT
+      aws eks update-kubeconfig --name ${self.triggers.cluster_name} --region ${self.triggers.region} 2&gt;/dev/null || true
+      kubectl delete svc --all -A --field-selector spec.type=LoadBalancer 2&gt;/dev/null || true
+      echo "Waiting 30s for NLBs/ELBs to be deprovisioned..."
+      sleep 30
+    EOT
+  }
+}
+
+resource "aws_iam_policy" "lbc" {
+  name        = "${var.cluster_name}-lbc-policy"
+  description = "IAM policy for AWS Load Balancer Controller"
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = [
+          "elasticloadbalancing:*",
+          "ec2:CreateSecurityGroup",
+          "ec2:DeleteSecurityGroup",
+          "ec2:AuthorizeSecurityGroupIngress",
+          "ec2:RevokeSecurityGroupIngress",
+          "ec2:AuthorizeSecurityGroupEgress",
+          "ec2:RevokeSecurityGroupEgress",
+          "ec2:Describe*",
+          "ec2:CreateTags",
+          "ec2:DeleteTags",
+          "iam:CreateServiceLinkedRole",
+          "cognito-idp:DescribeUserPoolClient",
+          "acm:ListCertificates",
+          "acm:DescribeCertificate",
+          "wafv2:GetWebACL",
+          "wafv2:GetWebACLForResource",
+          "wafv2:AssociateWebACL",
+          "wafv2:DisassociateWebACL",
+          "shield:GetSubscriptionState",
+          "shield:DescribeProtection",
+          "shield:CreateProtection",
+          "shield:DeleteProtection"
+        ]
+        Resource = "*"
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "lbc" {
+  policy_arn = aws_iam_policy.lbc.arn
+  role       = module.eks.eks_managed_node_groups["default"].iam_role_name
+}
+
+resource "aws_s3_bucket" "reports" {
+  bucket = "ai-code-reviewer-reports"
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+resource "aws_ecr_repository" "gateway" {
+  name                 = "gateway"
+  image_tag_mutability = "MUTABLE"
+  force_delete         = true
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+resource "aws_ecr_repository" "webhook" {
+  name                 = "webhook"
+  image_tag_mutability = "MUTABLE"
+  force_delete         = true
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+resource "aws_ecr_repository" "orchestrator" {
+  name                 = "orchestrator"
+  image_tag_mutability = "MUTABLE"
+  force_delete         = true
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+resource "aws_ecr_repository" "reviewer" {
+  name                 = "reviewer"
+  image_tag_mutability = "MUTABLE"
+  force_delete         = true
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+resource "aws_ecr_repository" "learner" {
+  name                 = "learner"
+  image_tag_mutability = "MUTABLE"
+  force_delete         = true
+
+  tags = {
+    Environment = var.environment
+  }
+}
+
+resource "aws_ecr_repository" "evaluate" {
+  name                 = "evaluate"
+  image_tag_mutability = "MUTABLE"
+  force_delete         = true
+
+  tags = {
+    Environment = var.environment
+  }
+}</code></pre>
+
+<h4>Line by line</h4>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-8</td><td><code>terraform { required_providers { aws = { source = "hashicorp/aws", version = "~&gt; 5.0" } } }</code></td><td>Declares the <a class="term" href="glossary.html#tf-provider">provider</a> plugin <code>init</code> must download. <code>~&gt; 5.0</code> means "5.x, not 6" (a <a class="term" href="glossary.html#version-constraint">version constraint</a>); today that resolves to 5.100.0.</td></tr>
+<tr><td>10-12</td><td><code>provider "aws" { region = var.region }</code></td><td>Configures the plugin. Credentials come from your AWS CLI profile.</td></tr>
+<tr><td>14</td><td><code>data "aws_caller_identity" "current" {}</code></td><td>A data source: reads (does not create) the identity Terraform runs as. Line 61 uses its <code>account_id</code>, so the file contains no hard-coded account number.</td></tr>
+<tr><td>16-18</td><td><code>module "vpc"</code>, <code>terraform-aws-modules/vpc/aws</code>, <code>~&gt; 5.0</code></td><td>A community <a class="term" href="glossary.html#terraform-module">module</a> that creates a whole network (VPC, subnets, route tables, internet gateway) from a few inputs. Resolves to 5.21.0.</td></tr>
+<tr><td>20-21</td><td><code>name</code>, <code>cidr = "10.0.0.0/16"</code></td><td>The <a class="term" href="glossary.html#vpc">VPC</a> gets the address range 10.0.0.0 to 10.0.255.255 (65,536 addresses).</td></tr>
+<tr><td>23-24</td><td><code>azs</code>, <code>public_subnets</code></td><td>Two <a class="term" href="glossary.html#subnet">subnets</a> of 256 addresses, one in each of two <a class="term" href="glossary.html#availability-zone">availability zones</a> (<code>us-east-1a</code>, <code>us-east-1b</code>). EKS and RDS both require at least two zones.</td></tr>
+<tr><td>26</td><td><code>enable_nat_gateway = false</code></td><td>No <a class="term" href="glossary.html#nat-gateway">NAT gateway</a>, a cost decision (about 32 USD per month each plus traffic). Without it there are no useful private subnets, so everything sits in public subnets.</td></tr>
+<tr><td>27-29</td><td>DNS hostnames, DNS support, <code>map_public_ip_on_launch</code></td><td>Machines get DNS names and a public IP when they start. The nodes need a public IP to pull images and reach OpenAI and GitHub without a NAT gateway.</td></tr>
+<tr><td>31-33</td><td><code>manage_default_security_group</code> with empty rules</td><td>Takes over the VPC's default security group and removes all its rules, so nothing accidentally relies on it.</td></tr>
+<tr><td>35-38</td><td><code>public_subnet_tags</code></td><td><code>kubernetes.io/role/elb = 1</code> tells the AWS Load Balancer Controller "put internet-facing load balancers here"; the cluster tag marks the subnets as usable by this cluster. Without these tags the Ingress gets no address.</td></tr>
+<tr><td>45-50</td><td><code>module "eks"</code>, <code>~&gt; 20.0</code>, <code>cluster_version = "1.32"</code></td><td>Creates the EKS control plane, its IAM roles, security groups and node group (module resolves to 20.37.2). Kubernetes version 1.32.</td></tr>
+<tr><td>52-53</td><td><code>vpc_id</code>, <code>subnet_ids = module.vpc.public_subnets</code></td><td>Puts the cluster and its nodes in the two public subnets. Module outputs are how one module feeds another.</td></tr>
+<tr><td>55</td><td><code>cluster_endpoint_public_access = true</code></td><td>The Kubernetes API can be reached from the internet (still protected by IAM authentication). Needed so you and the GitHub runner can use kubectl; the presenter notes it is not the most secure choice.</td></tr>
+<tr><td>57</td><td><code>enable_cluster_creator_admin_permissions = true</code></td><td>Whoever runs <code>terraform apply</code> becomes cluster admin, so your own kubectl works right away.</td></tr>
+<tr><td>59-71</td><td><code>access_entries</code>, <code>github-actions-ai-reviewer</code>, <code>AmazonEKSClusterAdminPolicy</code></td><td>Lets the IAM role the pipelines assume act as cluster admin, so the deploy job may run <code>kubectl set image</code>. The role name is written into the ARN on line 61.</td></tr>
+<tr><td>73-90</td><td><code>node_security_group_additional_rules</code>: ports 3000 and 80 from <code>0.0.0.0/0</code></td><td>Opens the worker nodes to the internet on port 3000 (Grafana behind its load balancer) and 80 (HTTP and load balancer health checks).</td></tr>
+<tr><td>92-100</td><td><code>eks_managed_node_groups</code>: <code>t3.medium</code>, min 1, max 3, desired 2</td><td>The worker machines: two <code>t3.medium</code> EC2 instances (2 vCPU, 4 GiB each) at the start. Min and max only bound the group; nothing in this project changes the size automatically.</td></tr>
+<tr><td>107-133</td><td><code>aws_security_group "rds"</code>: 5432 from <code>10.0.0.0/16</code></td><td>A <a class="term" href="glossary.html#security-group">security group</a> (AWS firewall) for the database: PostgreSQL's port only from inside the VPC; all outgoing traffic allowed. <code>create_before_destroy</code> avoids a gap when it is replaced.</td></tr>
+<tr><td>135-161</td><td><code>aws_security_group "elasticache"</code>: 6379 from <code>10.0.0.0/16</code></td><td>The same for Redis's port. Incoming traffic only from the VPC; <code>0.0.0.0/0</code> appears only in the egress rule.</td></tr>
+<tr><td>163-166</td><td><code>aws_db_subnet_group "main"</code></td><td>Tells RDS which subnets it may use: both public subnets.</td></tr>
+<tr><td>168-187</td><td><code>aws_db_instance "postgres"</code></td><td>The <a class="term" href="glossary.html#rds">RDS</a> database: PostgreSQL 15, <code>db.t3.micro</code>, 20 GB, database <code>codereviewer</code>, user <code>dbadmin</code>, your password, one zone (<code>multi_az = false</code>), no public address, and no final snapshot on delete (fast teardown, no backup).</td></tr>
+<tr><td>189-192</td><td><code>aws_elasticache_subnet_group "main"</code></td><td>The same idea for Redis: both public subnets.</td></tr>
+<tr><td>194-208</td><td><code>aws_elasticache_cluster "redis"</code></td><td><a class="term" href="glossary.html#elasticache">ElastiCache</a> Redis 7.0, one <code>cache.t3.micro</code> node, default parameter group. Celery's broker.</td></tr>
+<tr><td>210-227</td><td><code>null_resource "cleanup_k8s_lb"</code>, <code>when = destroy</code></td><td>Does nothing at create time. At <code>destroy</code> it runs a local script: update kubeconfig, delete every Service of type LoadBalancer in the cluster, wait 30 s. Load balancers made by Kubernetes are unknown to Terraform and would otherwise block deleting the VPC. It needs the AWS CLI, kubectl and a Unix shell (<code>2&gt;/dev/null</code>, <code>sleep</code>) on the machine running destroy.</td></tr>
+<tr><td>229-266</td><td><code>aws_iam_policy "lbc"</code></td><td>Permissions for the AWS Load Balancer Controller: manage load balancers (<code>elasticloadbalancing:*</code>), security groups, tags, read certificates, WAF and Shield calls. <code>jsonencode</code> turns the HCL map into the JSON policy document.</td></tr>
+<tr><td>268-271</td><td><code>aws_iam_role_policy_attachment "lbc"</code></td><td>Attaches that policy to the <strong>worker nodes'</strong> IAM role. Pods have no AWS identity of their own here, so the controller pod uses its node's role.</td></tr>
+<tr><td>273-279</td><td><code>aws_s3_bucket "reports"</code>, <code>ai-code-reviewer-reports</code></td><td>A storage bucket for reports. No code in the project writes to it.</td></tr>
+<tr><td>281-339</td><td>six <code>aws_ecr_repository</code> blocks</td><td>One image registry each for gateway, webhook, orchestrator, reviewer, learner and evaluate. <code>MUTABLE</code> lets the <code>latest</code> tag move to new images; <code>force_delete = true</code> lets destroy delete repositories that still contain images.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 400" role="img" aria-label="AWS architecture created by main.tf: a VPC 10.0.0.0/16 with two public subnets in two availability zones; one EKS node, one RDS and one ElastiCache are spread across them; ECR repositories and the S3 bucket sit outside the VPC; the internet gateway connects to the internet">
+  <text class="title" x="380" y="22" text-anchor="middle">What terraform apply builds</text>
+  <rect class="zone" x="20" y="40" width="540" height="345" rx="8"/>
+  <text class="label" x="34" y="60">VPC 10.0.0.0/16, no NAT gateway</text>
+  <rect class="zone" x="40" y="75" width="245" height="235" rx="8"/>
+  <text class="label" x="54" y="95">public subnet 10.0.1.0/24 (zone a)</text>
+  <rect class="zone" x="300" y="75" width="245" height="235" rx="8"/>
+  <text class="label" x="314" y="95">public subnet 10.0.2.0/24 (zone b)</text>
+  <rect class="box-ok" x="60" y="110" width="205" height="50" rx="8"/>
+  <text x="162" y="132" text-anchor="middle">EKS node t3.medium</text>
+  <text class="small" x="162" y="149" text-anchor="middle">pods of all services</text>
+  <rect class="box-ok" x="320" y="110" width="205" height="50" rx="8"/>
+  <text x="422" y="132" text-anchor="middle">EKS node t3.medium</text>
+  <text class="small" x="422" y="149" text-anchor="middle">pods of all services</text>
+  <rect class="box" x="60" y="180" width="205" height="50" rx="8"/>
+  <text x="162" y="202" text-anchor="middle">RDS PostgreSQL 15</text>
+  <text class="small" x="162" y="219" text-anchor="middle">db.t3.micro, port 5432</text>
+  <rect class="box" x="320" y="180" width="205" height="50" rx="8"/>
+  <text x="422" y="202" text-anchor="middle">ElastiCache Redis 7.0</text>
+  <text class="small" x="422" y="219" text-anchor="middle">cache.t3.micro, port 6379</text>
+  <text class="small" x="292" y="258" text-anchor="middle">RDS and Redis may use either subnet (subnet groups list both);</text>
+  <text class="small" x="292" y="274" text-anchor="middle">their security groups allow traffic only from 10.0.0.0/16</text>
+  <rect class="box-info" x="40" y="325" width="505" height="44" rx="8"/>
+  <text x="292" y="345" text-anchor="middle">EKS control plane (managed by AWS)</text>
+  <text class="small" x="292" y="361" text-anchor="middle">Kubernetes 1.32, public API endpoint</text>
+  <rect class="box2" x="590" y="50" width="150" height="120" rx="8"/>
+  <text class="title" x="665" y="74" text-anchor="middle">ECR (6 repos)</text>
+  <text class="small" x="665" y="96" text-anchor="middle">gateway, webhook,</text>
+  <text class="small" x="665" y="112" text-anchor="middle">orchestrator, reviewer,</text>
+  <text class="small" x="665" y="128" text-anchor="middle">learner, evaluate</text>
+  <rect class="box2" x="590" y="190" width="150" height="56" rx="8"/>
+  <text x="665" y="214" text-anchor="middle">S3 bucket</text>
+  <text class="small" x="665" y="232" text-anchor="middle">reports (unused)</text>
+  <rect class="box-solid" x="590" y="270" width="150" height="50" rx="8"/>
+  <text class="on-solid" x="665" y="300" text-anchor="middle">Internet</text>
+  <path class="arrow" d="M588,110 H527"/>
+  <text class="small" x="560" y="102" text-anchor="middle">pull</text>
+  <path class="line dashed" d="M588,295 H547"/>
+</svg>
+<figcaption>Two nodes, not one per service: every node runs pods of several services. <strong>Both subnets are public; the database and
+Redis are protected by their security groups and by having no public address, not by a private subnet.</strong></figcaption>
+</figure>
+
+<div class="callout warn"><strong>Video vs repo: a few facts to correct.</strong><ul>
+<li>The two subnets are not "one for the database, one for Redis": both subnet groups list both subnets, and the EKS nodes run in them too.</li>
+<li>The cluster starts with <strong>two</strong> <code>t3.medium</code> nodes (<code>desired_size = 2</code>, maximum 3), not one machine per
+service.</li>
+<li>The Redis rule is not open to everyone: incoming traffic is limited to <code>10.0.0.0/16</code>; only outgoing traffic is unrestricted.</li>
+<li>The README speaks of five ECR repositories; <code>main.tf</code> creates six (the sixth, <code>evaluate</code>, holds the RAGAS image).</li>
+<li>The presenter does not mention the destroy-time <code>null_resource</code> (lines 210-227), the subnet tags (35-38) or that the RDS instance is
+deleted without a final snapshot.</li>
+</ul></div>
+
+<div class="callout warn"><strong>Good to know: two names you may have to change.</strong>
+<ul>
+<li><strong>The role name on line 61</strong> is fixed: <code>github-actions-ai-reviewer</code>. If you give the GitHub Actions role another name
+when you create it (next page), the deploy job will be refused by the cluster until you change this line and apply again.</li>
+<li><strong>The bucket name on line 274</strong> must be unique across all AWS accounts in the world. Anyone who already ran this project owns
+<code>ai-code-reviewer-reports</code>, so your apply will most likely stop with <code>BucketAlreadyExists</code>. Add something personal (for example
+<code>ai-code-reviewer-reports-&lt;your-initials&gt;-2026</code>), or delete the block, since nothing uses the bucket.</li>
+</ul></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Rough monthly cost of the main resources: EKS control plane, two t3.medium nodes, RDS db.t3.micro, ElastiCache cache.t3.micro, load balancers; NAT gateway avoided">
+  <text class="title" x="380" y="22" text-anchor="middle">What costs money while it runs (approximate)</text>
+  <text class="small" x="170" y="56" text-anchor="end">EKS control plane</text>
+  <rect class="box-warn" x="180" y="44" width="292" height="18" rx="4"/>
+  <text class="small" x="480" y="57">~73 USD</text>
+  <text class="small" x="170" y="84" text-anchor="end">2 x t3.medium nodes</text>
+  <rect class="box-warn" x="180" y="72" width="244" height="18" rx="4"/>
+  <text class="small" x="432" y="85">~61 USD</text>
+  <text class="small" x="170" y="112" text-anchor="end">load balancers (2-3)</text>
+  <rect class="box-warn" x="180" y="100" width="200" height="18" rx="4"/>
+  <text class="small" x="388" y="113">~16-25 USD each</text>
+  <text class="small" x="170" y="140" text-anchor="end">RDS db.t3.micro</text>
+  <rect class="box" x="180" y="128" width="52" height="18" rx="4"/>
+  <text class="small" x="240" y="141">~13 USD + storage</text>
+  <text class="small" x="170" y="168" text-anchor="end">ElastiCache t3.micro</text>
+  <rect class="box" x="180" y="156" width="50" height="18" rx="4"/>
+  <text class="small" x="238" y="169">~12 USD</text>
+  <text class="small" x="170" y="196" text-anchor="end">NAT gateway</text>
+  <rect class="box-ok" x="180" y="184" width="128" height="18" rx="4"/>
+  <text class="small ok" x="316" y="197">avoided (~32 USD)</text>
+  <text class="small" x="620" y="80" text-anchor="middle">README estimate:</text>
+  <text class="title" x="620" y="102" text-anchor="middle">about 179 USD / month</text>
+  <text class="small" x="620" y="124" text-anchor="middle">billed per hour</text>
+  <text class="small" x="620" y="140" text-anchor="middle">destroy when done</text>
+</svg>
+<figcaption>Illustrative on-demand prices for us-east-1, rounded; check the AWS pricing pages for your region. <strong>The EKS control plane and
+the nodes dominate; a forgotten cluster costs about 6 USD a day.</strong></figcaption>
+</figure>
+
+<div class="callout"><strong>Good to know: the lock file is ignored.</strong> The repository's <code>.gitignore</code> excludes
+<code>.terraform.lock.hcl</code>, the file that pins the exact provider versions. Every fresh <code>terraform init</code> may therefore pick a newer
+5.x provider and newer module versions within the constraints. The versions checked for this guide were AWS provider 5.100.0, EKS module 20.37.2
+and VPC module 5.21.0, and <code>terraform validate</code> passed with them.</div>
+
+<div class="callout ok"><strong>What you should see</strong> (in this guide's check, without creating anything) <code>terraform init -backend=false</code>
+downloads the provider and both modules and ends with "Terraform has been successfully initialized!", and <code>terraform validate</code> prints
+"Success! The configuration is valid." On the next page, <code>terraform apply</code> asks for the cluster name and password, shows the plan and,
+after 15 to 25 minutes, prints the eight outputs.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Running Terraform with an AWS CLI profile of a different account than the one in your image lines.</li>
+<li>Losing the folder (or the state file) before running <code>destroy</code>: Terraform no longer knows what to delete, and you must clean up by hand.</li>
+<li>A database password with characters RDS refuses (<code>/</code>, <code>@</code>, <code>"</code> or spaces): apply fails on the database after most
+of the other resources were already created. Choose letters and digits.</li>
+</ul></div>
+
+<h3>Lecture 134 · Building the CI/CD Workflows with GitHub Actions</h3>
+<p>The last code lecture. Seven workflow files: one reusable pipeline, one small caller per service, and the weekly evaluation. The presenter compares
+the reusable file to a Jenkins <a class="term" href="glossary.html#shared-library">shared library</a>: write the three stages once, call them five
+times.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 290" role="img" aria-label="Five caller workflows, each filtered on its own service folder, call the reusable service-ci.yml which runs test, then build-and-push to ECR, then deploy with kubectl set image; evaluate.yml is separate and runs on a schedule">
+  <text class="title" x="380" y="22" text-anchor="middle">One reusable pipeline, five callers</text>
+  <rect class="box" x="20" y="45" width="160" height="36" rx="8"/>
+  <text x="100" y="68" text-anchor="middle">gateway.yml</text>
+  <rect class="box" x="20" y="88" width="160" height="36" rx="8"/>
+  <text x="100" y="111" text-anchor="middle">webhook.yml</text>
+  <rect class="box" x="20" y="131" width="160" height="36" rx="8"/>
+  <text x="100" y="154" text-anchor="middle">orchestrator.yml</text>
+  <rect class="box" x="20" y="174" width="160" height="36" rx="8"/>
+  <text x="100" y="197" text-anchor="middle">reviewer.yml</text>
+  <rect class="box" x="20" y="217" width="160" height="36" rx="8"/>
+  <text x="100" y="240" text-anchor="middle">learner.yml</text>
+  <text class="small" x="100" y="274" text-anchor="middle">each: paths services/&lt;name&gt;/**</text>
+  <path class="arrow" d="M182,63 L226,140"/>
+  <path class="arrow" d="M182,106 L226,145"/>
+  <path class="arrow" d="M182,149 H226"/>
+  <path class="arrow" d="M182,192 L226,153"/>
+  <path class="arrow" d="M182,235 L226,158"/>
+  <rect class="zone" x="230" y="45" width="510" height="190" rx="8"/>
+  <text class="label" x="244" y="65">service-ci.yml (on: workflow_call, input service)</text>
+  <rect class="box-info" x="250" y="90" width="140" height="70" rx="8"/>
+  <text class="title" x="320" y="115" text-anchor="middle">test</text>
+  <text class="small" x="320" y="134" text-anchor="middle">pip install, pytest</text>
+  <text class="small" x="320" y="149" text-anchor="middle">if tests/ exists</text>
+  <rect class="box-info" x="420" y="90" width="140" height="70" rx="8"/>
+  <text class="title" x="490" y="115" text-anchor="middle">build-and-push</text>
+  <text class="small" x="490" y="134" text-anchor="middle">docker build, tag</text>
+  <text class="small" x="490" y="149" text-anchor="middle">SHA + latest, ECR</text>
+  <rect class="box-info" x="590" y="90" width="135" height="70" rx="8"/>
+  <text class="title" x="657" y="115" text-anchor="middle">deploy</text>
+  <text class="small" x="657" y="134" text-anchor="middle">kubectl set image</text>
+  <text class="small" x="657" y="149" text-anchor="middle">to the SHA tag</text>
+  <path class="arrow" d="M392,125 H418"/>
+  <path class="arrow" d="M562,125 H588"/>
+  <text class="small" x="575" y="190" text-anchor="middle">build-and-push and deploy: only on push to main</text>
+  <text class="small" x="575" y="206" text-anchor="middle">pull requests run the test job only</text>
+  <rect class="box2" x="230" y="250" width="510" height="30" rx="8"/>
+  <text x="485" y="270" text-anchor="middle">evaluate.yml: separate, Mondays 09:00 UTC or by hand</text>
+</svg>
+<figcaption>The logic lives once in <code>service-ci.yml</code>; each caller only names its service. <strong>Changing the pipeline for all five
+services means editing one file.</strong></figcaption>
+</figure>
+
+<h4>service-ci.yml: the reusable pipeline</h4>
+<pre data-file=".github/workflows/service-ci.yml" data-lang="yaml" data-tag="complete file · repo ec578db"><code>name: Service CI/CD
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        required: true
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        working-directory: services/${{ inputs.service }}
+        run: pip install -r requirements.txt
+      - name: Run tests
+        working-directory: services/${{ inputs.service }}
+        run: if [ -d tests ]; then pytest; fi
+
+  build-and-push:
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push' &amp;&amp; github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push
+        env:
+          ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+          SERVICE: ${{ inputs.service }}
+        run: |
+          docker build -t $ECR_REGISTRY/$SERVICE:$GITHUB_SHA -f ./services/$SERVICE/Dockerfile .
+          docker tag $ECR_REGISTRY/$SERVICE:$GITHUB_SHA $ECR_REGISTRY/$SERVICE:latest
+          docker push $ECR_REGISTRY/$SERVICE:$GITHUB_SHA
+          docker push $ECR_REGISTRY/$SERVICE:latest
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: github.event_name == 'push' &amp;&amp; github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name ${{ secrets.EKS_CLUSTER_NAME }} --region us-east-1
+      - name: Deploy
+        env:
+          ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+          SERVICE: ${{ inputs.service }}
+        run: kubectl set image deployment/$SERVICE $SERVICE=$ECR_REGISTRY/$SERVICE:$GITHUB_SHA</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>name: Service CI/CD</code></td><td>The name shown in the Actions tab.</td></tr>
+<tr><td>3-8</td><td><code>on: workflow_call</code>, input <code>service</code></td><td>Makes this a <a class="term" href="glossary.html#reusable-workflow">reusable workflow</a>: it never starts by itself, other workflows call it and pass the service name as a string.</td></tr>
+<tr><td>10-12</td><td><code>permissions: id-token: write, contents: read</code></td><td><code>contents: read</code> lets the job check out the code. <code>id-token: write</code> lets it ask GitHub for an <a class="term" href="glossary.html#oidc">OIDC</a> token, which AWS exchanges for temporary credentials: no AWS keys are stored in GitHub.</td></tr>
+<tr><td>15-17</td><td>job <code>test</code>, <code>ubuntu-latest</code>, checkout</td><td>A fresh Linux runner gets a copy of the repository.</td></tr>
+<tr><td>19-21</td><td><code>actions/setup-python@v5</code>, <code>"3.11"</code></td><td>The same Python version as the services' Dockerfiles (<code>python:3.11-slim</code>).</td></tr>
+<tr><td>22-24</td><td>Install dependencies in <code>services/${{ inputs.service }}</code></td><td>Installs that service's <code>requirements.txt</code>. This alone catches a broken or missing requirement.</td></tr>
+<tr><td>25-27</td><td><code>if [ -d tests ]; then pytest; fi</code></td><td>Runs pytest only if the service has a <code>tests</code> folder. None has one in the course, so the step does nothing. (If you add tests, also add <code>pytest</code> to that service's requirements.)</td></tr>
+<tr><td>29-32</td><td>job <code>build-and-push</code>, <code>needs: test</code>, <code>if: push to refs/heads/main</code></td><td>Starts only after <code>test</code> succeeded, and only for pushes to <code>main</code>, never for pull requests.</td></tr>
+<tr><td>35-38</td><td><code>aws-actions/configure-aws-credentials@v4</code>, <code>role-to-assume</code>, <code>us-east-1</code></td><td>Exchanges the OIDC token for temporary credentials of the IAM role whose ARN is in the secret <code>AWS_ROLE_ARN</code>. The region is hard-coded.</td></tr>
+<tr><td>39</td><td><code>aws-actions/amazon-ecr-login@v2</code></td><td>Logs Docker in to your ECR registry.</td></tr>
+<tr><td>40-43</td><td><code>env: ECR_REGISTRY</code>, <code>SERVICE</code></td><td>Builds the registry address from the secret <code>AWS_ACCOUNT_ID</code> and the region.</td></tr>
+<tr><td>45</td><td><code>docker build -t $ECR_REGISTRY/$SERVICE:$GITHUB_SHA -f ./services/$SERVICE/Dockerfile .</code></td><td>Builds the image with the repository root as build context (the Dockerfiles copy <code>services/&lt;name&gt;/</code> and, for the webhook, <code>db/</code>) and tags it with the commit hash.</td></tr>
+<tr><td>46-48</td><td><code>docker tag ... :latest</code>, two <code>docker push</code></td><td>Adds the <code>latest</code> tag and pushes both. The manifests and the migration Job use <code>latest</code>; the deploy step uses the hash.</td></tr>
+<tr><td>50-59</td><td>job <code>deploy</code>, <code>needs: build-and-push</code></td><td>Same conditions; assumes the role again (each job runs on a new runner, so credentials do not carry over). No ECR login is needed here.</td></tr>
+<tr><td>60-61</td><td><code>aws eks update-kubeconfig --name ${{ secrets.EKS_CLUSTER_NAME }}</code></td><td>Writes a kubeconfig for your cluster, so kubectl on the runner talks to EKS. The cluster lets the role in because of the access entry in <code>main.tf</code>.</td></tr>
+<tr><td>62-66</td><td><code>kubectl set image deployment/$SERVICE $SERVICE=...:$GITHUB_SHA</code></td><td>Points the container named like the service, in the Deployment named like the service, at the new image. Kubernetes then replaces the pods one by one. The worker Deployments are not updated here (they keep running the image they started with until restarted).</td></tr>
+</table></div>
+
+<div class="callout"><strong>Good to know: what actionlint reported.</strong> The 21 notes are shellcheck's SC2086: variables such as
+<code>$ECR_REGISTRY</code> and <code>$SERVICE</code> are used without quotes. With these values (no spaces) it causes no harm; writing
+<code>"$ECR_REGISTRY/$SERVICE:$GITHUB_SHA"</code> silences them. Also: <code>kubectl set image</code> fails with "not found" if the Deployment has not
+been applied yet, so the very first pipeline run's deploy job can fail until the manifests are in the cluster.</div>
+
+<h4>gateway.yml and the four other callers</h4>
+<pre data-file=".github/workflows/gateway.yml" data-lang="yaml" data-tag="complete file · repo ec578db"><code>name: Gateway CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths: ["services/gateway/**"]
+  pull_request:
+    branches: [main]
+    paths: ["services/gateway/**"]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/service-ci.yml
+    with:
+      service: gateway
+    secrets: inherit</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-6</td><td><code>push</code> to <code>main</code>, <code>paths: ["services/gateway/**"]</code></td><td>Runs on pushes to <code>main</code> whose commits change at least one file under <code>services/gateway/</code> (<code>**</code> means any depth). A <a class="term" href="glossary.html#paths-filter">path filter</a>.</td></tr>
+<tr><td>7-9</td><td><code>pull_request</code> to <code>main</code>, same paths</td><td>Also runs for pull requests that touch the gateway; only the test job does anything then.</td></tr>
+<tr><td>11-13</td><td><code>permissions</code></td><td>A called workflow cannot have more permissions than its caller, so the caller must grant <code>id-token: write</code> too.</td></tr>
+<tr><td>16-20</td><td>job <code>ci</code>, <code>uses: ./.github/workflows/service-ci.yml</code>, <code>with: service: gateway</code>, <code>secrets: inherit</code></td><td>Calls the reusable file from the same repository, passes the service name, and hands over all repository secrets (otherwise the called workflow sees none).</td></tr>
+</table></div>
+<p><code>webhook.yml</code>, <code>orchestrator.yml</code>, <code>reviewer.yml</code> and <code>learner.yml</code> were compared with a script: they
+differ from <code>gateway.yml</code> only in the workflow name, the path and the service name.</p>
+<pre data-file=".github/workflows/webhook.yml" data-lang="yaml" data-tag="complete file"><code>name: Webhook CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths: ["services/webhook/**"]
+  pull_request:
+    branches: [main]
+    paths: ["services/webhook/**"]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/service-ci.yml
+    with:
+      service: webhook
+    secrets: inherit</code></pre>
+<pre data-file=".github/workflows/orchestrator.yml" data-lang="yaml" data-tag="complete file"><code>name: Orchestrator CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths: ["services/orchestrator/**"]
+  pull_request:
+    branches: [main]
+    paths: ["services/orchestrator/**"]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/service-ci.yml
+    with:
+      service: orchestrator
+    secrets: inherit</code></pre>
+<pre data-file=".github/workflows/reviewer.yml" data-lang="yaml" data-tag="complete file"><code>name: Reviewer CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths: ["services/reviewer/**"]
+  pull_request:
+    branches: [main]
+    paths: ["services/reviewer/**"]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/service-ci.yml
+    with:
+      service: reviewer
+    secrets: inherit</code></pre>
+<pre data-file=".github/workflows/learner.yml" data-lang="yaml" data-tag="complete file"><code>name: Learner CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths: ["services/learner/**"]
+  pull_request:
+    branches: [main]
+    paths: ["services/learner/**"]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/service-ci.yml
+    with:
+      service: learner
+    secrets: inherit</code></pre>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Decision tree for the gateway pipeline: does any pushed commit change a file under services/gateway? If not, nothing runs. If yes and it is a pull request, only test runs; if it is a push to main, test, build-and-push and deploy run">
+  <text class="title" x="380" y="22" text-anchor="middle">Will the gateway pipeline run?</text>
+  <rect class="box-info" x="230" y="40" width="300" height="50" rx="8"/>
+  <text x="380" y="62" text-anchor="middle">Do the commits change a file</text>
+  <text x="380" y="80" text-anchor="middle">under services/gateway/ ?</text>
+  <rect class="box" x="20" y="130" width="200" height="50" rx="8"/>
+  <text x="120" y="152" text-anchor="middle">no: nothing runs</text>
+  <text class="small" x="120" y="170" text-anchor="middle">however you staged it</text>
+  <rect class="box-info" x="290" y="130" width="180" height="50" rx="8"/>
+  <text x="380" y="160" text-anchor="middle">yes: which event?</text>
+  <path class="arrow" d="M300,92 L180,128"/>
+  <path class="arrow" d="M380,92 V128"/>
+  <rect class="box-warn" x="190" y="210" width="220" height="50" rx="8"/>
+  <text x="300" y="232" text-anchor="middle">pull request to main</text>
+  <text class="small" x="300" y="250" text-anchor="middle">test job only</text>
+  <rect class="box-ok" x="440" y="210" width="300" height="50" rx="8"/>
+  <text x="590" y="232" text-anchor="middle">push to main</text>
+  <text class="small" x="590" y="250" text-anchor="middle">test, build-and-push, deploy</text>
+  <path class="arrow" d="M350,182 L310,208"/>
+  <path class="arrow" d="M420,182 L560,208"/>
+  <text class="small" x="600" y="120">deploy.txt trick: change</text>
+  <text class="small" x="600" y="136">the number in it, commit,</text>
+  <text class="small" x="600" y="152">push: the filter matches</text>
+</svg>
+<figcaption>The filter looks at which files the pushed commits change. <strong><code>git add .</code> triggers the pipeline just as well as
+<code>git add services/gateway</code>, as long as something in that folder changed.</strong></figcaption>
+</figure>
+
+<div class="callout warn"><strong>Video vs GitHub docs: <code>git add .</code> does trigger the pipeline.</strong> The presenter says you must
+stage only the service folder (<code>git add services/gateway</code>) because <code>git add .</code> would not start the pipeline. GitHub's path
+filter only compares the files changed by the pushed commits with the pattern; how you staged them does not matter. What matters is that one push
+changing several service folders starts several pipelines at once.</div>
+
+<div class="callout"><strong>Good to know: the <code>deploy.txt</code> trick.</strong> Every service folder contains a <code>deploy.txt</code> with a
+number (<code>6666</code> in the repository). The application never reads it. The presenter edits the number when he wants to re-run a service's
+pipeline without touching code: change it, commit, push, and the path filter matches. On GitHub you could instead add <code>workflow_dispatch:</code> to
+the caller's <code>on:</code> block and get a "Run workflow" button.</div>
+
+<h4>evaluate.yml: the weekly evaluation</h4>
+<pre data-file=".github/workflows/evaluate.yml" data-lang="yaml" data-tag="complete file · repo ec578db"><code>name: Evaluate
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push evaluate image
+        env:
+          ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+        run: |
+          docker build -t $ECR_REGISTRY/evaluate:latest -f scripts/Dockerfile .
+          docker push $ECR_REGISTRY/evaluate:latest
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name ${{ secrets.EKS_CLUSTER_NAME }} --region us-east-1
+
+      - name: Delete old job if exists
+        run: kubectl delete job evaluate --ignore-not-found
+
+      - name: Run evaluation job
+        env:
+          ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+        run: |
+          sed "s|IMAGE_PLACEHOLDER|$ECR_REGISTRY/evaluate:latest|g" infra/k8s/evaluate-job.yaml | kubectl apply -f -
+
+      - name: Wait for job
+        run: kubectl wait --for=condition=complete --for=condition=failed job/evaluate --timeout=600s
+
+      - name: Print logs
+        if: always()
+        run: kubectl logs job/evaluate
+
+      - name: Cleanup
+        if: always()
+        run: kubectl delete job evaluate --ignore-not-found</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>4-5</td><td><code>schedule: cron: "0 9 * * 1"</code></td><td>A <a class="term" href="glossary.html#cron-expression">cron expression</a>: minute 0, hour 9, any day of month, any month, weekday 1 (Monday). GitHub uses UTC, so every Monday at 09:00 UTC (14:30 in India). Scheduled runs can start some minutes late.</td></tr>
+<tr><td>6</td><td><code>workflow_dispatch:</code></td><td>Adds a <a class="term" href="glossary.html#workflow-dispatch">"Run workflow" button</a> for manual runs.</td></tr>
+<tr><td>8-10</td><td><code>permissions</code></td><td>OIDC token and read access, as in the service pipeline.</td></tr>
+<tr><td>18-23</td><td>assume role, ECR login</td><td>Same as <code>service-ci.yml</code>.</td></tr>
+<tr><td>25-30</td><td><code>docker build ... -f scripts/Dockerfile .</code>, push <code>evaluate:latest</code></td><td>Builds the RAGAS image (the sixth ECR repository) and pushes it. Only the <code>latest</code> tag.</td></tr>
+<tr><td>32-33</td><td>Update kubeconfig</td><td>Connects kubectl on the runner to the cluster.</td></tr>
+<tr><td>35-36</td><td><code>kubectl delete job evaluate --ignore-not-found</code></td><td>Removes last week's Job, because a finished Job cannot be started again under the same name.</td></tr>
+<tr><td>38-42</td><td><code>sed "s|IMAGE_PLACEHOLDER|$ECR_REGISTRY/evaluate:latest|g" ... | kubectl apply -f -</code></td><td>Replaces the placeholder in <code>evaluate-job.yaml</code> with the real image address on the fly and pipes the result into kubectl (<code>-f -</code> reads from standard input). The file in the repository stays unchanged.</td></tr>
+<tr><td>44-45</td><td><code>kubectl wait ... job/evaluate --timeout=600s</code></td><td>Waits up to 10 minutes for the Job to end, either completed or failed.</td></tr>
+<tr><td>47-49</td><td><code>if: always()</code>, <code>kubectl logs job/evaluate</code></td><td>Prints the script's output (the faithfulness and answer-relevancy scores) into the workflow log, even if an earlier step failed. That log is the only place the scores appear.</td></tr>
+<tr><td>51-53</td><td>Cleanup, <code>if: always()</code></td><td>Deletes the Job again.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Sequence: the GitHub runner asks GitHub for an OIDC token, sends it to AWS STS which checks the trust policy and returns temporary credentials for the role, the runner pushes to ECR and calls the EKS API, which applies the evaluate Job; the pod reads RDS inside the VPC">
+  <text class="title" x="380" y="22" text-anchor="middle">evaluate.yml in time order (no AWS keys stored)</text>
+  <text class="label" x="80" y="50" text-anchor="middle">GitHub runner</text>
+  <text class="label" x="250" y="50" text-anchor="middle">GitHub OIDC</text>
+  <text class="label" x="420" y="50" text-anchor="middle">AWS STS / ECR</text>
+  <text class="label" x="600" y="50" text-anchor="middle">EKS cluster</text>
+  <path class="line dashed" d="M80,58 V285"/>
+  <path class="line dashed" d="M250,58 V285"/>
+  <path class="line dashed" d="M420,58 V285"/>
+  <path class="line dashed" d="M600,58 V285"/>
+  <path class="arrow" d="M82,80 H248"/>
+  <text class="small" x="165" y="74" text-anchor="middle">1 request token</text>
+  <path class="arrow" d="M248,104 H82"/>
+  <text class="small" x="165" y="98" text-anchor="middle">2 signed JWT</text>
+  <path class="arrow" d="M82,130 H418"/>
+  <text class="small" x="250" y="124" text-anchor="middle">3 AssumeRoleWithWebIdentity (AWS_ROLE_ARN)</text>
+  <path class="arrow-ok" d="M418,154 H82"/>
+  <text class="small" x="250" y="148" text-anchor="middle">4 temporary credentials</text>
+  <path class="arrow" d="M82,180 H418"/>
+  <text class="small" x="250" y="174" text-anchor="middle">5 push evaluate:latest</text>
+  <path class="arrow" d="M82,208 H598"/>
+  <text class="small" x="340" y="202" text-anchor="middle">6 delete old Job, apply new Job, wait</text>
+  <rect class="box-info" x="610" y="215" width="140" height="44" rx="8"/>
+  <text x="680" y="234" text-anchor="middle">evaluate pod</text>
+  <text class="small" x="680" y="250" text-anchor="middle">reads RDS, scores</text>
+  <path class="arrow" d="M598,272 H82"/>
+  <text class="small" x="340" y="266" text-anchor="middle">7 kubectl logs: scores into the Actions log</text>
+</svg>
+<figcaption>Steps 1-4 happen in every job that uses <code>configure-aws-credentials</code>. <strong>The scoring runs inside the cluster, next to the
+database; the runner only orchestrates it.</strong></figcaption>
+</figure>
+
+<div class="callout warn"><strong>Good to know: the role behind <code>AWS_ROLE_ARN</code> is very powerful.</strong> On the next page the
+course creates the IAM role <code>github-actions-ai-reviewer</code> with the <code>AdministratorAccess</code> policy and a trust policy whose
+repository and branch conditions are left empty. That means any workflow allowed to use the role can do anything in your AWS account. For anything
+beyond a short experiment, restrict the trust policy to your repository and the <code>main</code> branch (the <code>sub</code> claim, for example
+<code>repo:&lt;user&gt;/&lt;repo&gt;:ref:refs/heads/main</code>) and give the role only ECR push and EKS describe rights. Three repository secrets are
+read by the workflows: <code>AWS_ROLE_ARN</code>, <code>AWS_ACCOUNT_ID</code> and <code>EKS_CLUSTER_NAME</code>.</div>
+
+<div class="callout"><strong>Good to know: the manifests are applied by hand.</strong> No workflow runs <code>kubectl apply</code> on
+<code>infra/k8s/</code>; the presenter prefers to apply them himself and mentions an extra workflow that applies changed manifests as an option.
+If you edit a manifest (for example the replicas), apply it yourself. Also, at the end of the lecture he repeats the warning from lecture 127: in
+your own repository, keep it private and add <code>infra/k8s/secret.yaml</code> to <code>.gitignore</code>.</div>
+
+<div class="callout ok"><strong>What you should see</strong> (after you push the code on the next page) the Actions tab lists "Gateway CI/CD",
+"Webhook CI/CD" and the other three, each with the jobs <code>ci / test</code>, <code>ci / build-and-push</code> and <code>ci / deploy</code>, and
+"Evaluate" with a "Run workflow" button. In this guide's check, <code>actionlint</code> found no errors in the seven files.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Workflows in the wrong folder (<code>.github/workflow/</code> or <code>github/workflows/</code>): GitHub ignores them silently.</li>
+<li>A missing secret: <code>configure-aws-credentials</code> fails with "Could not assume role" or the registry address starts with
+<code>.dkr.ecr</code> (empty account).</li>
+<li>Forgetting <code>secrets: inherit</code> in a caller: the reusable workflow sees empty secrets.</li>
+<li>A pushed change only in <code>infra/</code> or <code>monitoring/</code>: no pipeline runs, which is expected.</li>
+</ul></div>
+
+<h2>What you built</h2>
+<p>All the files that turn five Docker images into a running system on AWS, still without creating anything. Twelve manifests describe 19
+Kubernetes objects: shared settings and secrets, a one-off migration Job, five Deployments with internal Services, two Celery workers, an
+autoscaler, an evaluation Job and a public entry through an AWS load balancer. Three Terraform files describe the network, the EKS cluster with two
+<code>t3.medium</code> nodes, PostgreSQL, Redis, the load balancer permissions, a bucket and six image registries. Seven workflows test, build, push
+and roll out each service on every push to <code>main</code>, and evaluate the review quality every Monday. Along the way you found what to change
+before deploying: the account and region in eight image lines, the bucket name, the role name, and the missing metrics-server and learner task.</p>
+<div class="recap"><strong>Recap</strong><ul>
+<li><code>app-config</code> (ConfigMap) and <code>app-secrets</code> (Secret) reach every pod through <code>envFrom</code>; the four
+<code>*_SERVICE_URL</code> entries are never read, and every pod sees every secret.</li>
+<li><code>db-migrate</code> runs <code>alembic upgrade head</code> once from the webhook image (which contains <code>/db</code>); <code>evaluate</code>
+runs RAGAS in the cluster, its image filled in by <code>evaluate.yml</code> with <code>sed</code>.</li>
+<li>Gateway and webhook, orchestrator, reviewer, learner: 2 replicas, 200m/256Mi requests, <code>/health</code> probes, ClusterIP Services on
+8000-8004. The gateway is exposed twice (Ingress ALB and <code>gateway-lb</code>); one is enough.</li>
+<li>Workers: <code>celery -A worker worker -Q webhook</code> (2 pods) and <code>-Q learning</code> (1 pod, but the learner's code has no task to run).</li>
+<li>HPA: orchestrator 2 to 6 pods at 70% CPU, which only works after installing metrics-server.</li>
+<li>Terraform: variables <code>region</code>, <code>cluster_name</code>, <code>db_password</code>, <code>environment</code>; eight outputs; VPC with two
+public subnets and no NAT gateway; EKS 1.32 with 2 x <code>t3.medium</code>; RDS PostgreSQL 15; ElastiCache Redis 7.0; LBC policy on the node role;
+S3 bucket (rename it); six ECR repositories; a destroy-time cleanup of LoadBalancer Services.</li>
+<li>CI/CD: <code>service-ci.yml</code> (test, build-and-push, deploy with OIDC), five callers with path filters and <code>secrets: inherit</code>,
+<code>evaluate.yml</code> on Mondays 09:00 UTC; <code>git add .</code> triggers pipelines too; <code>deploy.txt</code> forces a run.</li>
+<li>Checked for this guide: kubeconform (19 resources valid), terraform validate (valid), actionlint (no errors). Not checked: anything that
+needs AWS.</li>
+</ul></div>
+
+<nav class="pager">
+<a class="prev" href="31-p08-orchestrator-reviewer-learner-eval.html"><small>← Previous · Step 31</small>Project 8 · Orchestrator, reviewer, learner, monitoring and LLM evaluation</a>
+<a class="next" href="33-p08-deploy-test-cleanup.html"><small>Next · Step 33 →</small>Project 8 · GitHub App, terraform apply, deploy to EKS, test and clean up</a>
+</nav>
+</main>
+</body>
+</html>

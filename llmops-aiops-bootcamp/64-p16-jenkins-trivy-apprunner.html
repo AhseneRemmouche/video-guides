@@ -1,0 +1,625 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>64 · Project 16 · GitHub, Dockerfile, Jenkins, Trivy, ECR, App Runner and clean-up</title>
+<meta name="description" content="Jenkins in Docker with the host&#x27;s Docker socket, a GitHub token, a three-stage Jenkinsfile that builds, scans with Trivy and pushes to ECR, an App Runner deployment, real costs, and the clean-up.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261218">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261218" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">LLMOps &amp; AIOps Bootcamp · Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 64/68</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 64 of 68 · Section 17 · lectures 267-272</div>
+  <h1>Project 16 · GitHub, Dockerfile, Jenkins, Trivy, ECR, App Runner and clean-up</h1>
+  <p class="lead">Jenkins in Docker with the host&#x27;s Docker socket, a GitHub token, a three-stage Jenkinsfile that builds, scans with Trivy and pushes to ECR, an App Runner deployment, real costs, and the clean-up.</p>
+  <span class="video-link extra">Udemy · 6 lectures · 1 h 01</span>
+</section>
+<p>The chatbot works on your computer. The last six lectures deliver it: the code goes to <a class="term" href="glossary.html#github">GitHub</a>,
+a <a class="term" href="glossary.html#dockerfile">Dockerfile</a> packs it into an image, and <a class="term" href="glossary.html#jenkins">Jenkins</a>,
+running in a Docker container on your PC, pulls the code, builds the image, scans it with <a class="term" href="glossary.html#trivy">Trivy</a>,
+pushes it to Amazon <a class="term" href="glossary.html#ecr">ECR</a> and tells <a class="term" href="glossary.html#app-runner">AWS App Runner</a>
+to deploy it. The section ends with the clean-up, so nothing keeps costing money.</p>
+<p>Most of this is console clicking and copying commands from the repository's <code>FULL_DOCUMENTATION.md</code>. This page lists every step,
+explains each file line by line, and adds what the video does not say: what the Docker socket really does, why the scan never stops a build,
+how broad the permissions are, what App Runner really costs, and that <strong>App Runner no longer accepts new customers</strong>.</p>
+
+<div class="callout warn"><strong>Educational project, not medical advice.</strong> Deploying the chatbot on a public URL does not make it a
+medical service. If you leave it online, keep the notice on the page (the Project Build version shows one) and do not present its answers as
+advice.</div>
+
+<div class="callout warn"><strong>Video vs today: AWS App Runner is closed to new customers.</strong> AWS's App Runner availability page
+says the service no longer accepts new customers; existing customers can keep using it, and AWS recommends
+<strong>Amazon ECS Express Mode</strong> for new deployments. If your AWS account never used App Runner, lecture 271 cannot be followed as
+recorded. Everything up to the push to ECR still works the same way; for the last step, see "Today: ECS Express Mode" at the end of
+lecture 271 below (not tested in this guide).</div>
+
+<h2>The concepts the instructor introduces</h2>
+
+<h3>Docker socket: Jenkins drives your Docker</h3>
+<details class="primer"><summary>New to the Docker socket? Why one file mount gives a container Docker powers</summary>
+<p>The <code>docker</code> command is only a client. It sends requests ("build this", "push that") to the Docker <em>daemon</em>, the background
+service that really builds and runs containers. On Linux (and inside Docker Desktop's Linux VM) the daemon listens on a file,
+<code>/var/run/docker.sock</code>, the <a class="term" href="glossary.html#docker-socket">Docker socket</a>.</p>
+<p>Mounting that file into the Jenkins container (<code>-v /var/run/docker.sock:/var/run/docker.sock</code>) lets the <code>docker</code> command
+inside Jenkins talk to <em>your</em> daemon. Images that Jenkins builds appear in your Docker Desktop. This is often called
+"Docker-outside-of-Docker". Real <a class="term" href="glossary.html#docker-in-docker">Docker-in-Docker</a> would run a second, separate
+daemon inside the container.</p>
+</details>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Socket mount versus real Docker in Docker: on the left, the Jenkins container has only the docker client and talks through the mounted socket to the single Docker daemon on the host, which builds the images; on the right, real Docker in Docker runs a second daemon inside a privileged container with its own image storage">
+  <text class="title" x="380" y="22" text-anchor="middle">What the course does vs what "Docker-in-Docker" means</text>
+  <rect class="zone" x="10" y="40" width="360" height="220" rx="8"/><text class="label" x="190" y="58" text-anchor="middle">Course: socket mount (one daemon)</text>
+  <rect class="box" x="30" y="72" width="150" height="70" rx="8"/><text x="105" y="96" text-anchor="middle">jenkins-dind</text><text class="small" x="105" y="114" text-anchor="middle">docker client only</text><text class="small" x="105" y="130" text-anchor="middle">+ trivy, aws</text>
+  <rect class="box-solid" x="210" y="160" width="146" height="60" rx="8"/><text class="on-solid" x="283" y="184" text-anchor="middle">your Docker daemon</text><text class="small on-solid" x="283" y="202" text-anchor="middle">builds, stores images</text>
+  <path class="arrow-accent" d="M182,110 C240,110 280,130 283,158"/><text class="small accent" x="236" y="104">docker.sock</text>
+  <text class="small" x="105" y="190" text-anchor="middle">images appear in</text><text class="small" x="105" y="206" text-anchor="middle">Docker Desktop</text>
+  <rect class="zone" x="390" y="40" width="360" height="220" rx="8"/><text class="label" x="570" y="58" text-anchor="middle">Real Docker-in-Docker (two daemons)</text>
+  <rect class="box" x="410" y="72" width="320" height="110" rx="8"/><text x="570" y="92" text-anchor="middle">privileged container</text>
+  <rect class="box-solid" x="430" y="104" width="140" height="56" rx="8"/><text class="small on-solid" x="500" y="128" text-anchor="middle">second daemon</text><text class="small on-solid" x="500" y="144" text-anchor="middle">own image storage</text>
+  <rect class="box2" x="590" y="104" width="124" height="56" rx="8"/><text class="small" x="652" y="128" text-anchor="middle">/var/lib/docker</text><text class="small" x="652" y="144" text-anchor="middle">inside</text>
+  <rect class="box-solid" x="490" y="200" width="160" height="44" rx="8"/><text class="small on-solid" x="570" y="226" text-anchor="middle">host daemon (separate)</text>
+</svg>
+<figcaption>The course's Dockerfile and run command contain parts of both (<code>--privileged</code>, <code>VOLUME /var/lib/docker</code>), but
+only the socket mount is used. <strong>Anyone who controls Jenkins controls your whole Docker</strong>, so keep Jenkins on localhost.</figcaption>
+</figure>
+
+<h3>The pipeline and its credentials</h3>
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="The Jenkinsfile's three stages and the credentials each one uses: stage 1 Clone GitHub Repo with credential github-token, a GitHub personal access token; stage 2 Build Scan Push with credential aws-token, an IAM access key, running aws ecr login, docker build, trivy, docker tag and docker push; stage 3 Deploy to App Runner with aws-token, running list-services and start-deployment">
+  <text class="title" x="380" y="22" text-anchor="middle">Three stages, two credentials</text>
+  <rect class="box2" x="14" y="50" width="220" height="150" rx="8"/><text x="124" y="72" text-anchor="middle">1 Clone GitHub Repo</text>
+  <text class="small mono" x="28" y="100">checkout scmGit(...)</text><text class="small" x="28" y="124">branch */main</text><text class="small" x="28" y="144">copies the repo into</text><text class="small" x="28" y="160">the Jenkins workspace</text>
+  <rect class="box" x="270" y="50" width="220" height="150" rx="8"/><text x="380" y="72" text-anchor="middle">2 Build, Scan, Push</text>
+  <text class="small mono" x="284" y="96">aws ecr get-login-password</text><text class="small mono" x="284" y="114">docker build</text><text class="small mono" x="284" y="132">trivy image ... || true</text><text class="small mono" x="284" y="150">docker tag, docker push</text><text class="small mono" x="284" y="168">archiveArtifacts</text>
+  <rect class="box-ok" x="526" y="50" width="220" height="150" rx="8"/><text x="636" y="72" text-anchor="middle">3 Deploy to App Runner</text>
+  <text class="small mono" x="540" y="100">aws apprunner</text><text class="small mono" x="540" y="118">  list-services</text><text class="small mono" x="540" y="140">aws apprunner</text><text class="small mono" x="540" y="158">  start-deployment</text>
+  <path class="arrow" d="M236,125 H268"/><path class="arrow" d="M492,125 H524"/>
+  <rect class="box-warn" x="14" y="230" width="220" height="50" rx="8"/><text x="124" y="252" text-anchor="middle">github-token</text><text class="small" x="124" y="268" text-anchor="middle">GitHub personal access token</text>
+  <rect class="box-warn" x="270" y="230" width="476" height="50" rx="8"/><text x="508" y="252" text-anchor="middle">aws-token</text><text class="small" x="508" y="268" text-anchor="middle">IAM user access key (AWS Credentials plugin), used by stages 2 and 3</text>
+  <path class="arrow dashed" d="M124,228 V202"/><path class="arrow dashed" d="M380,228 V202"/><path class="arrow dashed" d="M636,228 V202"/>
+</svg>
+<figcaption>The secrets live in Jenkins' credential store, never in the Jenkinsfile, which is committed. <strong>The Jenkinsfile only names
+them by ID.</strong></figcaption>
+</figure>
+
+<h2>What you will do</h2>
+<ul>
+<li>Push the project to GitHub and write the Dockerfile.</li>
+<li>Build and start a Jenkins container that can use your Docker, and finish the Jenkins setup.</li>
+<li>Connect Jenkins to GitHub with a token, and run the first stage.</li>
+<li>Install Trivy and the AWS CLI in Jenkins, create an IAM user and an ECR repository, and run build, scan and push.</li>
+<li>Create the App Runner service and redeploy from Jenkins.</li>
+<li>Delete everything that costs money or holds credentials.</li>
+</ul>
+
+<h2>Lesson by lesson</h2>
+
+<h3>Lecture 267 · Code Versioning &amp; Dockerfile</h3>
+<p>The presenter installs Git, creates a public GitHub repository without a README (so GitHub shows the commands to push an existing folder),
+adds a <code>.gitignore</code> and pushes. The push is "around 20 MB" because the PDF and the vector store are committed.</p>
+<pre data-file=".gitignore" data-lang="text" data-tag="As in the video"><code>venv/
+logs/
+RAG_Medcal_Chatbot.egg-info/
+.env</code></pre>
+<pre data-file="terminal" data-lang="sh" data-tag="As in the video (FULL_DOCUMENTATION, your user name)"><code>git init
+git branch -M main
+git remote add origin https://github.com/YOUR_GITHUB_USER/RAG-MEDICAL-CHATBOT.git
+git status                  # .env must NOT be listed
+git add .
+git commit -m "first commit"
+git push origin main</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>gitignore 1-4</td><td><code>venv/</code>, <code>logs/</code>, <code>RAG_Medcal_Chatbot.egg-info/</code>, <code>.env</code></td><td>Never pushed: the packages, the logs, pip's metadata, and the token. <code>data/</code> and <code>vectorstore/</code> are <em>not</em> ignored on purpose: Jenkins builds the image from the GitHub copy, and the app needs the index.</td></tr>
+<tr><td>push 1-3</td><td><code>git init</code>, <code>git branch -M main</code>, <code>git remote add origin ...</code></td><td>Make the folder a repository, name the branch <code>main</code> (the Jenkinsfile expects it), and link it to GitHub.</td></tr>
+<tr><td>push 4</td><td><code>git status</code></td><td>Added in this guide: check that <code>.env</code> is not listed before you add anything.</td></tr>
+<tr><td>push 5-7</td><td><code>git add .</code>, <code>git commit</code>, <code>git push origin main</code></td><td>Upload. GitHub asks you to sign in the first time.</td></tr>
+</table></div>
+<figure class="diagram">
+<svg viewBox="0 0 760 220" role="img" aria-label="Git flow: the working folder with app, data, vectorstore, Dockerfile and Jenkinsfile goes through git add and commit into the local repository and through git push to the GitHub repository; venv, logs, egg-info and .env stay behind because of .gitignore; Jenkins later clones from GitHub">
+  <text class="title" x="380" y="22" text-anchor="middle">What reaches GitHub, and from there Jenkins</text>
+  <rect class="box" x="14" y="50" width="210" height="110" rx="8"/><text x="119" y="72" text-anchor="middle">project folder</text>
+  <text class="small" x="28" y="96">app/ data/ vectorstore/</text><text class="small" x="28" y="114">Dockerfile Jenkinsfile</text><text class="small" x="28" y="132">setup.py requirements.txt</text>
+  <rect class="box2" x="274" y="70" width="170" height="60" rx="8"/><text x="359" y="96" text-anchor="middle">local repo</text><text class="small" x="359" y="114" text-anchor="middle">git add + commit</text>
+  <rect class="box-info" x="494" y="70" width="120" height="60" rx="8"/><text x="554" y="96" text-anchor="middle">GitHub</text><text class="small" x="554" y="114" text-anchor="middle">git push</text>
+  <rect class="box" x="654" y="70" width="92" height="60" rx="8"/><text x="700" y="96" text-anchor="middle">Jenkins</text><text class="small" x="700" y="114" text-anchor="middle">clone</text>
+  <path class="arrow" d="M226,100 H272"/><path class="arrow" d="M446,100 H492"/><path class="arrow" d="M616,100 H652"/>
+  <rect class="box-bad" x="14" y="176" width="210" height="34" rx="8"/><text class="small" x="119" y="198" text-anchor="middle">venv/ logs/ egg-info/ .env stay local</text>
+  <path class="arrow-bad dashed" d="M119,162 V174"/>
+</svg>
+<figcaption>Jenkins never sees your PC's folder, only GitHub. <strong>Whatever the image needs must be committed</strong>, and whatever is secret
+must not be.</figcaption>
+</figure>
+<p>Then the Dockerfile, copied from the repository:</p>
+<pre data-file="Dockerfile" data-lang="text" data-tag="As in the video"><code>## Parent image
+FROM python:3.10-slim
+
+## Essential environment variables
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+## Work directory inside the docker container
+WORKDIR /app
+
+## Installing system dependencies
+RUN apt-get update &amp;&amp; apt-get install -y \
+    build-essential \
+    curl \
+    &amp;&amp; rm -rf /var/lib/apt/lists/*
+
+## Copying all contents from local to container
+COPY . .
+
+## Install Python dependencies
+RUN pip install --no-cache-dir -e .
+
+## Expose only flask port
+EXPOSE 5000
+
+## Run the Flask app
+CMD ["python", "app/application.py"]</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>FROM python:3.10-slim</code></td><td>A small Debian image with Python 3.10 (the version of his virtual environment).</td></tr>
+<tr><td>5-6</td><td><code>PYTHONDONTWRITEBYTECODE=1</code>, <code>PYTHONUNBUFFERED=1</code></td><td>No <code>.pyc</code> files, and print output appears immediately in the container logs.</td></tr>
+<tr><td>9</td><td><code>WORKDIR /app</code></td><td>All following paths are inside <code>/app</code>; <code>data/</code> and <code>vectorstore/</code> resolve to <code>/app/data</code> and <code>/app/vectorstore</code>.</td></tr>
+<tr><td>12-15</td><td><code>apt-get install -y build-essential curl</code>, <code>rm -rf /var/lib/apt/lists/*</code></td><td>Compilers in case a package must be built from source, and curl. Neither is needed for these packages (all have ready wheels), and both add vulnerabilities for Trivy to find.</td></tr>
+<tr><td>18</td><td><code>COPY . .</code></td><td>Copies everything from the build folder: code, PDF, vector store. Without a <code>.dockerignore</code> it would also copy a local <code>venv/</code> and <code>.env</code>; in Jenkins they are absent (gitignored), on your PC they are not.</td></tr>
+<tr><td>21</td><td><code>RUN pip install --no-cache-dir -e .</code></td><td>Installs the project and its packages. <code>--no-cache-dir</code> stops pip from keeping its download cache in the image (the presenter explains it as skipping <code>__pycache__</code>, which is a different thing).</td></tr>
+<tr><td>24</td><td><code>EXPOSE 5000</code></td><td>Documents the port; App Runner is told the port separately.</td></tr>
+<tr><td>27</td><td><code>CMD ["python", "app/application.py"]</code></td><td>Starts Flask. It works because of the editable install in line 21; the build page uses <code>python -m app.application</code>, which needs no install.</td></tr>
+</table></div>
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Layers of the course image: python 3.10 slim base, apt build-essential and curl, COPY of all files including data and vectorstore, pip install with torch and CUDA libraries which makes most of the 3.4 GB; because COPY comes before pip install, any code change reinstalls all packages">
+  <text class="title" x="380" y="22" text-anchor="middle">The course image, layer by layer</text>
+  <rect class="box" x="60" y="196" width="400" height="34" rx="6"/><text class="small" x="260" y="217" text-anchor="middle">FROM python:3.10-slim</text>
+  <rect class="box" x="60" y="158" width="400" height="34" rx="6"/><text class="small" x="260" y="179" text-anchor="middle">apt-get: build-essential, curl</text>
+  <rect class="box-info" x="60" y="120" width="400" height="34" rx="6"/><text class="small" x="260" y="141" text-anchor="middle">COPY . . (code, 10 MB PDF, vector store)</text>
+  <rect class="box-warn" x="60" y="42" width="400" height="74" rx="6"/><text x="260" y="72" text-anchor="middle">pip install -e .</text><text class="small" x="260" y="92" text-anchor="middle">torch with CUDA libraries: most of the 3.4 GB</text>
+  <text class="small" x="490" y="80">rebuilt after every code change,</text>
+  <text class="small" x="490" y="96">because COPY . . comes first</text>
+  <path class="arrow-bad" d="M486,140 C470,130 470,110 464,96"/>
+  <text class="small" x="490" y="150">any changed file here</text>
+  <text class="small" x="490" y="166">invalidates the layers above</text>
+</svg>
+<figcaption>Docker caches layers from the bottom up and rebuilds everything above a change. <strong>Copying the package list first and the code
+after</strong> (as the build page does) keeps the slow install cached.</figcaption>
+</figure>
+
+<h3>Lecture 268 · Jenkins Setup for CI-CD Deployment</h3>
+<p>Jenkins runs as a Docker container built from a small custom image, so that it has the <code>docker</code> command. The presenter copies the
+folder <code>custom_jenkins</code> from the repository and follows <code>FULL_DOCUMENTATION.md</code>. He starts Docker Desktop first.</p>
+<pre data-file="custom_jenkins/Dockerfile" data-lang="text" data-tag="As in the video"><code># Use the Jenkins image as the base image
+FROM jenkins/jenkins:lts
+
+# Switch to root user to install dependencies
+USER root
+
+# Install prerequisites and Docker
+RUN apt-get update -y &amp;&amp; \
+    apt-get install -y apt-transport-https ca-certificates curl gnupg software-properties-common &amp;&amp; \
+    curl -fsSL https://download.docker.com/linux/debian/gpg | apt-key add - &amp;&amp; \
+    echo "deb [arch=amd64] https://download.docker.com/linux/debian bullseye stable" &gt; /etc/apt/sources.list.d/docker.list &amp;&amp; \
+    apt-get update -y &amp;&amp; \
+    apt-get install -y docker-ce docker-ce-cli containerd.io &amp;&amp; \
+    apt-get clean
+
+# Add Jenkins user to the Docker group (create if it doesn't exist)
+RUN groupadd -f docker &amp;&amp; \
+    usermod -aG docker jenkins
+
+# Create the Docker directory and volume for DinD
+RUN mkdir -p /var/lib/docker
+VOLUME /var/lib/docker
+
+# Switch back to the Jenkins user
+USER jenkins</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>FROM jenkins/jenkins:lts</code></td><td>The official Jenkins image, long-term-support line. The tag moves: today's image is built on a newer Debian than in May 2025.</td></tr>
+<tr><td>5</td><td><code>USER root</code></td><td>Installing packages needs root.</td></tr>
+<tr><td>8-14</td><td><code>curl ... | apt-key add -</code>, <code>deb [arch=amd64] ... bullseye stable</code>, <code>apt-get install -y docker-ce docker-ce-cli containerd.io</code></td><td>Adds Docker's package repository and installs the full Docker engine. Two parts have aged: <code>apt-key</code> is missing on Debian 13, which today's <code>jenkins/jenkins:lts</code> is built on (checked), and <code>bullseye</code> is hard-coded. Only <code>docker-ce-cli</code> is needed for the socket approach.</td></tr>
+<tr><td>17-18</td><td><code>groupadd -f docker</code>, <code>usermod -aG docker jenkins</code></td><td>Puts the <code>jenkins</code> user into a <code>docker</code> group so it may use the socket (if the group ids match, see lecture 270).</td></tr>
+<tr><td>21-22</td><td><code>mkdir -p /var/lib/docker</code>, <code>VOLUME /var/lib/docker</code></td><td>Storage for a daemon inside the container, as in real Docker-in-Docker. Not used here.</td></tr>
+<tr><td>25</td><td><code>USER jenkins</code></td><td>Jenkins itself runs as an ordinary user.</td></tr>
+</table></div>
+<pre data-file="terminal (Windows Command Prompt)" data-lang="ps" data-tag="As in the video (FULL_DOCUMENTATION)"><code>cd custom_jenkins
+docker build -t jenkins-dind .
+docker run -d ^
+  --name jenkins-dind ^
+  --privileged ^
+  -p 8080:8080 ^
+  -p 50000:50000 ^
+  -v /var/run/docker.sock:/var/run/docker.sock ^
+  -v jenkins_home:/var/jenkins_home ^
+  jenkins-dind
+docker ps
+docker logs jenkins-dind
+docker exec jenkins-dind cat /var/jenkins_home/secrets/initialAdminPassword</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-2</td><td><code>cd custom_jenkins</code>, <code>docker build -t jenkins-dind .</code></td><td>Builds the image above and names it <code>jenkins-dind</code>.</td></tr>
+<tr><td>3-5</td><td><code>docker run -d --name jenkins-dind --privileged</code></td><td>Starts it in the background. <code>--privileged</code> gives the container almost full access to the host; it is only needed for real Docker-in-Docker. The <code>^</code> continues a command on the next line in Command Prompt (<code>\</code> on macOS/Linux).</td></tr>
+<tr><td>6-7</td><td><code>-p 8080:8080 -p 50000:50000</code></td><td>The Jenkins web page, and the port for extra build agents (unused here).</td></tr>
+<tr><td>8</td><td><code>-v /var/run/docker.sock:/var/run/docker.sock</code></td><td>The socket mount from the concept above.</td></tr>
+<tr><td>9</td><td><code>-v jenkins_home:/var/jenkins_home</code></td><td>A named volume keeps Jenkins' settings, jobs and credentials when the container is restarted or recreated.</td></tr>
+<tr><td>11-13</td><td><code>docker ps</code>, <code>docker logs</code>, <code>docker exec ... cat .../initialAdminPassword</code></td><td>Check it runs, and read the one-time unlock password for the first visit.</td></tr>
+</table></div>
+<p>Then: open <code>localhost:8080</code>, paste the password, <em>Install suggested plugins</em>, create the admin user, <em>Save and Finish</em>. Finally
+he installs Python in the container (it is never used by this pipeline, which runs everything inside <code>docker build</code>):</p>
+<pre data-file="terminal" data-lang="sh" data-tag="As in the video (FULL_DOCUMENTATION)"><code>docker exec -u root -it jenkins-dind bash
+# now inside the container, as root:
+apt update -y
+apt install -y python3
+python3 --version
+ln -s /usr/bin/python3 /usr/bin/python
+python --version
+apt install -y python3-pip
+exit
+# back on your PC:
+docker restart jenkins-dind</code></pre>
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Jenkins setup sequence: build the custom image, run the container with ports and the socket and a volume, read the initial admin password, open localhost 8080, install suggested plugins, create the admin user, then install Python as root and restart the container">
+  <text class="title" x="380" y="22" text-anchor="middle">Lecture 268 in seven steps</text>
+  <rect class="box" x="14" y="50" width="170" height="44" rx="8"/><text class="small" x="99" y="70" text-anchor="middle">1 docker build</text><text class="small" x="99" y="86" text-anchor="middle">jenkins-dind</text>
+  <rect class="box" x="204" y="50" width="170" height="44" rx="8"/><text class="small" x="289" y="70" text-anchor="middle">2 docker run</text><text class="small" x="289" y="86" text-anchor="middle">ports, socket, volume</text>
+  <rect class="box-warn" x="394" y="50" width="170" height="44" rx="8"/><text class="small" x="479" y="70" text-anchor="middle">3 initialAdminPassword</text><text class="small" x="479" y="86" text-anchor="middle">from the logs</text>
+  <rect class="box2" x="584" y="50" width="162" height="44" rx="8"/><text class="small" x="665" y="70" text-anchor="middle">4 localhost:8080</text><text class="small" x="665" y="86" text-anchor="middle">unlock</text>
+  <rect class="box2" x="584" y="140" width="162" height="44" rx="8"/><text class="small" x="665" y="160" text-anchor="middle">5 suggested plugins</text><text class="small" x="665" y="176" text-anchor="middle">a few minutes</text>
+  <rect class="box2" x="394" y="140" width="170" height="44" rx="8"/><text class="small" x="479" y="160" text-anchor="middle">6 admin user</text><text class="small" x="479" y="176" text-anchor="middle">Save and Finish</text>
+  <rect class="box" x="204" y="140" width="170" height="44" rx="8"/><text class="small" x="289" y="160" text-anchor="middle">7 python3 as root</text><text class="small" x="289" y="176" text-anchor="middle">docker restart</text>
+  <path class="arrow" d="M186,72 H202"/><path class="arrow" d="M376,72 H392"/><path class="arrow" d="M566,72 H582"/>
+  <path class="arrow" d="M665,96 V138"/><path class="arrow" d="M582,162 H566"/><path class="arrow" d="M392,162 H376"/>
+</svg>
+<figcaption>Steps 1-2 once; the volume keeps steps 4-6. <strong>Step 7 is optional</strong>: nothing in this pipeline runs Python in Jenkins.</figcaption>
+</figure>
+<div class="callout warn"><strong>Common mistakes.</strong> Docker Desktop not started: "error during connect". Port 8080 already used by another
+program: change the left number (<code>-p 18080:8080</code>) and open that port. On today's <code>jenkins/jenkins:lts</code> (checked: Debian 13 "trixie"), line 10 of the course
+Dockerfile fails because <code>apt-key</code> no longer exists there; the Project Build page has a version with a <code>signed-by</code> keyring that
+installs only the Docker CLI, Trivy and the AWS CLI.</div>
+
+<h3>Lecture 269 · GitHub Integration with Jenkins</h3>
+<p>Jenkins needs to read the repository.</p>
+<ol class="steps">
+<li>GitHub: <em>Settings, Developer settings, Personal access tokens, Tokens (classic), Generate new token (classic)</em>; scopes <code>repo</code> and
+<code>admin:repo_hook</code>; copy the token.</li>
+<li>Jenkins: <em>Manage Jenkins, Credentials, (global), Add Credentials</em>; kind <em>Username with password</em>; username = your GitHub user name,
+password = the token, ID <code>github-token</code>.</li>
+<li><em>New Item</em>, a name, <em>Pipeline</em>. Under <em>Pipeline</em>: <em>Pipeline script from SCM</em>, SCM <em>Git</em>, the repository URL, the
+credential, branch <code>*/main</code> (the default is <code>master</code>), script path <code>Jenkinsfile</code>.</li>
+<li><em>Pipeline Syntax</em>, sample step <em>checkout: Check out from version control</em>, same settings, <em>Generate Pipeline Script</em>; paste the
+line into the Jenkinsfile.</li>
+<li>Copy the repository's Jenkinsfile into the project, comment out the <code>environment</code> block and stages 2-3 (Ctrl+/), push, <em>Build Now</em>.</li>
+</ol>
+<div class="callout ok"><strong>What you should see.</strong> A green build with one stage, and under <em>Workspace</em> the files of your repository.</div>
+<figure class="diagram">
+<svg viewBox="0 0 760 220" role="img" aria-label="Token scopes: a classic token with repo scope can read and write all your private and public repositories; admin repo hook can manage webhooks, which this project does not use; a fine-grained token limited to one repository with read-only contents is enough; for a public repository no token is needed at all">
+  <text class="title" x="380" y="22" text-anchor="middle">How much a GitHub token can do</text>
+  <rect class="box-bad" x="14" y="48" width="360" height="72" rx="8"/><text x="194" y="70" text-anchor="middle">Course: classic token, repo + admin:repo_hook</text>
+  <text class="small" x="194" y="92" text-anchor="middle">read AND write every repository you own, private too;</text><text class="small" x="194" y="108" text-anchor="middle">manage webhooks (not used: builds start manually)</text>
+  <rect class="box-ok" x="386" y="48" width="360" height="72" rx="8"/><text x="566" y="70" text-anchor="middle">Enough: fine-grained token</text>
+  <text class="small" x="566" y="92" text-anchor="middle">only this repository,</text><text class="small" x="566" y="108" text-anchor="middle">Contents: read-only, with an expiry date</text>
+  <rect class="box-info" x="200" y="150" width="360" height="50" rx="8"/><text x="380" y="172" text-anchor="middle">Public repository</text><text class="small" x="380" y="190" text-anchor="middle">cloning needs no token at all</text>
+</svg>
+<figcaption>Least privilege: <strong>give a tool exactly the access its job needs</strong>; a leaked Jenkins home then exposes one repository, not all.</figcaption>
+</figure>
+
+<h3>Lecture 270 · Build, Scan with AquaTrivy &amp; Push to AWS ECR</h3>
+<p>The longest delivery lecture. First Trivy and the AWS CLI go into the Jenkins container:</p>
+<pre data-file="terminal" data-lang="sh" data-tag="As in the video (FULL_DOCUMENTATION)"><code>docker exec -u root -it jenkins-dind bash
+# inside the container, as root:
+apt update -y
+curl -LO https://github.com/aquasecurity/trivy/releases/download/v0.62.1/trivy_0.62.1_Linux-64bit.deb
+dpkg -i trivy_0.62.1_Linux-64bit.deb
+trivy --version
+apt install -y unzip curl
+curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+unzip awscliv2.zip
+./aws/install
+aws --version
+exit
+# back on your PC:
+docker restart jenkins-dind</code></pre>
+<div class="callout warn"><strong>Video vs today: the Trivy 0.62.1 package is gone.</strong> The <code>curl -LO .../v0.62.1/trivy_0.62.1_Linux-64bit.deb</code>
+line now downloads a "404 Not Found" page instead of the package (checked in December 2026; the release page still exists, its files do not), and
+<code>dpkg -i</code> then fails. Use the current release from <code>github.com/aquasecurity/trivy/releases</code> (0.77.0 when this was checked) by
+changing both version numbers in the two lines. The Project Build page installs Trivy in the Jenkins image with the version as a build argument.</div>
+<p>Then, in Jenkins: <em>Manage Jenkins, Plugins, Available</em>: install <strong>AWS Credentials</strong> and <strong>AWS SDK :: All</strong>, restart. In
+AWS:</p>
+<ol class="steps">
+<li><em>IAM, Users, Create user</em> (no console access); <em>Attach policies directly</em>: <code>AmazonEC2ContainerRegistryFullAccess</code>.</li>
+<li>The user, <em>Security credentials, Create access key</em>, use case <em>Command Line Interface</em>; copy both values.</li>
+<li>Jenkins credential of kind <em>AWS Credentials</em>, ID <code>aws-token</code>, with the two values.</li>
+<li><em>ECR, Create repository</em>, name <code>my-repo</code>, defaults (mutable tags).</li>
+<li>In the Jenkinsfile: uncomment <code>environment</code> and stage 2, set <code>credentialsId: 'aws-token'</code>, push, <em>Build Now</em>.</li>
+</ol>
+<p>The full Jenkinsfile (stage 3 is uncommented in lecture 271):</p>
+<pre data-file="Jenkinsfile" data-lang="text" data-tag="As in the video (zip = repo)"><code>pipeline {
+    agent any
+
+    environment {
+        AWS_REGION = 'us-east-1'
+        ECR_REPO = 'my-repo'
+        IMAGE_TAG = 'latest'
+        SERVICE_NAME = 'llmops-medical-service'
+    }
+
+    stages {
+        stage('Clone GitHub Repo') {
+            steps {
+                script {
+                    echo 'Cloning GitHub repo to Jenkins...'
+                    checkout scmGit(branches: [[name: '*/main']], extensions: [], userRemoteConfigs: [[credentialsId: 'github-token', url: 'https://github.com/data-guru0/RAG-MEDICAL-CHATBOT.git']])
+                }
+            }
+        }
+
+        stage('Build, Scan, and Push Docker Image to ECR') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-token']]) {
+                    script {
+                        def accountId = sh(script: "aws sts get-caller-identity --query Account --output text", returnStdout: true).trim()
+                        def ecrUrl = "${accountId}.dkr.ecr.${env.AWS_REGION}.amazonaws.com/${env.ECR_REPO}"
+                        def imageFullTag = "${ecrUrl}:${IMAGE_TAG}"
+
+                        sh """
+                        aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${ecrUrl}
+                        docker build -t ${env.ECR_REPO}:${IMAGE_TAG} .
+                        trivy image --severity HIGH,CRITICAL --format json -o trivy-report.json ${env.ECR_REPO}:${IMAGE_TAG} || true
+                        docker tag ${env.ECR_REPO}:${IMAGE_TAG} ${imageFullTag}
+                        docker push ${imageFullTag}
+                        """
+
+                        archiveArtifacts artifacts: 'trivy-report.json', allowEmptyArchive: true
+                    }
+                }
+            }
+        }
+
+         stage('Deploy to AWS App Runner') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-token']]) {
+                    script {
+                        def accountId = sh(script: "aws sts get-caller-identity --query Account --output text", returnStdout: true).trim()
+                        def ecrUrl = "${accountId}.dkr.ecr.${env.AWS_REGION}.amazonaws.com/${env.ECR_REPO}"
+                        def imageFullTag = "${ecrUrl}:${IMAGE_TAG}"
+
+                        echo "Triggering deployment to AWS App Runner..."
+
+                        sh """
+                        SERVICE_ARN=\$(aws apprunner list-services --query "ServiceSummaryList[?ServiceName=='${SERVICE_NAME}'].ServiceArn" --output text --region ${AWS_REGION})
+                        echo "Found App Runner Service ARN: \$SERVICE_ARN"
+
+                        aws apprunner start-deployment --service-arn \$SERVICE_ARN --region ${AWS_REGION}
+                        """
+                    }
+                }
+            }
+        }
+    }
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-2</td><td><code>pipeline { agent any</code></td><td>A <a class="term" href="glossary.html#declarative-pipeline">declarative pipeline</a> that runs on any available executor, here the Jenkins container itself.</td></tr>
+<tr><td>4-9</td><td><code>environment { AWS_REGION ... SERVICE_NAME }</code></td><td>Four names used below. They must match what you create in AWS: region, ECR repository, tag, App Runner service.</td></tr>
+<tr><td>12-19</td><td><code>stage('Clone GitHub Repo')</code>, <code>checkout scmGit(...)</code></td><td>The line generated in lecture 269. (With "Pipeline script from SCM", Jenkins has already checked out the code to read the Jenkinsfile; this repeats it.)</td></tr>
+<tr><td>23</td><td><code>withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-token']])</code></td><td>Inside this block, <code>AWS_ACCESS_KEY_ID</code> and <code>AWS_SECRET_ACCESS_KEY</code> are set from the credential, so the <code>aws</code> command is logged in. Jenkins masks them in the console.</td></tr>
+<tr><td>25</td><td><code>aws sts get-caller-identity --query Account --output text</code></td><td>Asks AWS "who am I" and keeps only the 12-digit account id, needed for the registry address.</td></tr>
+<tr><td>26-27</td><td><code>ecrUrl</code>, <code>imageFullTag</code></td><td>The <a class="term" href="glossary.html#image-uri">image URI</a>: <code>ACCOUNT.dkr.ecr.us-east-1.amazonaws.com/my-repo:latest</code>.</td></tr>
+<tr><td>30</td><td><code>aws ecr get-login-password ... | docker login --username AWS --password-stdin ...</code></td><td>Gets a 12-hour registry password and pipes it into <code>docker login</code>, so it never appears on a command line.</td></tr>
+<tr><td>31</td><td><code>docker build -t my-repo:latest .</code></td><td>Builds the Dockerfile of lecture 267 from the checked-out workspace (through the socket: on your PC's daemon).</td></tr>
+<tr><td>32</td><td><code>trivy image --severity HIGH,CRITICAL --format json -o trivy-report.json ... || true</code></td><td>Scans the new image, keeps only HIGH and CRITICAL findings, writes them as JSON. <code>|| true</code> turns any failure into success: the scan can <strong>never</strong> stop the pipeline.</td></tr>
+<tr><td>33-34</td><td><code>docker tag ...</code>, <code>docker push ...</code></td><td>Gives the image its ECR name and uploads it.</td></tr>
+<tr><td>37</td><td><code>archiveArtifacts artifacts: 'trivy-report.json', allowEmptyArchive: true</code></td><td>Attaches the report to the build page for download. Placed after <code>sh</code>, it is skipped if the push fails.</td></tr>
+<tr><td>43-62</td><td><code>stage('Deploy to AWS App Runner')</code></td><td>Lecture 271: find the service's ARN by name, then start a deployment.</td></tr>
+</table></div>
+<figure class="diagram">
+<svg viewBox="0 0 760 240" role="img" aria-label="The scan gate: in the course, trivy writes the JSON report and or true makes the step pass whatever is found, so the image is always pushed; with exit code 1 on CRITICAL, as in the Project Build version, a critical finding stops the pipeline before the push">
+  <text class="title" x="380" y="22" text-anchor="middle">Report or gate?</text>
+  <rect class="box" x="14" y="50" width="130" height="44" rx="8"/><text x="79" y="77" text-anchor="middle">docker build</text>
+  <rect class="box-warn" x="174" y="50" width="190" height="44" rx="8"/><text class="small" x="269" y="70" text-anchor="middle">trivy ... -o report.json</text><text class="small" x="269" y="86" text-anchor="middle">|| true</text>
+  <rect class="box-info" x="394" y="50" width="130" height="44" rx="8"/><text x="459" y="77" text-anchor="middle">push to ECR</text>
+  <rect class="box" x="554" y="50" width="192" height="44" rx="8"/><text class="small" x="650" y="77" text-anchor="middle">report archived (read it?)</text>
+  <path class="arrow" d="M146,72 H172"/><path class="arrow" d="M366,72 H392"/><path class="arrow" d="M526,72 H552"/>
+  <text class="small" x="380" y="118" text-anchor="middle">Course: always pushed, whatever Trivy finds</text>
+  <rect class="box" x="14" y="150" width="130" height="44" rx="8"/><text x="79" y="177" text-anchor="middle">docker build</text>
+  <rect class="box-warn" x="174" y="150" width="190" height="44" rx="8"/><text class="small" x="269" y="170" text-anchor="middle">trivy --severity CRITICAL</text><text class="small" x="269" y="186" text-anchor="middle">--exit-code 1</text>
+  <rect class="box-ok" x="394" y="140" width="130" height="30" rx="8"/><text class="small" x="459" y="160" text-anchor="middle">none: push</text>
+  <rect class="box-bad" x="394" y="178" width="130" height="30" rx="8"/><text class="small" x="459" y="198" text-anchor="middle">found: stop</text>
+  <path class="arrow" d="M146,172 H172"/><path class="arrow-ok" d="M366,165 L392,156"/><path class="arrow-bad" d="M366,180 L392,192"/>
+  <text class="small" x="640" y="176" text-anchor="middle">Gate (the repository's docs</text><text class="small" x="640" y="192" text-anchor="middle">mention --exit-code 1)</text>
+</svg>
+<figcaption>A report nobody reads changes nothing. <strong>A gate makes the pipeline refuse a dangerous image</strong>; the build page's Jenkinsfile
+has it as a switch (off by default, because base images often carry unfixed CRITICAL findings).</figcaption>
+</figure>
+<p>The first run fails with "permission denied while trying to connect to the Docker daemon socket". The fix from
+<code>FULL_DOCUMENTATION.md</code> ("common with Docker-in-Docker"):</p>
+<pre data-file="terminal" data-lang="sh" data-tag="As in the video (FULL_DOCUMENTATION)"><code>docker exec -u root -it jenkins-dind bash
+# inside the container, as root:
+chown root:docker /var/run/docker.sock
+chmod 660 /var/run/docker.sock
+getent group docker
+usermod -aG docker jenkins     # skip if the jenkins user is already listed above
+exit
+# back on your PC:
+docker restart jenkins-dind</code></pre>
+<p>Reproduced for this guide with a Jenkins image on Docker Desktop: the mounted socket belongs to <code>root:root</code> with mode 660, so the
+<code>jenkins</code> user is refused; after lines 3-4 it can talk to the daemon.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>docker exec -u root -it jenkins-dind bash</code></td><td>A root shell inside the Jenkins container.</td></tr>
+<tr><td>3-4</td><td><code>chown root:docker /var/run/docker.sock</code>, <code>chmod 660 ...</code></td><td>Gives the mounted socket to the container's <code>docker</code> group with read/write for that group. The socket's group id on Docker Desktop rarely matches the group created in the image; this aligns them.</td></tr>
+<tr><td>5-6</td><td><code>getent group docker</code>, <code>usermod -aG docker jenkins</code></td><td>Check that <code>jenkins</code> is in the group, add it if not.</td></tr>
+<tr><td>9</td><td><code>docker restart jenkins-dind</code></td><td>Group membership only applies to new processes. The ownership change may be lost when Docker Desktop restarts; repeat it then.</td></tr>
+</table></div>
+<div class="callout ok"><strong>What you should see.</strong> After 15-20 minutes a green build, a downloadable <code>trivy-report.json</code> with
+HIGH-severity findings, and in ECR the image <code>latest</code> of about 3.4 GB.</div>
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="IAM picture: the IAM user for Jenkins has an access key stored as the Jenkins credential aws-token and two managed policies: AmazonEC2ContainerRegistryFullAccess for every repository and AWSAppRunnerFullAccess added in lecture 271; narrower choices are the PowerUser policy or a custom policy on one repository; App Runner itself uses a separate service role to pull from ECR">
+  <text class="title" x="380" y="22" text-anchor="middle">Who may do what in AWS</text>
+  <rect class="box-solid" x="14" y="80" width="170" height="70" rx="8"/><text class="on-solid" x="99" y="106" text-anchor="middle">IAM user</text><text class="small on-solid" x="99" y="124" text-anchor="middle">access key</text><text class="small on-solid" x="99" y="140" text-anchor="middle">= Jenkins aws-token</text>
+  <rect class="box-warn" x="240" y="44" width="250" height="50" rx="8"/><text class="small" x="365" y="66" text-anchor="middle">AmazonEC2ContainerRegistryFullAccess</text><text class="small" x="365" y="82" text-anchor="middle">every ECR action, every repository</text>
+  <rect class="box-warn" x="240" y="130" width="250" height="50" rx="8"/><text class="small" x="365" y="152" text-anchor="middle">AWSAppRunnerFullAccess (271)</text><text class="small" x="365" y="168" text-anchor="middle">create, change, delete services</text>
+  <path class="arrow" d="M186,104 L238,72"/><path class="arrow" d="M186,126 L238,152"/>
+  <rect class="box-ok" x="530" y="44" width="216" height="50" rx="8"/><text class="small" x="638" y="66" text-anchor="middle">narrower: push to my-repo only</text><text class="small" x="638" y="82" text-anchor="middle">(custom policy)</text>
+  <rect class="box-ok" x="530" y="130" width="216" height="50" rx="8"/><text class="small" x="638" y="152" text-anchor="middle">narrower: start-deployment +</text><text class="small" x="638" y="168" text-anchor="middle">list-services only</text>
+  <path class="arrow-ok dashed" d="M492,69 H528"/><path class="arrow-ok dashed" d="M492,155 H528"/>
+  <rect class="box-info" x="240" y="200" width="506" height="38" rx="8"/><text class="small" x="493" y="223" text-anchor="middle">separate: App Runner's ECR access role (created in the console) pulls the image</text>
+</svg>
+<figcaption>Managed policies are quick for a course. <strong>A long-lived access key with full ECR rights</strong> is what attackers look for;
+delete it in lecture 272.</figcaption>
+</figure>
+<div class="callout"><strong>Good to know: why 3.4 GB.</strong> On Linux, <code>pip install</code> picks the CUDA (GPU) build of PyTorch, pulled in by
+<code>sentence-transformers</code>, plus a set of NVIDIA libraries, although App Runner has no GPU. The Project Build version installs the CPU-only
+PyTorch from PyTorch's own package index with <code>uv</code>, drops <code>build-essential</code>, and builds the index inside the image.</div>
+
+<h3>Lecture 271 · Deployment to AWS Runner</h3>
+<p>The presenter adds <code>AWSAppRunnerFullAccess</code> to the IAM user and creates the service in the console:</p>
+<ol class="steps">
+<li><em>App Runner, Create service</em>; source <em>Container registry</em>, provider <em>Amazon ECR</em>; <em>Browse</em> to <code>my-repo</code>, tag <code>latest</code>.</li>
+<li>Deployment trigger <em>Manual</em> (he mentions <em>Automatic</em> as an option); ECR access role <em>Create new service role</em>.</li>
+<li>Service name <code>llmops-medical-service</code>, exactly the <code>SERVICE_NAME</code> of the Jenkinsfile; 2 vCPU, 4 GB.</li>
+<li>Environment variables <code>HF_TOKEN</code> and <code>HUGGINGFACEHUB_API_TOKEN</code> with the token as plain text; port <code>5000</code>.</li>
+<li>Networking: public endpoint. <em>Create &amp; deploy</em>, wait 5-15 minutes, open the default domain.</li>
+</ol>
+<p>"Can cancer be cured?" answers "No, cancer is not always curable". Then he shows the pipeline's point: he changes the heading in
+<code>index.html</code> to "AI Medical Chatbot New Change", uncomments stage 3, pushes and clicks <em>Build Now</em>. Stage 3 finds the service by name and
+starts a deployment, which is what the console's <em>Deploy</em> button does; minutes later the new heading is live.</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>54</td><td><code>SERVICE_ARN=\$(aws apprunner list-services --query "ServiceSummaryList[?ServiceName=='...'].ServiceArn" --output text ...)</code></td><td>Lists services and filters by name with a JMESPath query; <code>\$</code> keeps Groovy from treating <code>$</code> as its own variable.</td></tr>
+<tr><td>57</td><td><code>aws apprunner start-deployment --service-arn \$SERVICE_ARN ...</code></td><td>Tells App Runner to pull <code>latest</code> again and roll it out. If the name is wrong, <code>SERVICE_ARN</code> is empty and this line fails with a confusing message (the build version checks it first).</td></tr>
+</table></div>
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Manual versus automatic deployment: with manual trigger, the push to ECR changes nothing until stage 3 calls start-deployment; with automatic trigger, App Runner watches the tag and deploys on every push, which makes stage 3 unnecessary; with only the latest tag there is no older version to roll back to">
+  <text class="title" x="380" y="22" text-anchor="middle">Who starts the new version?</text>
+  <text class="label" x="14" y="56">Manual (course)</text>
+  <rect class="box-info" x="150" y="40" width="140" height="36" rx="8"/><text class="small" x="220" y="63" text-anchor="middle">push :latest</text>
+  <rect class="box" x="330" y="40" width="200" height="36" rx="8"/><text class="small" x="430" y="63" text-anchor="middle">stage 3: start-deployment</text>
+  <rect class="box-ok" x="570" y="40" width="176" height="36" rx="8"/><text class="small" x="658" y="63" text-anchor="middle">new version live</text>
+  <path class="arrow" d="M292,58 H328"/><path class="arrow" d="M532,58 H568"/>
+  <text class="label" x="14" y="122">Automatic</text>
+  <rect class="box-info" x="150" y="106" width="140" height="36" rx="8"/><text class="small" x="220" y="129" text-anchor="middle">push :latest</text>
+  <rect class="box-ok" x="570" y="106" width="176" height="36" rx="8"/><text class="small" x="658" y="129" text-anchor="middle">new version live</text>
+  <path class="arrow" d="M292,124 H568"/><text class="small" x="430" y="118" text-anchor="middle">App Runner watches the tag</text>
+  <rect class="box-warn" x="150" y="170" width="596" height="40" rx="8"/><text class="small" x="448" y="194" text-anchor="middle">only ":latest" means no older tag to go back to: also tag each build (the build page adds build-NUMBER)</text>
+</svg>
+<figcaption>Either trigger works; using both deploys twice. <strong>Rolling back needs a second tag</strong>, such as the build number or Git commit.</figcaption>
+</figure>
+<div class="callout warn"><strong>Security: tokens as plain-text environment variables.</strong> Values typed into the App Runner form are
+visible to anyone who can open the service's configuration. App Runner can instead reference a secret in AWS Secrets Manager or a parameter in
+SSM Parameter Store, so the value is stored encrypted and only the service role can read it.</div>
+<h4>Today: ECS Express Mode (not in the video, not tested here)</h4>
+<p>For accounts that cannot create App Runner services, AWS's migration guide points to Amazon ECS Express Mode, which also turns one container image
+into a public HTTPS service. The command from that guide, adapted to this project's names and port (you first create the two IAM roles it names):</p>
+<pre data-file="terminal (AWS CLI)" data-lang="sh" data-tag="Not tested in this guide"><code># NOT in the video and NOT tested here: AWS's suggested replacement for App Runner (ECS Express Mode).
+# From the AWS App Runner migration guide; you first need the two IAM roles it names.
+aws ecs create-express-gateway-service \
+    --execution-role-arn arn:aws:iam::123456789012:role/ecsTaskExecutionRole \
+    --infrastructure-role-arn arn:aws:iam::123456789012:role/ecsInfrastructureRoleForExpressServices \
+    --primary-container '{
+        "image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/my-repo:latest",
+        "containerPort": 5000
+    }' \
+    --service-name "llmops-medical-service" \
+    --health-check-path "/" \
+    --scaling-target '{"minTaskCount":1,"maxTaskCount":1}'</code></pre>
+<p>Stage 3 of the Jenkinsfile would then update the ECS service instead of calling <code>apprunner start-deployment</code>. Check the current AWS
+documentation before you rely on this: the guide was not able to test it without an AWS account.</p>
+
+<h3>Lecture 272 · Cleanup Process</h3>
+<p>Three minutes, in this order: App Runner service (<em>Actions, Delete</em>; "about $0.05 per hour", he says), the ECR images and then the repository,
+Docker Desktop's containers, images (about 14 GB), volumes (about 1.7 GB, <code>jenkins_home</code>) and build cache, and the IAM user (deactivate and
+delete the access key, delete the user).</p>
+<pre data-file="terminal (AWS CLI + Docker)" data-lang="sh" data-tag="the console steps of lecture 272 as commands (not run here)"><code># AWS (console steps of lecture 272, as CLI commands; region us-east-1, names from the video)
+SERVICE_ARN=$(aws apprunner list-services --region us-east-1 \
+  --query "ServiceSummaryList[?ServiceName=='llmops-medical-service'].ServiceArn" --output text)
+aws apprunner delete-service --service-arn "$SERVICE_ARN" --region us-east-1
+aws ecr delete-repository --repository-name my-repo --force --region us-east-1   # --force also deletes the images
+# IAM: delete the access key(s), detach the two policies, delete the user (console: IAM &gt; Users)
+
+# Your PC (Docker Desktop: Containers, Images, Volumes, Builds)
+docker rm -f jenkins-dind
+docker volume rm jenkins_home
+docker image rm jenkins-dind my-repo:latest
+docker builder prune -f
+
+# Tokens: revoke the GitHub personal access token and the Hugging Face (or Groq) token you no longer need</code></pre>
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Bar chart of App Runner hourly cost for 2 vCPU and 4 GB in us-east-1: the presenter says about 0.05 dollars; the pricing page gives about 0.156 dollars per hour while serving requests and about 0.028 dollars per hour while idle; a month of serving full time is about 114 dollars">
+  <text class="title" x="380" y="22" text-anchor="middle">App Runner, 2 vCPU + 4 GB (us-east-1): dollars per hour</text>
+  <path class="line" d="M160,220 H720"/><path class="line" d="M160,40 V220"/>
+  <rect class="box-info" x="200" y="162" width="110" height="58" rx="3"/><text class="small" x="255" y="156" text-anchor="middle">0.05</text><text class="small" x="255" y="238" text-anchor="middle">presenter</text>
+  <rect class="box-warn" x="360" y="40" width="110" height="180" rx="3"/><text class="small" x="415" y="56" text-anchor="middle">0.156</text><text class="small" x="415" y="238" text-anchor="middle">active</text>
+  <rect class="box-ok" x="520" y="188" width="110" height="32" rx="3"/><text class="small" x="575" y="182" text-anchor="middle">0.028</text><text class="small" x="575" y="238" text-anchor="middle">idle</text>
+  <text class="small" x="150" y="44" text-anchor="end">$0.16</text><text class="small" x="150" y="224" text-anchor="end">$0</text>
+</svg>
+<figcaption>From the pricing page: $0.064 per vCPU-hour plus $0.007 per GB-hour while active; idle instances pay only the memory. <strong>About $114
+a month if it serves all the time</strong>, about $20 idle. Prices change; check the page.</figcaption>
+</figure>
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Cleanup checklist in four groups: AWS with the App Runner service, ECR images and repository, IAM access key and user; your PC with the jenkins-dind container, images, the jenkins_home volume and the build cache; tokens with the GitHub token and the Hugging Face or Groq token; and Jenkins credentials which disappear with the volume">
+  <text class="title" x="380" y="22" text-anchor="middle">Clean-up checklist</text>
+  <rect class="zone" x="10" y="40" width="240" height="200" rx="8"/><text class="label" x="130" y="58" text-anchor="middle">AWS (costs money)</text>
+  <rect class="box-bad" x="24" y="70" width="212" height="34" rx="6"/><text class="small" x="130" y="91" text-anchor="middle">1 App Runner service</text>
+  <rect class="box" x="24" y="112" width="212" height="34" rx="6"/><text class="small" x="130" y="133" text-anchor="middle">2 ECR images, then repository</text>
+  <rect class="box-warn" x="24" y="154" width="212" height="34" rx="6"/><text class="small" x="130" y="175" text-anchor="middle">3 IAM access key, then user</text>
+  <rect class="zone" x="260" y="40" width="240" height="200" rx="8"/><text class="label" x="380" y="58" text-anchor="middle">Your PC (disk space)</text>
+  <rect class="box" x="274" y="70" width="212" height="34" rx="6"/><text class="small" x="380" y="91" text-anchor="middle">container jenkins-dind</text>
+  <rect class="box" x="274" y="112" width="212" height="34" rx="6"/><text class="small" x="380" y="133" text-anchor="middle">images (about 14 GB)</text>
+  <rect class="box" x="274" y="154" width="212" height="34" rx="6"/><text class="small" x="380" y="175" text-anchor="middle">volume jenkins_home, build cache</text>
+  <rect class="zone" x="510" y="40" width="240" height="200" rx="8"/><text class="label" x="630" y="58" text-anchor="middle">Tokens (access)</text>
+  <rect class="box-warn" x="524" y="70" width="212" height="34" rx="6"/><text class="small" x="630" y="91" text-anchor="middle">GitHub personal access token</text>
+  <rect class="box-warn" x="524" y="112" width="212" height="34" rx="6"/><text class="small" x="630" y="133" text-anchor="middle">Hugging Face / Groq token</text>
+  <rect class="box" x="524" y="154" width="212" height="34" rx="6"/><text class="small" x="630" y="175" text-anchor="middle">Jenkins credentials go</text>
+  <text class="small" x="630" y="208" text-anchor="middle">with the volume</text>
+</svg>
+<figcaption>The presenter covers the first two groups. <strong>Revoking the tokens</strong> matters as much: they still work after the projects are gone.</figcaption>
+</figure>
+
+<h2>How this page was verified</h2>
+<ul>
+<li>Files read line by line from the zip and the repository (identical); commands from the repository's <code>FULL_DOCUMENTATION.md</code> and the
+subtitles.</li>
+<li>The Project Build version of the Dockerfile was built and run locally with Docker Desktop and scanned with Trivy (in its own container); results
+on the Project Build page.</li>
+<li>Checked on today's images: <code>jenkins/jenkins:lts</code> is Debian 13 without <code>apt-key</code>; the Trivy 0.62.1 package returns 404; the
+socket "permission denied" and its fix were reproduced with the Project Build's Jenkins image.</li>
+<li>App Runner availability, the ECS Express Mode command and the prices come from AWS's own pages, read in December 2026.</li>
+<li>Not tested: Jenkins with GitHub and AWS credentials, ECR, App Runner, ECS Express Mode (no AWS account used).</li>
+</ul>
+
+<h2>What you built</h2>
+<div class="recap"><strong>Recap</strong><ul>
+<li>A GitHub repository that contains the code, the PDF and the vector store, but not <code>.env</code>; a Dockerfile that copies everything and installs
+the project.</li>
+<li>Jenkins in Docker using your Docker through the socket (not real Docker-in-Docker; <code>--privileged</code> is not needed), with Trivy and the AWS CLI.</li>
+<li>A three-stage Jenkinsfile with two credentials by ID: clone, then build, scan (report only, <code>|| true</code>) and push to ECR, then App Runner
+<code>start-deployment</code>.</li>
+<li>The caveats: broad token and IAM rights, plain-text environment variables, one moving <code>latest</code> tag, a 3.4 GB CUDA image, about $0.16 per
+hour while serving, and App Runner closed to new customers (ECS Express Mode instead).</li>
+<li>A clean-up checklist that includes the tokens. The Project Build page rebuilds the whole project so it runs today.</li>
+</ul></div>
+
+<nav class="pager">
+<a class="prev" href="63-p16-faiss-retriever-flask.html"><small>← Previous · Step 63</small>Project 16 · Embeddings, the FAISS index, the LLM, RetrievalQA and the Flask chat</a>
+<a class="next" href="65-p16-build.html"><small>Next · Step 65 →</small>Project 16 · Project Build: the medical RAG chatbot from an empty folder</a>
+</nav>
+</main>
+</body>
+</html>

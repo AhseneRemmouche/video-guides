@@ -1,0 +1,2614 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>31 · Project 8 · Orchestrator, reviewer, learner, monitoring and LLM evaluation</title>
+<meta name="description" content="The LangGraph four-agent review, posting the GitHub review, learning patterns from merged PRs, Prometheus and Grafana, and RAGAS evaluation.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261218">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261218" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">LLMOps &amp; AIOps Bootcamp · Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 31/68</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 31 of 68 · Section 9 · lectures 121-126</div>
+  <h1>Project 8 · Orchestrator, reviewer, learner, monitoring and LLM evaluation</h1>
+  <p class="lead">The LangGraph four-agent review, posting the GitHub review, learning patterns from merged PRs, Prometheus and Grafana, and RAGAS evaluation.</p>
+  <span class="video-link extra">Udemy · 6 lectures · 1 h 34</span>
+</section>
+<p>This page covers the three services that do the real work of the AI reviewer, and the two ways the project watches
+itself. The <strong>orchestrator</strong> gets a <a class="term" href="glossary.html#pull-request">pull request</a>'s
+<a class="term" href="glossary.html#git-diff">diff</a> from GitHub and runs four <a class="term" href="glossary.html#ai-agent">AI agents</a>
+side by side with <a class="term" href="glossary.html#langgraph">LangGraph</a>. The <strong>reviewer</strong> posts what they found
+on the pull request as one GitHub review. The <strong>learner</strong> remembers the problems that keep coming back in a repository,
+so that later reviews can mention them. After that, the presenter adds the monitoring files for
+<a class="term" href="glossary.html#prometheus">Prometheus</a> and <a class="term" href="glossary.html#grafana">Grafana</a>, explains two
+LLM quality scores from <a class="term" href="glossary.html#ragas">RAGAS</a>, and writes the script that computes them.</p>
+<p>Six lectures, about 1 h 34 of video. The orchestrator lecture alone runs 40 minutes and is the heart of the project. Every file
+shown on screen is on this page in full, with a line-by-line explanation. The page also covers what the video gets wrong and what
+the code really does. The course calls OpenAI in two places, the agents and the evaluation judge. Each of those files has a
+<strong>Claude</strong> version in a second tab: use the switch "APIs: OpenAI | Claude + Gemini" at the top of the page.</p>
+
+<div class="callout"><strong>What we verified for this page, and how.</strong> We copied the presenter's repository
+(<code>data-guru0/GitHub-PR-Code-AI-Reviewer</code>, commit <code>ec578db</code>, 5 May 2026) and installed it with
+<a class="term" href="glossary.html#uv">uv</a> on Python 3.11, using today's package versions. Every service was then run through
+FastAPI's test client against a real local PostgreSQL 15, with GitHub faked by <code>respx</code> and the LLM faked by small
+stand-in clients. That gave 36 passing pytest tests. They prove the behaviours this page describes, including the three bugs
+marked below. On top of the tests:
+<ul>
+<li>A real <a class="term" href="glossary.html#celery">Celery</a> worker ran against a real <a class="term" href="glossary.html#redis">Redis</a>, which showed the learner bug.</li>
+<li>The Claude version of the four agents made one real review of a small test diff (15 findings from 4 agents).</li>
+<li>The course's evaluation script ran with no working OpenAI key, and the Claude version of it ran against the real Anthropic API.</li>
+<li><code>promtool</code> checked <code>prometheus.yml</code>, and the dashboard JSON was parsed.</li>
+</ul>
+<strong>Not verified:</strong> the real GitHub App (token exchange, posting reviews), Langfuse cloud traces, any OpenAI call, and
+Prometheus/Grafana inside a real EKS cluster. Those need paid accounts or real credentials.</div>
+
+<h2>The concepts the instructor introduces</h2>
+<p>The previous page ended with the webhook service putting a job called <code>analyze_pr</code> on a
+<a class="term" href="glossary.html#task-queue">queue</a>. A <a class="term" href="glossary.html#celery-worker">Celery worker</a> takes
+that job and calls the orchestrator. From there, one pull request travels like this:</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 330" role="img" aria-label="Request path through the orchestrator: the webhook worker calls POST /analyze, the orchestrator asks GitHub for a token and the diff, reads patterns from PostgreSQL, runs the graph, saves findings and calls the reviewer, which posts the review; later the learner turns findings of merged PRs into patterns">
+  <text class="title" x="380" y="22" text-anchor="middle">One pull request through the three services on this page</text>
+  <rect class="box2" x="20" y="50" width="150" height="50" rx="8"/>
+  <text x="95" y="72" text-anchor="middle">webhook-worker</text>
+  <text class="small" x="95" y="89" text-anchor="middle">Celery task analyze_pr</text>
+  <path class="arrow" d="M172,75 H244"/>
+  <text class="small" x="208" y="67" text-anchor="middle">POST</text>
+  <rect class="box-solid" x="246" y="40" width="200" height="70" rx="8"/>
+  <text class="on-solid" x="346" y="66" text-anchor="middle">orchestrator :8002</text>
+  <text class="on-solid" x="346" y="86" text-anchor="middle">POST /analyze</text>
+  <rect class="box" x="560" y="40" width="180" height="70" rx="8"/>
+  <text x="650" y="64" text-anchor="middle">GitHub API</text>
+  <text class="small" x="650" y="82" text-anchor="middle">1 token, 2 diff</text>
+  <text class="small" x="650" y="97" text-anchor="middle">later: post review</text>
+  <path class="arrow" d="M448,65 H558"/>
+  <path class="arrow" d="M558,88 H450"/>
+  <text class="small" x="503" y="58" text-anchor="middle">JWT, token</text>
+  <text class="small" x="503" y="102" text-anchor="middle">diff text</text>
+  <rect class="box-info" x="246" y="150" width="200" height="56" rx="8"/>
+  <text x="346" y="174" text-anchor="middle">4 agents (LangGraph)</text>
+  <text class="small" x="346" y="192" text-anchor="middle">gpt-4o-mini, in parallel</text>
+  <path class="arrow-accent" d="M346,112 V148"/>
+  <rect class="box" x="20" y="150" width="180" height="56" rx="8"/>
+  <text x="110" y="174" text-anchor="middle">PostgreSQL (RDS)</text>
+  <text class="small" x="110" y="192" text-anchor="middle">patterns, findings</text>
+  <path class="arrow" d="M244,100 L170,148"/>
+  <text class="small" x="160" y="122">read top 10, save</text>
+  <rect class="box-ok" x="246" y="250" width="200" height="56" rx="8"/>
+  <text x="346" y="274" text-anchor="middle">reviewer :8003</text>
+  <text class="small" x="346" y="292" text-anchor="middle">POST /post-review</text>
+  <path class="arrow" d="M346,208 V248"/>
+  <path class="arrow-ok" d="M448,278 H620 V112"/>
+  <text class="small ok" x="530" y="270" text-anchor="middle">one review</text>
+  <rect class="box-warn" x="20" y="250" width="180" height="56" rx="8"/>
+  <text x="110" y="274" text-anchor="middle">learner :8004</text>
+  <text class="small" x="110" y="292" text-anchor="middle">only after a merge</text>
+  <path class="dashed line" d="M110,248 V208"/>
+</svg>
+<figcaption>The orchestrator is the only service that talks to an LLM. It reads the repository's past patterns before the agents
+run and writes the findings afterwards. The reviewer turns the findings into one GitHub review. The learner only runs later, once
+the pull request is merged, and reads the saved findings.</figcaption>
+</figure>
+
+<details class="primer"><summary>New to GitHub Apps? How a bot proves who it is</summary>
+<p>A <a class="term" href="glossary.html#github-app">GitHub App</a> is an identity for a bot. When you create one, GitHub gives you an
+<strong>App ID</strong> (a number) and lets you download a <a class="term" href="glossary.html#private-key-pem">private key</a> (a
+<code>.pem</code> file). The bot never logs in with a password. It works in two steps:</p>
+<ol>
+<li>It writes a small <a class="term" href="glossary.html#jwt">JWT</a> that says "I am App 123456, valid for 10 minutes" and signs it
+with the private key (algorithm RS256). GitHub checks the signature with the public half of the key, which it kept.</li>
+<li>It sends that JWT to GitHub and asks for an <a class="term" href="glossary.html#installation-token">installation token</a> for one
+installation of the App (one account or repository that installed it). The token is valid for one hour and carries exactly the
+permissions the App was given, such as "read code, write pull requests".</li>
+</ol>
+<p>The <a class="term" href="glossary.html#installation-id">installation id</a> arrives in every webhook event GitHub sends. That is
+why the webhook service stored it and passes it along.</p>
+</details>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Sequence: the service signs a JWT with the private key, posts it to GitHub's access_tokens endpoint, receives an installation token valid one hour, then calls the pulls endpoint with that token and the diff media type">
+  <text class="title" x="380" y="22" text-anchor="middle">GitHub App authentication in get_installation_token and fetch_diff</text>
+  <rect class="box-solid" x="60" y="40" width="180" height="40" rx="8"/>
+  <text class="on-solid" x="150" y="65" text-anchor="middle">orchestrator</text>
+  <rect class="box" x="520" y="40" width="180" height="40" rx="8"/>
+  <text x="610" y="65" text-anchor="middle">api.github.com</text>
+  <path class="line dashed" d="M150,82 V285"/>
+  <path class="line dashed" d="M610,82 V285"/>
+  <rect class="box-info" x="20" y="96" width="260" height="38" rx="6"/>
+  <text class="small" x="150" y="112" text-anchor="middle">sign JWT: iat now-60, exp now+600,</text>
+  <text class="small" x="150" y="127" text-anchor="middle">iss = App ID, key = private key (RS256)</text>
+  <path class="arrow-accent" d="M152,160 H606"/>
+  <text class="mono" x="380" y="152" text-anchor="middle">POST /app/installations/{id}/access_tokens</text>
+  <path class="arrow" d="M608,196 H154"/>
+  <text class="small" x="380" y="188" text-anchor="middle">201 {"token": "...", "expires_at": "+1 hour"}</text>
+  <path class="arrow-accent" d="M152,234 H606"/>
+  <text class="mono" x="380" y="226" text-anchor="middle">GET /repos/{repo}/pulls/{n}</text>
+  <text class="small" x="380" y="249" text-anchor="middle">Accept: application/vnd.github.v3.diff</text>
+  <path class="arrow" d="M608,272 H154"/>
+  <text class="small" x="380" y="266" text-anchor="middle">200, plain diff text (not JSON)</text>
+</svg>
+<figcaption>Two calls before any AI runs. The JWT is short-lived (GitHub allows at most 10 minutes) and only good for asking
+for a token. The installation token does the real work. Asking for the special <code>.diff</code> media type makes the same
+pull-request URL return the raw diff instead of a JSON description.</figcaption>
+</figure>
+
+<details class="primer"><summary>New to LangGraph? Nodes, a shared state, and parallel branches</summary>
+<p><a class="term" href="glossary.html#langgraph">LangGraph</a> describes a workflow as a graph. Each <strong>node</strong> is a plain
+Python function. It receives the current <a class="term" href="glossary.html#graph-state">state</a> (a dictionary with fixed keys)
+and returns a dictionary of updates. <strong>Edges</strong> say which node runs next. A
+<a class="term" href="glossary.html#send-api">Send</a> object starts a node with a given state. Returning four of them at the start
+launches four nodes at once ("fan-out"). An edge from each of them to one common node brings them back together ("fan-in").</p>
+<p>When several nodes update the same key, LangGraph needs to know how to combine the updates. A
+<a class="term" href="glossary.html#state-reducer">reducer</a> written as <code>Annotated[list[dict], operator.add]</code> means "add
+the new list to the end of the old one". That lets four agents each add their findings. It also means that no node can
+<em>replace</em> the list, which leads to the duplication bug in Lecture 121.</p>
+</details>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="The LangGraph graph: a conditional entry point fan_out sends the same state to static_analysis, security, style and architecture, which all lead to merge and then END">
+  <text class="title" x="380" y="22" text-anchor="middle">build_graph(): fan out to four agents, fan in to merge</text>
+  <rect class="box-solid" x="300" y="40" width="160" height="40" rx="20"/>
+  <text class="on-solid" x="380" y="65" text-anchor="middle">START: fan_out</text>
+  <rect class="box-info" x="20" y="130" width="160" height="50" rx="8"/>
+  <text x="100" y="152" text-anchor="middle">static_analysis</text>
+  <text class="small" x="100" y="169" text-anchor="middle">naming, unused vars</text>
+  <rect class="box-bad" x="205" y="130" width="160" height="50" rx="8"/>
+  <text x="285" y="152" text-anchor="middle">security</text>
+  <text class="small" x="285" y="169" text-anchor="middle">OWASP, secrets, SQLi</text>
+  <rect class="box-warn" x="395" y="130" width="160" height="50" rx="8"/>
+  <text x="475" y="152" text-anchor="middle">style</text>
+  <text class="small" x="475" y="169" text-anchor="middle">+ past patterns</text>
+  <rect class="box-ok" x="580" y="130" width="160" height="50" rx="8"/>
+  <text x="660" y="152" text-anchor="middle">architecture</text>
+  <text class="small" x="660" y="169" text-anchor="middle">errors, dependencies</text>
+  <path class="arrow-accent" d="M330,82 L110,128"/>
+  <path class="arrow-accent" d="M360,82 L290,128"/>
+  <path class="arrow-accent" d="M400,82 L470,128"/>
+  <path class="arrow-accent" d="M430,82 L650,128"/>
+  <text class="small accent" x="540" y="100">4 x Send(node, state)</text>
+  <rect class="box2" x="300" y="220" width="160" height="40" rx="8"/>
+  <text x="380" y="245" text-anchor="middle">merge</text>
+  <path class="arrow" d="M100,182 L320,218"/>
+  <path class="arrow" d="M285,182 L360,218"/>
+  <path class="arrow" d="M475,182 L400,218"/>
+  <path class="arrow" d="M660,182 L440,218"/>
+  <rect class="box" x="520" y="225" width="80" height="30" rx="15"/>
+  <text x="560" y="245" text-anchor="middle">END</text>
+  <path class="arrow" d="M462,240 H518"/>
+  <text class="small" x="140" y="250">each agent = one LLM call</text>
+  <text class="small" x="140" y="266">system: role prompt, user: diff</text>
+</svg>
+<figcaption>Only the style agent's prompt changes from one pull request to the next: it includes the repository's most frequent
+past problems. The other three prompts are fixed strings. "Agent" here means one LLM call with a role. The agents use no tools
+and never talk to each other.</figcaption>
+</figure>
+
+<details class="primer"><summary>New to Prometheus and Grafana? Numbers over time, and pictures of them</summary>
+<p><a class="term" href="glossary.html#prometheus">Prometheus</a> <em>pulls</em> metrics: every 15 seconds it downloads each
+service's <a class="term" href="glossary.html#metrics-endpoint"><code>/metrics</code></a> page. That page is plain text with counters
+such as "how many requests to <code>/analyze</code> answered 2xx so far". Prometheus stores every reading with a timestamp. You query
+the stored numbers with <a class="term" href="glossary.html#promql">PromQL</a>, for example "requests per second over the last five
+minutes". <a class="term" href="glossary.html#grafana">Grafana</a> runs those queries and draws the answers as graphs and number tiles
+on a dashboard. The services do not need to know Prometheus exists. Each one only exposes <code>/metrics</code>.</p>
+</details>
+
+<details class="primer"><summary>New to LLM evaluation? Using a model to grade a model</summary>
+<p>Ordinary tests compare an output with one right answer. LLM output has no single right answer, so tools like
+<a class="term" href="glossary.html#ragas">RAGAS</a> use <a class="term" href="glossary.html#llm-as-judge">another LLM as a judge</a>.
+<a class="term" href="glossary.html#faithfulness">Faithfulness</a> asks "is each claim in the answer backed by the context we gave?".
+<a class="term" href="glossary.html#answer-relevancy">Answer relevancy</a> asks "does the answer address the question?". Both
+scores run from 0 to 1. They are only as good as the data you feed them, which turns out to matter a lot in Lecture 126.</p>
+</details>
+
+<h2>What you will do</h2>
+<ul>
+<li>Write the orchestrator: <code>models.py</code>, the four-agent <code>graph.py</code>, and <code>main.py</code> with GitHub App
+authentication, the diff download, the top-10 pattern query and the call to the reviewer.</li>
+<li>Write the reviewer, which builds a Markdown summary and inline comments and posts them as one GitHub review, with a fallback
+when GitHub rejects the comments.</li>
+<li>Write the learner, which turns warnings and errors from merged pull requests into counted patterns with a PostgreSQL
+<a class="term" href="glossary.html#upsert">upsert</a>.</li>
+<li>Add <code>monitoring/prometheus.yml</code> and an imported Grafana dashboard JSON.</li>
+<li>Learn faithfulness and answer relevancy, then write <code>scripts/evaluate.py</code> and its Dockerfile.</li>
+<li>Learn about three bugs the video does not mention (duplicated findings, the learner worker with no task, an evaluation that
+"passes" when every judge call fails), and how to fix them.</li>
+</ul>
+
+<h2>Lesson by lesson</h2>
+
+<h3>Lecture 121 · Building the Orchestrator Microservice</h3>
+<p>The presenter calls the orchestrator "the brain" of the system: it is the only place where AI agents live. He creates
+<code>services/orchestrator/</code> with five files (<code>requirements.txt</code>, <code>models.py</code>, <code>graph.py</code>,
+<code>main.py</code>, <code>Dockerfile</code>) plus the one-line <code>deploy.txt</code>. He walks through them in that order.</p>
+
+<h4>requirements.txt</h4>
+<p>He skips the packages already explained for the webhook service (FastAPI, Uvicorn, httpx, pydantic-settings, SQLAlchemy,
+asyncpg, the Prometheus instrumentator) and introduces the new ones.</p>
+<pre data-file="services/orchestrator/requirements.txt" data-lang="text" data-tag="as in the repo"><code>fastapi
+uvicorn
+httpx
+pydantic-settings
+sqlalchemy[asyncio]
+asyncpg
+langgraph
+langchain-openai
+langfuse
+openai
+PyJWT
+cryptography
+prometheus-fastapi-instrumentator</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-6</td><td><code>fastapi</code> … <code>asyncpg</code></td><td>The same web and database stack as every service: <a class="term" href="glossary.html#fastapi">FastAPI</a> for the endpoints, <a class="term" href="glossary.html#uvicorn">Uvicorn</a> to serve them, <a class="term" href="glossary.html#httpx">httpx</a> to call GitHub and the reviewer, <a class="term" href="glossary.html#pydantic-settings">pydantic-settings</a> for environment variables, <a class="term" href="glossary.html#sqlalchemy">SQLAlchemy</a> with the <a class="term" href="glossary.html#asyncpg">asyncpg</a> driver for PostgreSQL.</td></tr>
+<tr><td>7</td><td><code>langgraph</code></td><td>Builds the four-agent workflow in <code>graph.py</code>.</td></tr>
+<tr><td>8</td><td><code>langchain-openai</code></td><td>Listed, but no file in the orchestrator imports it. You can delete it. The presenter never mentions it.</td></tr>
+<tr><td>9</td><td><code>langfuse</code></td><td><a class="term" href="glossary.html#llm-tracing">Tracing</a>: <code>graph.py</code> uses Langfuse's drop-in OpenAI client so every LLM call is recorded.</td></tr>
+<tr><td>10</td><td><code>openai</code></td><td>The OpenAI SDK, which the Langfuse wrapper builds on.</td></tr>
+<tr><td>11-12</td><td><code>PyJWT</code>, <code>cryptography</code></td><td>PyJWT creates the <a class="term" href="glossary.html#jwt">JWT</a> for the GitHub App. <code>cryptography</code> supplies the RSA maths that PyJWT needs for <code>RS256</code> <em>signing</em> (the video says "verification", but here the service only signs).</td></tr>
+<tr><td>13</td><td><code>prometheus-fastapi-instrumentator</code></td><td>Adds the <code>/metrics</code> page used in Lecture 124.</td></tr>
+</table></div>
+<p>The Claude version drops <code>langchain-openai</code> and <code>openai</code> and adds <code>anthropic</code>:</p>
+<pre data-file="services/orchestrator/requirements.txt (Claude version)" data-lang="text" data-tag="Claude + Gemini · no OpenAI key"><code>fastapi
+uvicorn
+httpx
+pydantic-settings
+sqlalchemy[asyncio]
+asyncpg
+langgraph
+langfuse
+anthropic
+PyJWT
+cryptography
+prometheus-fastapi-instrumentator</code></pre>
+<div class="callout"><strong>Video vs repo: what the auth packages are for.</strong> The presenter first says PyJWT and
+cryptography let the service talk to the GitHub API, which is right. Later he says they secure the call from the orchestrator to
+the reviewer. That second claim is wrong: the orchestrator-to-reviewer call is a plain HTTP POST inside the cluster with no
+authentication at all. The JWT is used only in <code>get_installation_token</code>, to get a GitHub token.</div>
+
+<h4>models.py</h4>
+<p>Five classes. Three describe database tables, one describes the request body of <code>/analyze</code>, and one reads the
+settings from environment variables.</p>
+<pre data-file="services/orchestrator/models.py" data-lang="py" data-tag="as in the repo"><code>import uuid
+from sqlalchemy import BigInteger, Column, Integer, Text, ForeignKey
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.sql import func
+from sqlalchemy import TIMESTAMP
+from pydantic import BaseModel
+from pydantic_settings import BaseSettings
+
+Base = declarative_base()
+
+
+class PullRequest(Base):
+    __tablename__ = "pull_requests"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    repo_full_name = Column(Text, nullable=False)
+    pr_number = Column(Integer, nullable=False)
+    head_sha = Column(Text, nullable=False)
+    installation_id = Column(BigInteger, nullable=False)
+    status = Column(Text, default="pending")
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now())
+
+
+class Finding(Base):
+    __tablename__ = "findings"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    pr_id = Column(UUID(as_uuid=True), ForeignKey("pull_requests.id"), nullable=True)
+    file = Column(Text, nullable=True)
+    line = Column(Integer, nullable=True)
+    severity = Column(Text, nullable=True)
+    message = Column(Text, nullable=True)
+    agent = Column(Text, nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now())
+
+
+class Pattern(Base):
+    __tablename__ = "patterns"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    repo_full_name = Column(Text, nullable=False)
+    pattern_text = Column(Text, nullable=False)
+    frequency = Column(Integer, default=1)
+    updated_at = Column(TIMESTAMP(timezone=True), server_default=func.now())
+
+
+class AnalyzeRequest(BaseModel):
+    pr_id: uuid.UUID
+    pr_number: int
+    repo_full_name: str
+    head_sha: str
+    installation_id: int
+
+
+class Settings(BaseSettings):
+    database_url: str = "postgresql+asyncpg://user:password@postgres:5432/codereviewer"
+    redis_url: str = "redis://redis:6379/0"
+    github_app_id: str = ""
+    github_app_private_key: str = ""
+    openai_api_key: str = ""
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = ""
+    langfuse_host: str = "http://langfuse:3000"
+
+    class Config:
+        env_file = ".env"</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-8</td><td>imports</td><td><code>uuid</code> for random ids; SQLAlchemy column types; PostgreSQL's native <code>UUID</code> type; <code>declarative_base</code> (old import path, still works but warns); <code>func</code> for SQL functions like <code>now()</code>; Pydantic's <code>BaseModel</code> and <code>BaseSettings</code>.</td></tr>
+<tr><td>10</td><td><code>Base = declarative_base()</code></td><td>The parent class every <a class="term" href="glossary.html#orm">ORM model</a> inherits from. It keeps the list of tables these classes describe.</td></tr>
+<tr><td>13-22</td><td><code>class PullRequest(Base)</code></td><td>Mirrors the <code>pull_requests</code> table: a <a class="term" href="glossary.html#uuid">UUID</a> primary key, the repository's full name (<code>owner/repo</code>), the PR number, the <a class="term" href="glossary.html#head-sha">head SHA</a>, the <a class="term" href="glossary.html#installation-id">installation id</a> as <code>BigInteger</code> (GitHub ids can exceed 2<sup>31</sup>), a <code>status</code> starting at <code>"pending"</code>, and a creation time filled in by the database.</td></tr>
+<tr><td>25-35</td><td><code>class Finding(Base)</code></td><td>One problem found by one agent: <code>pr_id</code> is a <a class="term" href="glossary.html#foreign-key">foreign key</a> to <code>pull_requests.id</code>; then file, line, severity, message and the agent's name. All nullable, because LLM output can miss fields.</td></tr>
+<tr><td>38-45</td><td><code>class Pattern(Base)</code></td><td>A recurring problem in one repository, with how often it was seen (<code>frequency</code>). The orchestrator only reads this table. The learner writes it.</td></tr>
+<tr><td>48-53</td><td><code>class AnalyzeRequest(BaseModel)</code></td><td>Not a table. It describes the JSON body the webhook worker posts. FastAPI rejects a body with a missing or wrongly typed field with HTTP 422 before your code runs.</td></tr>
+<tr><td>56-67</td><td><code>class Settings(BaseSettings)</code></td><td>Each field is filled from the environment variable of the same name in capitals (<code>DATABASE_URL</code>, <code>GITHUB_APP_ID</code>…), or from a <code>.env</code> file. The defaults are placeholders for local runs. In Kubernetes the values come from a ConfigMap and a Secret (next page). The inner <code>class Config</code> style is deprecated in Pydantic 2 but still works.</td></tr>
+</table></div>
+<div class="callout warn"><strong>Video vs repo: changing these classes does not change the database.</strong> The presenter says the
+models must match the tables created by the Alembic migration <code>db/migrations/versions/0001_initial.py</code>, letter for letter.
+That is right: a typo such as <code>finding</code> instead of <code>findings</code> only fails at run time. He then adds that edits to
+these classes are applied to the database automatically. They are not. Nothing calls <code>create_all</code>, and these service
+models are not connected to Alembic's autogenerate. The schema changes only when you write a new migration and run it.</div>
+
+<h4>graph.py: the four agents</h4>
+<p>The Claude tab is the same file with only the client changed. It uses <code>anthropic.Anthropic</code> and the model
+<code>claude-haiku-5-5</code>. Because Langfuse's automatic wrapper exists only for OpenAI, it records each call with Langfuse's
+<code>@observe</code> decorator instead.</p>
+<div class="code-tabs"><pre data-file="services/orchestrator/graph.py" data-lang="py" data-tag="as in the repo"><code>import json
+import operator
+import re
+from typing import TypedDict, Annotated
+
+from langfuse.openai import OpenAI
+from langgraph.graph import StateGraph, END
+from langgraph.constants import Send
+
+client = OpenAI()
+
+PROMPTS = {
+    "static_analysis": "You are a static analysis tool. Review this git diff for code complexity issues, unused variables, and poor naming. Return only a JSON array. Each item must have keys: file, line, severity (info/warning/error), message.",
+    "security": "You are a security scanner. Review this git diff for OWASP Top 10 vulnerabilities, hardcoded secrets, and SQL injection risks. Return only a JSON array. Each item must have keys: file, line, severity, message.",
+    "architecture": "You are an architecture reviewer. Review this git diff for separation of concerns violations, missing error handling, and improper dependency usage. Return only a JSON array. Each item must have keys: file, line, severity, message.",
+}
+
+
+def parse_json_response(raw: str) -&gt; list:
+    raw = raw.strip()
+    match = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw)
+    if match:
+        raw = match.group(1).strip()
+    try:
+        return json.loads(raw)
+    except Exception:
+        return []
+
+
+class GraphState(TypedDict):
+    diff: str
+    patterns: list[str]
+    findings: Annotated[list[dict], operator.add]
+
+
+def make_node(agent_name: str, get_prompt):
+    def node(state: GraphState) -&gt; dict:
+        prompt = get_prompt(state) if callable(get_prompt) else get_prompt
+        response = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": state["diff"]},
+            ],
+        )
+        items = parse_json_response(response.choices[0].message.content)
+        for item in items:
+            item["agent"] = agent_name
+        return {"findings": items}
+    return node
+
+
+def _style_prompt(state: GraphState) -&gt; str:
+    patterns_str = "\n".join(state["patterns"]) if state["patterns"] else "None"
+    return f"You are a code style reviewer. Review this git diff for formatting, readability, and consistency issues. Common patterns this team has had before: {patterns_str}. Return only a JSON array. Each item must have keys: file, line, severity, message."
+
+
+def merge_node(state: GraphState) -&gt; dict:
+    seen = set()
+    merged = []
+    for finding in state["findings"]:
+        key = (finding.get("file"), finding.get("line"), finding.get("agent"), finding.get("message"))
+        if key not in seen:
+            seen.add(key)
+            merged.append(finding)
+    return {"findings": merged}
+
+
+def fan_out(state: GraphState):
+    return [
+        Send("static_analysis", state),
+        Send("security", state),
+        Send("style", state),
+        Send("architecture", state),
+    ]
+
+
+def build_graph() -&gt; StateGraph:
+    builder = StateGraph(GraphState)
+
+    builder.add_node("static_analysis", make_node("static_analysis", PROMPTS["static_analysis"]))
+    builder.add_node("security", make_node("security", PROMPTS["security"]))
+    builder.add_node("style", make_node("style", _style_prompt))
+    builder.add_node("architecture", make_node("architecture", PROMPTS["architecture"]))
+    builder.add_node("merge", merge_node)
+
+    builder.set_conditional_entry_point(fan_out)
+
+    for name in ("static_analysis", "security", "style", "architecture"):
+        builder.add_edge(name, "merge")
+    builder.add_edge("merge", END)
+
+    return builder.compile()</code></pre><pre data-file="services/orchestrator/graph.py" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code>import json
+import operator
+import re
+from typing import TypedDict, Annotated
+
+from anthropic import Anthropic
+from langfuse import get_client, observe
+from langgraph.graph import StateGraph, END
+from langgraph.types import Send
+
+client = Anthropic()
+MODEL = "claude-haiku-5-5"
+
+PROMPTS = {
+    "static_analysis": "You are a static analysis tool. Review this git diff for code complexity issues, unused variables, and poor naming. Return only a JSON array. Each item must have keys: file, line, severity (info/warning/error), message.",
+    "security": "You are a security scanner. Review this git diff for OWASP Top 10 vulnerabilities, hardcoded secrets, and SQL injection risks. Return only a JSON array. Each item must have keys: file, line, severity, message.",
+    "architecture": "You are an architecture reviewer. Review this git diff for separation of concerns violations, missing error handling, and improper dependency usage. Return only a JSON array. Each item must have keys: file, line, severity, message.",
+}
+
+
+def parse_json_response(raw: str) -&gt; list:
+    raw = raw.strip()
+    match = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw)
+    if match:
+        raw = match.group(1).strip()
+    try:
+        return json.loads(raw)
+    except Exception:
+        return []
+
+
+class GraphState(TypedDict):
+    diff: str
+    patterns: list[str]
+    findings: Annotated[list[dict], operator.add]
+
+
+def make_node(agent_name: str, get_prompt):
+    @observe(name=agent_name, as_type="generation")
+    def node(state: GraphState) -&gt; dict:
+        prompt = get_prompt(state) if callable(get_prompt) else get_prompt
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=2000,
+            system=prompt,
+            messages=[{"role": "user", "content": state["diff"]}],
+        )
+        text = next((b.text for b in response.content if b.type == "text"), "")
+        get_client().update_current_generation(
+            model=MODEL,
+            output=text,
+            usage_details={"input": response.usage.input_tokens, "output": response.usage.output_tokens},
+        )
+        items = parse_json_response(text)
+        for item in items:
+            item["agent"] = agent_name
+        return {"findings": items}
+    return node
+
+
+def _style_prompt(state: GraphState) -&gt; str:
+    patterns_str = "\n".join(state["patterns"]) if state["patterns"] else "None"
+    return f"You are a code style reviewer. Review this git diff for formatting, readability, and consistency issues. Common patterns this team has had before: {patterns_str}. Return only a JSON array. Each item must have keys: file, line, severity, message."
+
+
+def merge_node(state: GraphState) -&gt; dict:
+    seen = set()
+    merged = []
+    for finding in state["findings"]:
+        key = (finding.get("file"), finding.get("line"), finding.get("agent"), finding.get("message"))
+        if key not in seen:
+            seen.add(key)
+            merged.append(finding)
+    return {"findings": merged}
+
+
+def fan_out(state: GraphState):
+    return [
+        Send("static_analysis", state),
+        Send("security", state),
+        Send("style", state),
+        Send("architecture", state),
+    ]
+
+
+def build_graph() -&gt; StateGraph:
+    builder = StateGraph(GraphState)
+
+    builder.add_node("static_analysis", make_node("static_analysis", PROMPTS["static_analysis"]))
+    builder.add_node("security", make_node("security", PROMPTS["security"]))
+    builder.add_node("style", make_node("style", _style_prompt))
+    builder.add_node("architecture", make_node("architecture", PROMPTS["architecture"]))
+    builder.add_node("merge", merge_node)
+
+    builder.set_conditional_entry_point(fan_out)
+
+    for name in ("static_analysis", "security", "style", "architecture"):
+        builder.add_edge(name, "merge")
+    builder.add_edge("merge", END)
+
+    return builder.compile()</code></pre></div>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-4</td><td><code>import json, operator, re</code>, typing</td><td><code>json</code> and <code>re</code> clean up the model's text answer; <code>operator.add</code> is the reducer; <code>TypedDict</code> and <code>Annotated</code> describe the state.</td></tr>
+<tr><td>6</td><td><code>from langfuse.openai import OpenAI</code></td><td>Langfuse's copy of the OpenAI client. It behaves exactly like <code>openai.OpenAI</code> but sends each call (prompt, answer, tokens, cost, time) to <a class="term" href="glossary.html#langfuse">Langfuse</a>. It reads <code>OPENAI_API_KEY</code> and the <code>LANGFUSE_*</code> variables from the environment.</td></tr>
+<tr><td>7-8</td><td><code>StateGraph, END</code>, <code>Send</code></td><td>The graph builder, the end marker, and the object that starts a node with a given state. <code>langgraph.constants.Send</code> still works in LangGraph 1.3 but prints a deprecation warning; the current path is <code>langgraph.types.Send</code>.</td></tr>
+<tr><td>10</td><td><code>client = OpenAI()</code></td><td>One client for the whole module, created at import time.</td></tr>
+<tr><td>12-16</td><td><code>PROMPTS = {...}</code></td><td>Three fixed system prompts: static analysis, security (<a class="term" href="glossary.html#owasp-top-10">OWASP Top 10</a>, hard-coded secrets, <a class="term" href="glossary.html#sql-injection">SQL injection</a>) and architecture. Each one demands "only a JSON array" with the keys <code>file</code>, <code>line</code>, <code>severity</code>, <code>message</code>, so the answers can be stored in the <code>findings</code> table.</td></tr>
+<tr><td>19-27</td><td><code>def parse_json_response(raw)</code></td><td>Models often wrap JSON in a Markdown fence (<code>```json … ```</code>). The regular expression takes what is inside the fence if there is one, and <code>json.loads</code> turns it into a Python list. On any error it returns an empty list, so one bad answer cannot crash the review.</td></tr>
+<tr><td>30-33</td><td><code>class GraphState(TypedDict)</code></td><td>The shared state: the <code>diff</code>, the repository's past <code>patterns</code>, and <code>findings</code> with the <code>operator.add</code> <a class="term" href="glossary.html#state-reducer">reducer</a>, so each agent's list is appended.</td></tr>
+<tr><td>36-50</td><td><code>def make_node(agent_name, get_prompt)</code></td><td>A "node factory": it returns a new function for each agent so the LLM call is written once. The inner <code>node</code> picks its prompt (a fixed string, or a function of the state when <code>callable</code>), sends the prompt as the <em>system</em> message and the diff as the <em>user</em> message to <code>gpt-4o-mini</code>, parses the JSON, tags every item with the agent's name, and returns <code>{"findings": items}</code>.</td></tr>
+<tr><td>53-55</td><td><code>def _style_prompt(state)</code></td><td>The one dynamic prompt. It pastes the repository's past patterns (one per line, or <code>None</code>) into the style reviewer's instructions. This is all the "learning" amounts to: no model is trained, past messages are just added to a prompt.</td></tr>
+<tr><td>58-66</td><td><code>def merge_node(state)</code></td><td>Meant to remove duplicates. It walks all findings, builds a key of (file, line, agent, message) and keeps the first of each. Then it returns <code>{"findings": merged}</code>, which is where the bug below comes from.</td></tr>
+<tr><td>69-75</td><td><code>def fan_out(state)</code></td><td>Returns four <code>Send</code> objects. LangGraph runs those four nodes in the same step, in parallel, each with a copy of the state.</td></tr>
+<tr><td>78-93</td><td><code>def build_graph()</code></td><td>Registers the five nodes. The names must match the strings used in <code>fan_out</code>. <code>set_conditional_entry_point(fan_out)</code> makes the graph start by fanning out. Each agent gets an edge to <code>merge</code>, merge goes to <code>END</code>, and <code>compile()</code> turns the description into a runnable object with <code>invoke</code>/<code>ainvoke</code>.</td></tr>
+</table></div>
+<div class="callout" data-prov="claude"><strong>What changes in the Claude tab.</strong> Lines 6-12: <code>from anthropic import
+Anthropic</code>, <code>from langfuse import get_client, observe</code>, <code>Send</code> from its current home
+<code>langgraph.types</code>, and <code>MODEL = "claude-haiku-5-5"</code>. In <code>make_node</code>, the call becomes
+<code>client.messages.create(model=MODEL, max_tokens=2000, system=prompt, messages=[{"role": "user", ...}])</code>. Claude takes the
+system prompt as a separate argument, needs <code>max_tokens</code>, and gets no <code>temperature</code>. The text is read with
+<code>next(b.text for b in response.content if b.type == "text")</code>. <code>@observe(as_type="generation")</code> plus
+<code>update_current_generation(...)</code> records the model name, output and token counts in Langfuse, so each agent shows up as an
+LLM generation. Set <code>ANTHROPIC_API_KEY</code> in place of <code>OPENAI_API_KEY</code>. In the Kubernetes Secret, the key <code>ANTHROPIC_API_KEY</code> replaces <code>OPENAI_API_KEY</code>. The prompts, parsing, state and graph are identical.</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Bar chart of the findings list length: after the four agents it holds 4 items; merge_node returns 4 deduplicated items which operator.add appends, giving 8; with the fix the merged list is stored under a separate key and holds 4">
+  <text class="title" x="380" y="22" text-anchor="middle">Bug: merge_node doubles every finding (one finding per agent in the test)</text>
+  <path class="line" d="M80,220 H700"/>
+  <path class="line" d="M80,50 V220"/>
+  <text class="small" x="70" y="224" text-anchor="end">0</text>
+  <text class="small" x="70" y="139" text-anchor="end">4</text>
+  <text class="small" x="70" y="59" text-anchor="end">8</text>
+  <path class="line dashed" d="M80,135 H700"/>
+  <rect class="box-info" x="120" y="135" width="120" height="85"/>
+  <text x="180" y="125" text-anchor="middle">4</text>
+  <text class="small" x="180" y="240" text-anchor="middle">after 4 agents</text>
+  <rect class="box-bad" x="320" y="55" width="120" height="165"/>
+  <text class="bad" x="380" y="47" text-anchor="middle">8</text>
+  <text class="small" x="380" y="240" text-anchor="middle">after merge (course)</text>
+  <text class="small" x="380" y="256" text-anchor="middle">4 originals + 4 merged</text>
+  <rect class="box-ok" x="520" y="135" width="120" height="85"/>
+  <text class="ok" x="580" y="125" text-anchor="middle">4</text>
+  <text class="small" x="580" y="240" text-anchor="middle">fixed: state["merged"]</text>
+</svg>
+<figcaption>Measured in <code>tests/test_orchestrator.py</code> with a fake LLM that returns one finding per agent. The course code
+stores and posts 8 findings, and the fixed version 4. The Claude version has the same bug, because it shares <code>merge_node</code>.</figcaption>
+</figure>
+
+<div class="callout warn"><strong>Video vs code: the merge step duplicates instead of de-duplicating.</strong> The presenter says
+<code>merge_node</code> keeps one copy when two agents report the same problem. Two things go wrong:
+<ul>
+<li><strong>The agent's name is part of the key</strong> (line 62). The same problem reported by the security agent and the
+architecture agent has two different keys, so both stay. The real test run on this page shows this: the hard-coded password on
+line 2 was reported by all four agents.</li>
+<li><strong>The return value is appended, not swapped in.</strong> <code>findings</code> uses the <code>operator.add</code>
+reducer, so <code>{"findings": merged}</code> is added to the end of the existing list. The final state holds every finding at least
+twice, and <code>main.py</code> saves and posts all of them.</li>
+</ul></div>
+<div class="callout"><strong>Good to know: a two-line fix (optional).</strong> In <code>graph.py</code>, give the state a separate
+key <code>merged: list[dict]</code> (no reducer, so a node's value replaces the old one) and let <code>merge_node</code> return
+<code>{"merged": merged}</code>. In <code>main.py</code>, read <code>state.get("merged", [])</code>. The fixed version also switches to
+<code>await build_graph().ainvoke(...)</code> (see the async note below). With the fix the test gives 4 findings, for the OpenAI and
+the Claude version alike. Both fixed files are in <code>fixes/</code> of the project folder (same paths). The changed lines:
+<pre data-lang="py" data-tag="fixes/services/orchestrator/graph.py (changed lines)"><code>class GraphState(TypedDict):
+    diff: str
+    patterns: list[str]
+    findings: Annotated[list[dict], operator.add]
+    merged: list[dict]
+
+def merge_node(state: GraphState) -&gt; dict:
+    ...
+    return {"merged": merged}</code></pre>
+<pre data-lang="py" data-tag="fixes/services/orchestrator/main.py (changed lines)"><code>    state = await build_graph().ainvoke({"diff": diff, "patterns": patterns, "findings": []})
+    findings_data = state.get("merged", [])</code></pre></div>
+
+<h4>main.py: the /analyze endpoint</h4>
+<pre data-file="services/orchestrator/main.py" data-lang="py" data-tag="as in the repo"><code>import time
+
+import httpx
+import jwt
+from fastapi import FastAPI
+from prometheus_fastapi_instrumentator import Instrumentator
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+
+from models import Settings, Finding, Pattern, AnalyzeRequest
+from graph import build_graph
+
+settings = Settings()
+engine = create_async_engine(settings.database_url)
+AsyncSessionLocal = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+app = FastAPI()
+Instrumentator().instrument(app).expose(app)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.post("/analyze", status_code=202)
+async def analyze(request: AnalyzeRequest):
+    token = await get_installation_token(request.installation_id)
+    diff = await fetch_diff(request.repo_full_name, request.pr_number, token)
+
+    async with AsyncSessionLocal() as session:
+        result = await session.execute(
+            select(Pattern)
+            .where(Pattern.repo_full_name == request.repo_full_name)
+            .order_by(Pattern.frequency.desc())
+            .limit(10)
+        )
+        patterns = [row.pattern_text for row in result.scalars().all()]
+
+    state = build_graph().invoke({"diff": diff, "patterns": patterns, "findings": []})
+    findings_data = state.get("findings", [])
+
+    async with AsyncSessionLocal() as session:
+        for f in findings_data:
+            session.add(Finding(
+                pr_id=request.pr_id,
+                file=f.get("file"),
+                line=f.get("line"),
+                severity=f.get("severity"),
+                message=f.get("message"),
+                agent=f.get("agent"),
+            ))
+        await session.commit()
+
+    async with httpx.AsyncClient() as client:
+        await client.post(
+            "http://reviewer:8003/post-review",
+            json={
+                "pr_id": str(request.pr_id),
+                "repo_full_name": request.repo_full_name,
+                "pr_number": request.pr_number,
+                "installation_id": request.installation_id,
+                "findings": findings_data,
+            },
+            timeout=60,
+        )
+
+    return {"status": "accepted"}
+
+
+async def get_installation_token(installation_id: int) -&gt; str:
+    now = int(time.time())
+    payload = {"iat": now - 60, "exp": now + 600, "iss": settings.github_app_id}
+    private_key = settings.github_app_private_key.replace("\\n", "\n")
+    encoded_jwt = jwt.encode(payload, private_key, algorithm="RS256")
+
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            f"https://api.github.com/app/installations/{installation_id}/access_tokens",
+            headers={
+                "Authorization": f"Bearer {encoded_jwt}",
+                "Accept": "application/vnd.github.v3+json",
+            },
+        )
+        response.raise_for_status()
+        return response.json()["token"]
+
+
+async def fetch_diff(repo_full_name: str, pr_number: int, token: str) -&gt; str:
+    async with httpx.AsyncClient() as client:
+        response = await client.get(
+            f"https://api.github.com/repos/{repo_full_name}/pulls/{pr_number}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github.v3.diff",
+            },
+        )
+        response.raise_for_status()
+        return response.text</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-12</td><td>imports</td><td><code>time</code> for the JWT timestamps, <code>httpx</code> for HTTP calls, <code>jwt</code> (PyJWT), FastAPI, the instrumentator, SQLAlchemy's async engine and sessions, the models, and <code>build_graph</code>.</td></tr>
+<tr><td>14-16</td><td><code>settings</code>, <code>engine</code>, <code>AsyncSessionLocal</code></td><td>Read the settings once. Create the connection pool to PostgreSQL (RDS in the cloud) and a factory for <a class="term" href="glossary.html#db-session">sessions</a>. <code>expire_on_commit=False</code> keeps loaded objects usable after a commit.</td></tr>
+<tr><td>18-19</td><td><code>app = FastAPI()</code>, <code>Instrumentator()...</code></td><td>Create the app and add <code>/metrics</code>. Every service has these same two lines.</td></tr>
+<tr><td>22-24</td><td><code>GET /health</code></td><td>The <a class="term" href="glossary.html#health-endpoint">health endpoint</a> Kubernetes probes call.</td></tr>
+<tr><td>27-28</td><td><code>@app.post("/analyze", status_code=202)</code></td><td>The URL the webhook worker posts to (<code>http://orchestrator:8002/analyze</code>). 202 means "accepted", but note that the endpoint only answers after the whole review is done.</td></tr>
+<tr><td>29-30</td><td>token, diff</td><td>Get a GitHub installation token, then download the diff with it.</td></tr>
+<tr><td>32-39</td><td>pattern query</td><td>Select this repository's patterns, most frequent first, at most 10, and keep only their text. You can change <code>10</code>. More patterns make the style prompt longer and the call more expensive.</td></tr>
+<tr><td>41-42</td><td><code>build_graph().invoke(...)</code></td><td>Run the four agents and the merge, starting with an empty <code>findings</code> list. Then take the findings from the final state.</td></tr>
+<tr><td>44-54</td><td>save findings</td><td>One <code>Finding</code> row per item, linked to this pull request, then one commit.</td></tr>
+<tr><td>56-67</td><td>call the reviewer</td><td>POST the findings with the PR's details to <code>http://reviewer:8003/post-review</code>. The host name <code>reviewer</code> is the Kubernetes Service name, and it is hard-coded here (the <code>REVIEWER_SERVICE_URL</code> ConfigMap entry is never read). The response is not checked.</td></tr>
+<tr><td>69</td><td><code>return {"status": "accepted"}</code></td><td>Tell the worker the job is done.</td></tr>
+<tr><td>72-76</td><td>the JWT</td><td><code>iat</code> (issued at) is set 60 seconds in the past so a slightly fast server clock is not rejected. <code>exp</code> is 10 minutes ahead (GitHub's maximum). <code>iss</code> is the App ID. Line 75 turns the two characters <code>\n</code> back into real line breaks, because a <code>.pem</code> key pasted into one environment variable usually has its newlines escaped. Then it is signed with RS256.</td></tr>
+<tr><td>78-87</td><td>token exchange</td><td>POST the JWT to <code>/app/installations/{id}/access_tokens</code>. <code>raise_for_status()</code> turns an error answer into an exception. The JSON answer's <code>token</code> field is the installation token.</td></tr>
+<tr><td>90-100</td><td><code>fetch_diff</code></td><td>GET the pull request with <code>Accept: application/vnd.github.v3.diff</code>, which makes GitHub return the raw diff text. Functions defined below the endpoint are fine in Python, because they are only looked up when the endpoint runs.</td></tr>
+</table></div>
+<div class="callout warn"><strong>Video vs code: "everything is async" is not quite true.</strong> The presenter says he kept only
+asynchronous code because the whole system is async. But line 41 calls the graph's <em>synchronous</em> <code>invoke</code>, and the
+OpenAI client inside it is synchronous too. While the four LLM calls run (often 10-30 seconds), this process cannot answer anything
+else, not even <code>/health</code>. The fixed version uses <code>await build_graph().ainvoke(...)</code>. Also, the commented-out
+experiment he mentions is not in the repository: it was cleaned up later.</div>
+<div class="callout warn"><strong>Video vs code: the model and the JWT.</strong> He says "GPT 4.0 mini". The code uses
+<code>gpt-4o-mini</code>. He lists the JWT claims as "issued now, expires in 600 seconds, App ID". The code backdates <code>iat</code>
+by 60 seconds, so the token is valid for 660 seconds in total (the test checks <code>exp - iat == 660</code>), and it also restores
+the newlines in the key. He does not mention either detail.</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Langfuse with the course code: the four agent calls appear as four separate traces with no common parent; with an observed parent function they would appear as one trace with four generations">
+  <text class="title" x="380" y="22" text-anchor="middle">What Langfuse shows for one pull request</text>
+  <rect class="zone" x="20" y="40" width="350" height="195" rx="8"/>
+  <text class="label" x="34" y="60">Course code: 4 traces</text>
+  <rect class="box" x="40" y="72" width="310" height="32" rx="6"/>
+  <text class="small" x="195" y="92" text-anchor="middle">trace: OpenAI-generation (static)</text>
+  <rect class="box" x="40" y="112" width="310" height="32" rx="6"/>
+  <text class="small" x="195" y="132" text-anchor="middle">trace: OpenAI-generation (security)</text>
+  <rect class="box" x="40" y="152" width="310" height="32" rx="6"/>
+  <text class="small" x="195" y="172" text-anchor="middle">trace: OpenAI-generation (style)</text>
+  <rect class="box" x="40" y="192" width="310" height="32" rx="6"/>
+  <text class="small" x="195" y="212" text-anchor="middle">trace: OpenAI-generation (architecture)</text>
+  <rect class="zone" x="390" y="40" width="350" height="195" rx="8"/>
+  <text class="label" x="404" y="60">With a parent @observe: 1 trace</text>
+  <rect class="box-solid" x="410" y="72" width="310" height="32" rx="6"/>
+  <text class="on-solid" x="565" y="93" text-anchor="middle">trace: review PR #42</text>
+  <rect class="box-info" x="440" y="112" width="280" height="24" rx="6"/>
+  <text class="small" x="580" y="128" text-anchor="middle">generation: static_analysis</text>
+  <rect class="box-info" x="440" y="142" width="280" height="24" rx="6"/>
+  <text class="small" x="580" y="158" text-anchor="middle">generation: security</text>
+  <rect class="box-info" x="440" y="172" width="280" height="24" rx="6"/>
+  <text class="small" x="580" y="188" text-anchor="middle">generation: style</text>
+  <rect class="box-info" x="440" y="202" width="280" height="24" rx="6"/>
+  <text class="small" x="580" y="218" text-anchor="middle">generation: architecture</text>
+  <path class="line" d="M425,106 V214 H438"/>
+</svg>
+<figcaption>Langfuse's OpenAI wrapper starts a new trace for every call made outside an observed function. So one pull request
+shows up as four unrelated traces, not as one trace with four parts as the video suggests. Decorating a function that wraps the
+<code>invoke</code> call with <code>@observe()</code> groups them. This was read from the Langfuse SDK. It could not be checked in the
+Langfuse cloud, because no Langfuse keys were used.</figcaption>
+</figure>
+
+<h4>Dockerfile and deploy.txt</h4>
+<pre data-file="services/orchestrator/Dockerfile" data-lang="text" data-tag="as in the repo"><code>FROM python:3.11-slim
+WORKDIR /app
+COPY services/orchestrator/requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY services/orchestrator/ .
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8002"]</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>FROM python:3.11-slim</code></td><td>A small Debian <a class="term" href="glossary.html#base-image">base image</a> with Python 3.11.</td></tr>
+<tr><td>2</td><td><code>WORKDIR /app</code></td><td>All following paths are inside <code>/app</code>.</td></tr>
+<tr><td>3-4</td><td>copy and install requirements</td><td>The paths start with <code>services/orchestrator/</code> because the image is built from the repository root (the GitHub Actions workflow runs <code>docker build -f services/orchestrator/Dockerfile .</code>). Copying the requirements first lets Docker reuse the install layer when only code changes.</td></tr>
+<tr><td>5</td><td><code>COPY services/orchestrator/ .</code></td><td>The code: <code>main.py</code>, <code>graph.py</code>, <code>models.py</code>.</td></tr>
+<tr><td>6</td><td><code>CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8002"]</code></td><td>Start the app on port 8002, listening on all interfaces so the pod's port is reachable.</td></tr>
+</table></div>
+<pre data-file="services/orchestrator/deploy.txt" data-lang="text" data-tag="as in the repo"><code>6666 </code></pre>
+<p><code>deploy.txt</code> holds a meaningless number. Its only job is to give you a file to edit when you want the orchestrator's
+pipeline to run without changing code: the workflow triggers on any change under <code>services/orchestrator/</code>.</p>
+
+<h4>What you should see</h4>
+<p>Nothing runs yet in the video: the services are deployed on page 33. Locally, the tests on the Project Build page run the whole
+endpoint with fakes. A real run of the Claude agents on the README's small test diff (a function with
+<code>password = "admin123"</code> and <code>eval(a+b)</code>) printed:</p>
+<pre data-lang="text" data-tag="tests/real_claude_review_output.txt (shortened)"><code>15 findings from 4 agents (model claude-haiku-5-5)
+{"agent": "static_analysis", "file": "test_code.py", "line": 2, "severity": "error", "message": "Hardcoded credential 'admin123' in source code. ..."}
+{"agent": "security", "file": "test_code.py", "line": 3, "severity": "critical", "message": "Code injection: eval() executes arbitrary Python ..."}
+{"agent": "style", "file": "test_code.py", "line": 1, "severity": "warning", "message": "Missing spaces after the comma in the parameter list. ..."}
+{"agent": "architecture", "file": "test_code.py", "line": 3, "severity": "medium", "message": "No error handling for eval failures. ..."}
+...</code></pre>
+<p>Notice the severities: the prompts ask for info/warning/error, but the security and architecture agents also answered
+<code>high</code>, <code>critical</code>, <code>medium</code> and <code>low</code>. That matters for the learner, which only keeps
+<code>warning</code> and <code>error</code>.</p>
+
+<h4>Common mistakes</h4>
+<ul>
+<li><strong>A node name that does not match.</strong> <code>Send("security", ...)</code> needs a node added as <code>"security"</code>; a typo fails when the graph runs, not when it is built.</li>
+<li><strong>The private key on one line without <code>\n</code>.</strong> If the newlines are simply removed, PyJWT cannot read the key. Keep them as <code>\n</code> (line 75 restores them) or keep the real line breaks.</li>
+<li><strong>Wrong <code>Accept</code> header.</strong> Without <code>application/vnd.github.v3.diff</code> the agents receive the pull request's JSON description instead of the code changes.</li>
+<li><strong>The installation id of a different account.</strong> A token is only valid for the installation it was created for; a repository the App is not installed on gives 404.</li>
+</ul>
+
+<h3>Lecture 122 · Building the Reviewer Microservice</h3>
+<p>The reviewer has one job: turn the list of findings into something a developer sees on GitHub. That means one
+<strong>review</strong> on the pull request, with a Markdown summary in the Conversation tab and
+<a class="term" href="glossary.html#inline-review-comment">inline comments</a> next to the changed lines. It needs only one table,
+<code>pull_requests</code>, to mark the PR as reviewed. It uses no AI.</p>
+
+<h4>requirements.txt and models.py</h4>
+<pre data-file="services/reviewer/requirements.txt" data-lang="text" data-tag="as in the repo"><code>fastapi
+uvicorn
+httpx
+pydantic-settings
+sqlalchemy[asyncio]
+asyncpg
+PyJWT
+cryptography
+prometheus-fastapi-instrumentator</code></pre>
+<p>The same stack as the orchestrator minus LangGraph, Langfuse and OpenAI. PyJWT and cryptography are back because the reviewer
+also needs a GitHub installation token to post.</p>
+<pre data-file="services/reviewer/models.py" data-lang="py" data-tag="as in the repo"><code>import uuid
+from typing import Any
+from sqlalchemy import BigInteger, Column, Integer, Text
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.sql import func
+from sqlalchemy import TIMESTAMP
+from pydantic import BaseModel
+from pydantic_settings import BaseSettings
+
+Base = declarative_base()
+
+
+class PullRequest(Base):
+    __tablename__ = "pull_requests"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    repo_full_name = Column(Text, nullable=False)
+    pr_number = Column(Integer, nullable=False)
+    head_sha = Column(Text, nullable=False)
+    installation_id = Column(BigInteger, nullable=False)
+    status = Column(Text, nullable=False, default="pending")
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now())
+
+
+class ReviewRequest(BaseModel):
+    pr_id: uuid.UUID
+    repo_full_name: str
+    pr_number: int
+    installation_id: int
+    findings: list[dict[str, Any]]
+
+
+class Settings(BaseSettings):
+    database_url: str = "postgresql+asyncpg://user:password@postgres:5432/codereviewer"
+    github_app_id: str = ""
+    github_app_private_key: str = ""
+
+    class Config:
+        env_file = ".env"</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>14-23</td><td><code>class PullRequest(Base)</code></td><td>The same table as before. The reviewer only updates its <code>status</code>.</td></tr>
+<tr><td>26-31</td><td><code>class ReviewRequest(BaseModel)</code></td><td>The body the orchestrator sends: PR id, repository, PR number, installation id and <code>findings: list[dict[str, Any]]</code>. The presenter says a request without findings is invalid. Pydantic does require the <em>key</em>, but an empty list <code>[]</code> is accepted (the tests send one).</td></tr>
+<tr><td>34-40</td><td><code>class Settings(BaseSettings)</code></td><td>Only three values: the database URL (from Terraform's output later), and the GitHub App ID and private key (from the App, at deployment).</td></tr>
+</table></div>
+
+<h4>main.py</h4>
+<pre data-file="services/reviewer/main.py" data-lang="py" data-tag="as in the repo"><code>import time
+
+import httpx
+import jwt
+from fastapi import FastAPI
+from prometheus_fastapi_instrumentator import Instrumentator
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+
+from models import Settings, PullRequest, ReviewRequest
+
+settings = Settings()
+engine = create_async_engine(settings.database_url)
+AsyncSessionLocal = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+app = FastAPI()
+Instrumentator().instrument(app).expose(app)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+def _finding_summary_line(f: dict) -&gt; str:
+    severity = f.get("severity", "info").upper()
+    return f"**[{severity}]** `{f.get('file', 'unknown')}:{f.get('line', '?')}` ({f.get('agent', '')})\n{f.get('message', '')}\n"
+
+
+def _build_summary(findings: list) -&gt; str:
+    lines = ["## AI Code Review\n"] + [_finding_summary_line(f) for f in findings]
+    return "\n".join(lines)
+
+
+@app.post("/post-review")
+async def post_review(request: ReviewRequest):
+    token = get_installation_token(request.installation_id)
+
+    if not request.findings:
+        return {"status": "ok"}
+
+    inline_comments = []
+    for f in request.findings:
+        try:
+            line = int(f.get("line") or 0)
+        except (ValueError, TypeError):
+            line = 0
+        if f.get("file") and line &gt; 0:
+            inline_comments.append({
+                "path": f.get("file"),
+                "line": line,
+                "side": "RIGHT",
+                "body": f"**[{f.get('severity', 'info').upper()}]** ({f.get('agent', '')})\n{f.get('message', '')}",
+            })
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github.v3+json",
+    }
+    url = f"https://api.github.com/repos/{request.repo_full_name}/pulls/{request.pr_number}/reviews"
+    summary = _build_summary(request.findings)
+
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            url,
+            json={"event": "COMMENT", "body": summary, "comments": inline_comments},
+            headers=headers,
+            timeout=30,
+        )
+        if response.status_code == 422 and inline_comments:
+            response = await client.post(
+                url,
+                json={"event": "COMMENT", "body": summary},
+                headers=headers,
+                timeout=30,
+            )
+        response.raise_for_status()
+
+    async with AsyncSessionLocal() as session:
+        await session.execute(
+            update(PullRequest).where(PullRequest.id == request.pr_id).values(status="reviewed")
+        )
+        await session.commit()
+
+    return {"status": "ok"}
+
+
+def get_installation_token(installation_id: int) -&gt; str:
+    now = int(time.time())
+    payload = {"iat": now - 60, "exp": now + 600, "iss": settings.github_app_id}
+    private_key = settings.github_app_private_key.replace("\\n", "\n")
+    encoded_jwt = jwt.encode(payload, private_key, algorithm="RS256")
+
+    with httpx.Client() as client:
+        response = client.post(
+            f"https://api.github.com/app/installations/{installation_id}/access_tokens",
+            headers={
+                "Authorization": f"Bearer {encoded_jwt}",
+                "Accept": "application/vnd.github.v3+json",
+            },
+        )
+        response.raise_for_status()
+        return response.json()["token"]</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-18</td><td>imports and setup</td><td>As in the orchestrator, with SQLAlchemy's <code>update</code> instead of <code>select</code>. The presenter's way of putting it: the <em>engine</em> connects you to the database, and a <em>session</em> is a conversation with it.</td></tr>
+<tr><td>26-28</td><td><code>_finding_summary_line(f)</code></td><td>One finding as Markdown: <code>**[ERROR]** `app.py:12` (security)</code>, then the message on the next line. <code>.get(..., default)</code> keeps it working when the LLM left out a field.</td></tr>
+<tr><td>31-33</td><td><code>_build_summary(findings)</code></td><td>A <code>## AI Code Review</code> heading, then one block per finding. The test checks the exact text.</td></tr>
+<tr><td>36-38</td><td><code>POST /post-review</code>, token</td><td>Gets an installation token first, before anything else.</td></tr>
+<tr><td>40-41</td><td><code>if not request.findings</code></td><td>No findings, nothing to post: answer <code>{"status": "ok"}</code>. The PR's status stays <code>pending</code>.</td></tr>
+<tr><td>43-55</td><td>inline comments</td><td>For each finding, <code>int(f.get("line") or 0)</code> turns <code>"2"</code> or <code>2</code> into a number and anything else (<code>None</code>, <code>"n/a"</code>) into 0. A comment is added only when there is a file name and a line above 0. <code>side: "RIGHT"</code> means "the new version of the file", the right-hand column of GitHub's diff view.</td></tr>
+<tr><td>57-62</td><td>headers, URL, summary</td><td>The token as a Bearer header, the reviews endpoint of this pull request, and the summary text.</td></tr>
+<tr><td>64-70</td><td>first POST</td><td>One review with <code>event: "COMMENT"</code> (neither approve nor request changes), the summary as <code>body</code>, and all inline comments.</td></tr>
+<tr><td>71-77</td><td>422 fallback</td><td>If GitHub answers 422 (Unprocessable Entity) and there were inline comments, post again with <strong>only the summary</strong>. GitHub rejects the whole review when a single comment points at a line that is not part of the diff, which happens easily because LLMs guess line numbers.</td></tr>
+<tr><td>78</td><td><code>response.raise_for_status()</code></td><td>Any other error (or a failing retry) raises, and FastAPI answers 500.</td></tr>
+<tr><td>80-84</td><td>status update</td><td>Set the PR's row to <code>status = "reviewed"</code>.</td></tr>
+<tr><td>89-104</td><td><code>get_installation_token</code></td><td>The same logic as in the orchestrator, but written synchronously with <code>httpx.Client</code>.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 380" role="img" aria-label="Flowchart of post_review: get token, then if findings are empty return ok; otherwise build inline comments, post review; on 422 with comments post again summary only; raise on other errors; set status reviewed">
+  <text class="title" x="380" y="22" text-anchor="middle">post_review, step by step</text>
+  <rect class="box-warn" x="280" y="38" width="200" height="40" rx="8"/>
+  <text x="380" y="63" text-anchor="middle">get token (sync call)</text>
+  <path class="arrow" d="M380,80 V100"/>
+  <polygon class="box" points="380,102 470,132 380,162 290,132"/>
+  <text x="380" y="137" text-anchor="middle">findings empty?</text>
+  <path class="arrow" d="M292,132 H172"/>
+  <text class="small" x="232" y="124" text-anchor="middle">yes</text>
+  <rect class="box" x="20" y="112" width="150" height="40" rx="8"/>
+  <text x="95" y="130" text-anchor="middle">return ok</text>
+  <text class="small" x="95" y="145" text-anchor="middle">status stays pending</text>
+  <path class="arrow" d="M380,164 V186"/>
+  <text class="small" x="390" y="180">no</text>
+  <rect class="box-info" x="260" y="188" width="240" height="40" rx="8"/>
+  <text x="380" y="213" text-anchor="middle">build inline comments</text>
+  <path class="arrow" d="M380,230 V250"/>
+  <rect class="box-solid" x="240" y="252" width="280" height="36" rx="8"/>
+  <text class="on-solid" x="380" y="275" text-anchor="middle">POST review: summary + comments</text>
+  <path class="arrow-bad" d="M522,270 H578"/>
+  <text class="small bad" x="550" y="262" text-anchor="middle">422</text>
+  <rect class="box-warn" x="580" y="244" width="160" height="52" rx="8"/>
+  <text x="660" y="266" text-anchor="middle">POST again,</text>
+  <text x="660" y="284" text-anchor="middle">summary only</text>
+  <path class="arrow" d="M380,290 V312"/>
+  <path class="arrow" d="M660,298 V330 H522"/>
+  <rect class="box-ok" x="240" y="314" width="280" height="36" rx="8"/>
+  <text x="380" y="337" text-anchor="middle">raise_for_status, set "reviewed"</text>
+  <text class="small" x="380" y="370" text-anchor="middle">any non-2xx answer left at this point becomes HTTP 500</text>
+</svg>
+<figcaption>The retry gives up the inline comments to save the summary. It is a fallback, not a second try at the comments. All
+three branches (comments posted, 422 then summary only, empty findings) are covered by <code>tests/test_reviewer.py</code>.</figcaption>
+</figure>
+
+<div class="callout warn"><strong>Video vs code: the 422 retry works the other way round.</strong> The presenter says he sometimes
+saw the summary without the inline comments, so he added a second pass to make sure the inline comments get posted. The code does
+the opposite. When GitHub refuses the review (HTTP 422), it posts again with <em>only</em> the summary and deliberately drops the
+inline comments. The test <code>test_422_falls_back_to_summary_only</code> confirms this: the second request has no
+<code>comments</code> key. So "summary but no inline comments" is exactly what this fallback produces when an LLM picked a line
+number outside the diff.</div>
+<div class="callout warn"><strong>Video vs code: the empty check does not save the GitHub call.</strong> He presents the
+"no findings" check as a way to avoid unnecessary calls. But <code>get_installation_token</code> runs on line 38, before the check on
+line 40. So a token is requested from GitHub even when nothing will be posted (the test
+<code>test_no_findings_still_asks_for_a_token</code> shows it). He also calls the token function "the same as in the orchestrator".
+The logic is the same, but this one is synchronous (<code>httpx.Client</code>) inside an <code>async def</code>, so it blocks the
+event loop while GitHub answers. Moving the token call below the check, and making it <code>async</code> as in the orchestrator, fixes
+both.</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Illustration of a GitHub pull request file view: a diff with an added line 2 containing a password and an AI review comment attached under it on the right side">
+  <text class="title" x="380" y="22" text-anchor="middle">Where an inline comment lands (illustration, simplified)</text>
+  <rect class="ui-window" x="40" y="36" width="680" height="220" rx="8"/>
+  <rect class="ui-chrome" x="40" y="36" width="680" height="30" rx="8"/>
+  <text class="mono" x="56" y="56">test_code.py</text>
+  <text class="small" x="700" y="56" text-anchor="end">Files changed</text>
+  <text class="mono" x="60" y="90">1</text>
+  <text class="mono" x="100" y="90">+ def calculate(a,b):</text>
+  <rect class="box-ok" x="90" y="98" width="610" height="22" rx="3"/>
+  <text class="mono" x="60" y="114">2</text>
+  <text class="mono" x="100" y="114">+     password = "admin123"</text>
+  <rect class="ui-bubble-ai" x="110" y="128" width="560" height="62" rx="8"/>
+  <text class="label" x="126" y="148">AI review bot  (commented)</text>
+  <text x="126" y="168">**[HIGH]** (security)</text>
+  <text class="small" x="126" y="183">Hardcoded credential: password stored in source code ...</text>
+  <text class="mono" x="60" y="214">3</text>
+  <text class="mono" x="100" y="214">+     result = eval(a+b)</text>
+  <text class="small accent" x="700" y="240" text-anchor="end">path + line + side RIGHT = this spot</text>
+</svg>
+<figcaption>GitHub attaches a review comment to a <code>path</code>, a <code>line</code> number in the new file
+(<code>side: "RIGHT"</code>), and the diff around it. If the line is not part of the diff, the whole review is refused with 422,
+not only that comment.</figcaption>
+</figure>
+
+<h4>Dockerfile</h4>
+<p>The reviewer's Dockerfile is the orchestrator's with two words changed: the folder <code>services/reviewer/</code> and the port
+<code>8003</code>. Its <code>deploy.txt</code> is again a one-line dummy file.</p>
+<pre data-file="services/reviewer/Dockerfile" data-lang="text" data-tag="as in the repo"><code>FROM python:3.11-slim
+WORKDIR /app
+COPY services/reviewer/requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY services/reviewer/ .
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8003"]</code></pre>
+
+<h4>What you should see</h4>
+<p>On GitHub (page 33), a review by your App with a "## AI Code Review" summary in the Conversation tab and comments on the changed
+lines in "Files changed". In the database, the PR row's status changes from <code>pending</code> to <code>reviewed</code>. With the
+course's duplication bug, every summary line and inline comment appears twice.</p>
+
+<h4>Common mistakes</h4>
+<ul>
+<li><strong>The App lacks "Pull requests: Read and write".</strong> GitHub answers 403 and the reviewer returns 500.</li>
+<li><strong>Expecting a "Request changes" review.</strong> <code>event: "COMMENT"</code> never blocks a merge. Change it to <code>"REQUEST_CHANGES"</code> if you want reviews that block merging until someone resolves them.</li>
+<li><strong>Line numbers as words.</strong> If a model answers <code>"line": "around 10"</code>, <code>int()</code> fails, the line becomes 0 and that finding appears only in the summary. That is by design.</li>
+</ul>
+<p>His optional idea, not implemented: send the summary lines to an LLM to write a friendlier text. And since
+<code>get_installation_token</code> is now copied in two services, a shared module would avoid keeping them in sync by hand.</p>
+
+<h3>Lecture 123 · Building the Learner Microservice</h3>
+<p>The learner is the system's memory. When a pull request is merged, the webhook service queues a <code>trigger_learning</code> task.
+The learner then reads that PR's findings and counts each warning or error message as a <strong>pattern</strong> of the repository.
+The orchestrator's style agent later gets the ten most frequent patterns in its prompt. (The subtitles write Celery as "salary"
+throughout.)</p>
+
+<h4>requirements.txt and models.py</h4>
+<pre data-file="services/learner/requirements.txt" data-lang="text" data-tag="as in the repo"><code>fastapi
+uvicorn
+httpx
+pydantic-settings
+sqlalchemy[asyncio]
+asyncpg
+celery
+redis
+prometheus-fastapi-instrumentator</code></pre>
+<p>New here: <code>celery</code> for background jobs and <code>redis</code> for the client library Celery uses to reach the
+<a class="term" href="glossary.html#message-broker">broker</a>. <code>httpx</code> is listed but the learner never uses it.</p>
+<pre data-file="services/learner/models.py" data-lang="py" data-tag="as in the repo"><code>import uuid
+from sqlalchemy import Column, Integer, Text, ForeignKey
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.sql import func
+from sqlalchemy import TIMESTAMP
+from pydantic import BaseModel
+from pydantic_settings import BaseSettings
+
+Base = declarative_base()
+
+
+class Finding(Base):
+    __tablename__ = "findings"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    pr_id = Column(UUID(as_uuid=True), ForeignKey("pull_requests.id"), nullable=True)
+    file = Column(Text, nullable=True)
+    line = Column(Integer, nullable=True)
+    severity = Column(Text, nullable=True)
+    message = Column(Text, nullable=True)
+    agent = Column(Text, nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now())
+
+
+class Pattern(Base):
+    __tablename__ = "patterns"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    repo_full_name = Column(Text, nullable=False)
+    pattern_text = Column(Text, nullable=False)
+    frequency = Column(Integer, default=1)
+    updated_at = Column(TIMESTAMP(timezone=True), server_default=func.now())
+
+
+class LearnRequest(BaseModel):
+    repo_full_name: str
+    pr_id: uuid.UUID
+
+
+class Settings(BaseSettings):
+    database_url: str = "postgresql+asyncpg://user:password@postgres:5432/codereviewer"
+    redis_url: str = "redis://redis:6379/0"
+
+    class Config:
+        env_file = ".env"</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>13-23</td><td><code>class Finding(Base)</code></td><td>Read: the findings the orchestrator saved.</td></tr>
+<tr><td>26-33</td><td><code>class Pattern(Base)</code></td><td>Written: one row per (repository, message) with a <code>frequency</code> counter.</td></tr>
+<tr><td>36-38</td><td><code>class LearnRequest(BaseModel)</code></td><td>The body: repository name and PR id. A missing or malformed field gets HTTP 422 (tested).</td></tr>
+<tr><td>41-46</td><td><code>class Settings</code></td><td>Database and Redis URLs. In Kubernetes all values arrive as environment variables.</td></tr>
+</table></div>
+
+<h4>main.py: the upsert</h4>
+<pre data-file="services/learner/main.py" data-lang="py" data-tag="as in the repo"><code>from fastapi import FastAPI
+from prometheus_fastapi_instrumentator import Instrumentator
+from sqlalchemy import select, update
+
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+
+from models import Settings, Finding, Pattern, LearnRequest
+
+settings = Settings()
+engine = create_async_engine(settings.database_url)
+AsyncSessionLocal = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+app = FastAPI()
+Instrumentator().instrument(app).expose(app)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.post("/learn")
+async def learn(request: LearnRequest):
+    async with AsyncSessionLocal() as session:
+        result = await session.execute(
+            select(Finding)
+            .where(
+                Finding.pr_id == request.pr_id,
+                Finding.severity.in_(["warning", "error"]),
+            )
+        )
+        findings = result.scalars().all()
+
+        for finding in findings:
+            stmt = (
+                insert(Pattern)
+                .values(
+                    repo_full_name=request.repo_full_name,
+                    pattern_text=finding.message,
+                    frequency=1,
+                )
+                .on_conflict_do_update(
+                    index_elements=["repo_full_name", "pattern_text"],
+                    set_={"frequency": Pattern.frequency + 1},
+                )
+            )
+            await session.execute(stmt)
+
+        await session.commit()
+
+    return {"status": "ok"}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3</td><td><code>from sqlalchemy import select, update</code></td><td><code>update</code> is imported but never used: the learner never changes the PR's status.</td></tr>
+<tr><td>5</td><td><code>from sqlalchemy.dialects.postgresql import insert</code></td><td>PostgreSQL's own <code>insert</code>, which has <code>on_conflict_do_update</code>. The generic SQLAlchemy <code>insert</code> does not.</td></tr>
+<tr><td>24-34</td><td>select findings</td><td>All findings of this PR whose severity is exactly <code>"warning"</code> or <code>"error"</code>. <code>info</code> is ignored, and so is anything else a model invents (<code>high</code>, <code>critical</code>…).</td></tr>
+<tr><td>36-49</td><td>the <a class="term" href="glossary.html#upsert">upsert</a></td><td>For each finding: try to insert (repository, message, frequency 1). If a row with the same repository and message already exists, <code>on_conflict_do_update</code> raises its <code>frequency</code> by 1 instead. In SQL this is <code>INSERT … ON CONFLICT (repo_full_name, pattern_text) DO UPDATE SET frequency = patterns.frequency + 1</code>.</td></tr>
+<tr><td>51-53</td><td>commit, return</td><td>All upserts in one transaction, then <code>{"status": "ok"}</code>.</td></tr>
+</table></div>
+<p><code>on_conflict_do_update</code> only works because the migration created a
+<a class="term" href="glossary.html#unique-constraint">unique constraint</a> on exactly those two columns
+(<code>UniqueConstraint("repo_full_name", "pattern_text")</code> in <code>0001_initial.py</code>). Without it PostgreSQL refuses the
+statement. The presenter does not point this out, but the constraint is there.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 290" role="img" aria-label="Two tables: before learning, the patterns table has one row for repo A with frequency 1; after a merged PR with the same message in repo A, frequency is 2; the same message in repo B creates its own row with frequency 1">
+  <text class="title" x="380" y="22" text-anchor="middle">The patterns table before and after two merged PRs</text>
+  <rect class="zone" x="20" y="40" width="340" height="230" rx="8"/>
+  <text class="label" x="34" y="60">Before</text>
+  <rect class="box2" x="34" y="72" width="312" height="28"/>
+  <text class="small" x="44" y="90">repo_full_name</text>
+  <text class="small" x="170" y="90">pattern_text</text>
+  <text class="small" x="336" y="90" text-anchor="end">frequency</text>
+  <rect class="box" x="34" y="100" width="312" height="28"/>
+  <text class="small" x="44" y="118">alice/shop</text>
+  <text class="small" x="170" y="118">Hardcoded secret</text>
+  <text class="small" x="336" y="118" text-anchor="end">1</text>
+  <text class="small" x="44" y="160">Merged PR in alice/shop: "Hardcoded secret"</text>
+  <text class="small" x="44" y="178">Merged PR in bob/api: "Hardcoded secret"</text>
+  <path class="arrow-accent" d="M362,150 H398"/>
+  <rect class="zone" x="400" y="40" width="340" height="230" rx="8"/>
+  <text class="label" x="414" y="60">After</text>
+  <rect class="box2" x="414" y="72" width="312" height="28"/>
+  <text class="small" x="424" y="90">repo_full_name</text>
+  <text class="small" x="550" y="90">pattern_text</text>
+  <text class="small" x="716" y="90" text-anchor="end">frequency</text>
+  <rect class="box-ok" x="414" y="100" width="312" height="28"/>
+  <text class="small" x="424" y="118">alice/shop</text>
+  <text class="small" x="550" y="118">Hardcoded secret</text>
+  <text class="small ok" x="716" y="118" text-anchor="end">2</text>
+  <rect class="box-info" x="414" y="128" width="312" height="28"/>
+  <text class="small" x="424" y="146">bob/api</text>
+  <text class="small" x="550" y="146">Hardcoded secret</text>
+  <text class="small" x="716" y="146" text-anchor="end">1</text>
+  <text class="small" x="424" y="190">same repo + same text: counter + 1</text>
+  <text class="small" x="424" y="208">other repo: a separate row</text>
+  <text class="small" x="424" y="226">text differs by one word: a new row</text>
+</svg>
+<figcaption>Patterns are counted per repository and matched on the exact message text. Both behaviours are proven in
+<code>tests/test_learner.py</code> (<code>test_learn_upserts_patterns</code>, <code>test_patterns_are_per_repo</code>). Since LLMs rarely
+word a message the same way twice, real counters grow slowly.</figcaption>
+</figure>
+
+<div class="callout warn"><strong>Video vs code: learning is per repository, not across repositories.</strong> The presenter's
+example: after reviewing ten repositories, the eleventh benefits from what was learned. It does not. Patterns are stored with their
+<code>repo_full_name</code>, and the orchestrator selects only the current repository's patterns
+(<code>.where(Pattern.repo_full_name == ...)</code>). Each repository starts from nothing. If you want shared learning, drop the
+repository filter in the orchestrator's query (and accept that one team's habits then show up in another team's reviews).</div>
+
+<h4>worker.py</h4>
+<pre data-file="services/learner/worker.py" data-lang="py" data-tag="as in the repo"><code>import os
+from celery import Celery
+
+redis_url = os.environ.get("REDIS_URL", "redis://redis:6379/0")
+app = Celery("learner", broker=redis_url, backend=redis_url)
+app.conf.task_routes = {
+    "trigger_learning": {"queue": "learning"},
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>4</td><td><code>redis_url = os.environ.get(...)</code></td><td>The Redis address, with a default for Docker Compose-style host names.</td></tr>
+<tr><td>5</td><td><code>Celery("learner", broker=..., backend=...)</code></td><td>A Celery app. The <em>broker</em> is where task messages wait; the <em>backend</em> is where results are stored. Both are Redis here.</td></tr>
+<tr><td>6-8</td><td><code>task_routes</code></td><td>Send the task named <code>trigger_learning</code> to the queue <code>learning</code>. Without a route, tasks go to the default queue <code>celery</code>.</td></tr>
+</table></div>
+<p>That is the whole file. The presenter compares it with the webhook service's worker, which routes <code>analyze_pr</code> to the
+<code>webhook</code> queue and <code>trigger_learning</code> to <code>learning</code>, and <em>defines</em> both tasks:</p>
+<pre data-file="services/webhook/worker.py (for comparison)" data-lang="py" data-tag="as in the repo"><code>import httpx
+from celery import Celery
+import os
+
+redis_url = os.environ.get("REDIS_URL", "redis://redis:6379/0")
+app = Celery("webhook", broker=redis_url, backend=redis_url)
+app.conf.task_routes = {
+    "analyze_pr": {"queue": "webhook"},
+    "trigger_learning": {"queue": "learning"},
+}
+
+
+@app.task(name="analyze_pr")
+def analyze_pr(pr_id: str, pr_number: int, repo_full_name: str, head_sha: str, installation_id: int):
+    with httpx.Client() as client:
+        client.post(
+            "http://orchestrator:8002/analyze",
+            json={
+                "pr_id": pr_id,
+                "pr_number": pr_number,
+                "repo_full_name": repo_full_name,
+                "head_sha": head_sha,
+                "installation_id": installation_id,
+            },
+            timeout=120,
+        )
+
+
+@app.task(name="trigger_learning")
+def trigger_learning(repo_full_name: str, pr_id: str):
+    with httpx.Client() as client:
+        client.post(
+            "http://learner:8004/learn",
+            json={"repo_full_name": repo_full_name, "pr_id": pr_id},
+            timeout=60,
+        )</code></pre>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Celery queues: the webhook service sends trigger_learning to the learning queue in Redis; the learner-worker listening on learning has no task registered with that name and logs an unregistered task error; the webhook-worker, which defines the task, only listens on the webhook queue">
+  <text class="title" x="380" y="22" text-anchor="middle">Bug: the message reaches a worker that does not know the task</text>
+  <rect class="box-solid" x="20" y="120" width="150" height="50" rx="8"/>
+  <text class="on-solid" x="95" y="142" text-anchor="middle">webhook service</text>
+  <text class="on-solid" x="95" y="160" text-anchor="middle">PR merged</text>
+  <rect class="zone" x="220" y="50" width="200" height="200" rx="8"/>
+  <text class="label" x="320" y="70" text-anchor="middle">Redis (broker)</text>
+  <rect class="box" x="240" y="85" width="160" height="40" rx="6"/>
+  <text x="320" y="110" text-anchor="middle">queue: webhook</text>
+  <rect class="box-warn" x="240" y="175" width="160" height="40" rx="6"/>
+  <text x="320" y="200" text-anchor="middle">queue: learning</text>
+  <path class="arrow-accent" d="M172,150 L238,192"/>
+  <text class="small accent" x="150" y="200">trigger_learning</text>
+  <rect class="box-info" x="480" y="70" width="260" height="70" rx="8"/>
+  <text x="610" y="92" text-anchor="middle">webhook-worker  (-Q webhook)</text>
+  <text class="small" x="610" y="110" text-anchor="middle">knows: analyze_pr, trigger_learning</text>
+  <text class="small" x="610" y="126" text-anchor="middle">never reads the learning queue</text>
+  <path class="arrow" d="M402,105 H478"/>
+  <rect class="box-bad" x="480" y="160" width="260" height="70" rx="8"/>
+  <text x="610" y="182" text-anchor="middle">learner-worker  (-Q learning)</text>
+  <text class="small" x="610" y="200" text-anchor="middle">knows: no tasks at all</text>
+  <text class="small bad" x="610" y="216" text-anchor="middle">"Received unregistered task"</text>
+  <path class="arrow-bad" d="M402,195 H478"/>
+  <text class="small" x="610" y="262" text-anchor="middle">so POST /learn is never called</text>
+</svg>
+<figcaption>Reproduced with a real Redis and a real Celery worker (<code>tests/celery_learning_demo.py</code>). The course's learner
+worker logs <code>Received unregistered task of type 'trigger_learning'</code> followed by <code>KeyError: 'trigger_learning'</code>, and
+the message is thrown away. With the fixed <code>worker.py</code> the worker lists the task, receives it and calls
+<code>/learn</code>. Locally that call then fails with a DNS error, because there is no host called <code>learner</code> outside the
+cluster, which is expected.</figcaption>
+</figure>
+
+<div class="callout warn"><strong>Not in the video: the learner worker runs no task.</strong> The Kubernetes Deployment
+<code>learner-worker</code> (next page) starts <code>celery -A worker worker -Q learning</code> on the learner image. That worker
+consumes the <code>trigger_learning</code> messages, but its <code>worker.py</code> only configures a route and defines no
+<code>@app.task</code>. The worker that does define the task (<code>webhook-worker</code>) only listens to the <code>webhook</code>
+queue. So, as shipped, merged pull requests never reach <code>/learn</code> and the patterns table stays empty.</div>
+<div class="callout"><strong>Good to know: the fix (optional).</strong> Give the learner's worker the task itself. It is the same
+task the webhook worker defines, with <code>raise_for_status()</code> added so a failure shows up in the logs:
+<pre data-file="fixes/services/learner/worker.py" data-lang="py" data-tag="bug fix, verified with a real Celery worker"><code>import os
+
+import httpx
+from celery import Celery
+
+redis_url = os.environ.get("REDIS_URL", "redis://redis:6379/0")
+app = Celery("learner", broker=redis_url, backend=redis_url)
+app.conf.task_routes = {
+    "trigger_learning": {"queue": "learning"},
+}
+
+
+@app.task(name="trigger_learning")
+def trigger_learning(repo_full_name: str, pr_id: str):
+    with httpx.Client() as client:
+        response = client.post(
+            "http://learner:8004/learn",
+            json={"repo_full_name": repo_full_name, "pr_id": pr_id},
+            timeout=60,
+        )
+        response.raise_for_status()</code></pre>
+Lines 13-21 are new. The name in <code>@app.task(name="trigger_learning")</code> must match the name the webhook service sends.
+A second, unrelated bug sits on the sending side: when a pull request has had two or more pushes, the webhook service's lookup finds
+several rows and crashes with <code>MultipleResultsFound</code> before queuing anything. The fix adds <code>.order_by(PullRequest.created_at.desc()).limit(1)</code> to that lookup so it takes the newest row.</div>
+
+<h4>Dockerfile</h4>
+<pre data-file="services/learner/Dockerfile" data-lang="text" data-tag="as in the repo"><code>FROM python:3.11-slim
+WORKDIR /app
+COPY services/learner/requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY services/learner/ .
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8004"]</code></pre>
+<p>Port 8004. The same image also runs the learner worker in Kubernetes, with a different start command.</p>
+
+<h4>What you should see</h4>
+<p>With the course code: nothing in the <code>patterns</code> table after a merge, and the unregistered-task error in the
+learner-worker's logs (<code>kubectl logs deploy/learner-worker</code>). With the fix: one row per distinct warning/error message,
+and the next pull request's style prompt lists them. The presenter ends by saying the five services are done and that you are
+"about 40%" through the project.</p>
+
+<h4>Common mistakes</h4>
+<ul>
+<li><strong>Removing the unique constraint from the migration.</strong> <code>ON CONFLICT (repo_full_name, pattern_text)</code> then fails with "there is no unique or exclusion constraint matching the ON CONFLICT specification".</li>
+<li><strong>Expecting <code>critical</code> or <code>high</code> findings to be learned.</strong> Only the exact strings <code>warning</code> and <code>error</code> are.</li>
+<li><strong>Different task names on both sides.</strong> Celery matches tasks by name only; <code>trigger_learning</code> vs <code>trigger-learning</code> is the unregistered-task error again.</li>
+</ul>
+
+<h3>Lecture 124 · Prometheus Configuration and Grafana Dashboards</h3>
+<p>A short lecture with two files in a new <code>monitoring/</code> folder. Nothing is installed yet: Prometheus and Grafana are
+installed into the cluster with Helm on page 33. Here the presenter explains what the files contain.</p>
+
+<h4>monitoring/prometheus.yml</h4>
+<pre data-file="monitoring/prometheus.yml" data-lang="yaml" data-tag="as in the repo"><code>global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: gateway
+    static_configs:
+      - targets:
+          - gateway:8000
+    metrics_path: /metrics
+
+  - job_name: webhook
+    static_configs:
+      - targets:
+          - webhook:8001
+    metrics_path: /metrics
+
+  - job_name: orchestrator
+    static_configs:
+      - targets:
+          - orchestrator:8002
+    metrics_path: /metrics
+
+  - job_name: reviewer
+    static_configs:
+      - targets:
+          - reviewer:8003
+    metrics_path: /metrics
+
+  - job_name: learner
+    static_configs:
+      - targets:
+          - learner:8004
+    metrics_path: /metrics</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-2</td><td><code>scrape_interval: 15s</code></td><td>Download every target's metrics every 15 seconds. That is close to live, and cheap for five small services.</td></tr>
+<tr><td>4</td><td><code>scrape_configs:</code></td><td>The list of <em>jobs</em>. A job is a named group of targets to scrape.</td></tr>
+<tr><td>5-9</td><td><code>job_name: gateway</code> … <code>gateway:8000</code>, <code>metrics_path: /metrics</code></td><td>Scrape <code>http://gateway:8000/metrics</code>. <code>gateway</code> is the Kubernetes Service name and 8000 the port in the gateway's Dockerfile. Prometheus adds the label <code>job="gateway"</code> to every number it stores from here.</td></tr>
+<tr><td>11-33</td><td>webhook, orchestrator, reviewer, learner</td><td>The same for ports 8001-8004. The presenter opens each Dockerfile to show the matching port.</td></tr>
+</table></div>
+<p>The <code>/metrics</code> pages exist because every <code>main.py</code> runs
+<code>Instrumentator().instrument(app).expose(app)</code> right after creating the app (the video says "Flask app" once and
+corrects itself: it is FastAPI). Calling <code>/metrics</code> on a service returns lines like these (the metric and label names were checked against the installed instrumentator; the numbers are examples):</p>
+<pre data-lang="text" data-tag="illustrative: GET /metrics (excerpt)"><code>http_requests_total{handler="/health",method="GET",status="2xx"} 3.0
+http_request_duration_seconds_bucket{handler="/health",le="0.1",method="GET"} 3.0
+http_request_duration_seconds_count{handler="/health",method="GET"} 3.0</code></pre>
+<p>Note the <code>status</code> label: the instrumentator groups status codes as <code>2xx</code>, <code>4xx</code>,
+<code>5xx</code> by default. That is why the dashboard's error query matches <code>status=~"5.."</code>, which matches both
+<code>5xx</code> and a code like <code>500</code>.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Prometheus pulls metrics from five services every 15 seconds; static jobs add a job label, while the Helm chart's kubernetes-pods discovery reads pod annotations and copies pod labels such as app=gateway; Grafana queries Prometheus">
+  <text class="title" x="380" y="22" text-anchor="middle">Pull, not push: who adds which label</text>
+  <rect class="box" x="20" y="45" width="164" height="36" rx="6"/>
+  <text x="102" y="68" text-anchor="middle">gateway :8000</text>
+  <rect class="box" x="20" y="89" width="164" height="36" rx="6"/>
+  <text x="102" y="112" text-anchor="middle">webhook :8001</text>
+  <rect class="box" x="20" y="133" width="164" height="36" rx="6"/>
+  <text x="102" y="156" text-anchor="middle">orchestrator :8002</text>
+  <rect class="box" x="20" y="177" width="164" height="36" rx="6"/>
+  <text x="102" y="200" text-anchor="middle">reviewer :8003</text>
+  <rect class="box" x="20" y="221" width="164" height="36" rx="6"/>
+  <text x="102" y="244" text-anchor="middle">learner :8004</text>
+  <rect class="box-solid" x="300" y="110" width="170" height="70" rx="8"/>
+  <text class="on-solid" x="385" y="138" text-anchor="middle">Prometheus</text>
+  <text class="on-solid" x="385" y="158" text-anchor="middle">every 15 s</text>
+  <path class="arrow-accent" d="M298,130 L186,63"/>
+  <path class="arrow-accent" d="M298,138 L186,107"/>
+  <path class="arrow-accent" d="M298,146 H186"/>
+  <path class="arrow-accent" d="M298,154 L186,195"/>
+  <path class="arrow-accent" d="M298,162 L186,239"/>
+  <text class="small accent" x="235" y="285" text-anchor="middle">GET /metrics</text>
+  <rect class="box2" x="540" y="45" width="200" height="66" rx="8"/>
+  <text x="640" y="66" text-anchor="middle">static job (this file)</text>
+  <text class="mono" x="640" y="86" text-anchor="middle">job="gateway"</text>
+  <text class="small bad" x="640" y="103" text-anchor="middle">no app label</text>
+  <rect class="box-ok" x="540" y="125" width="200" height="66" rx="8"/>
+  <text x="640" y="146" text-anchor="middle">Helm pod discovery</text>
+  <text class="mono" x="640" y="166" text-anchor="middle">app="gateway"</text>
+  <text class="small" x="640" y="183" text-anchor="middle">from the pod's labels</text>
+  <path class="line dashed" d="M472,135 L538,80"/>
+  <path class="line dashed" d="M472,150 L538,158"/>
+  <rect class="box-info" x="540" y="215" width="200" height="50" rx="8"/>
+  <text x="640" y="237" text-anchor="middle">Grafana dashboard</text>
+  <text class="small" x="640" y="254" text-anchor="middle">queries filter on app=</text>
+  <path class="arrow" d="M538,240 L472,170"/>
+</svg>
+<figcaption>The dashboard's queries filter on <code>app="gateway"</code> and so on. A static job like the ones in this file only
+produces <code>job="gateway"</code>. The <code>app</code> label appears only when Prometheus discovers the pods itself and copies their
+Kubernetes labels. The Helm chart used on page 33 does that by default for pods with <code>prometheus.io/scrape: "true"</code>
+annotations, which every Deployment has.</figcaption>
+</figure>
+
+<div class="callout warn"><strong>Not in the video: the dashboard does not match this file.</strong> Loaded on its own, this
+<code>prometheus.yml</code> would leave every per-service panel empty, because no series carries an <code>app</code> label. The
+"Running Pods" tile counts <code>up{job="kubernetes-pods"}</code>, a job this file does not define either. The dashboard works only
+because the Helm chart's built-in <code>kubernetes-pods</code> discovery job copies pod labels such as <code>app: gateway</code> onto
+the metrics. In fact the chart never reads this file: the <code>prometheus-config</code> ConfigMap created from it on page 33 is
+unused. <code>promtool check config</code> accepts the file, since it is valid, just not what the dashboard needs.</div>
+
+<h4>monitoring/grafana-dashboard.json</h4>
+<p>The presenter lists three ways to get a dashboard: build each panel by hand, import a community dashboard by its ID, or import a
+JSON file. He uses the third. He says he generated the file with an AI coding tool and does not go through it line by line. Here is
+the complete file, then a map of what it contains.</p>
+<pre data-file="monitoring/grafana-dashboard.json" data-lang="json" data-tag="as in the repo, 542 lines"><code>{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "Select your Prometheus datasource",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "__requires": [
+    {
+      "type": "grafana",
+      "id": "grafana",
+      "name": "Grafana",
+      "version": "9.0.0"
+    },
+    {
+      "type": "datasource",
+      "id": "prometheus",
+      "name": "Prometheus",
+      "version": "1.0.0"
+    },
+    {
+      "type": "panel",
+      "id": "timeseries",
+      "name": "Time series",
+      "version": ""
+    },
+    {
+      "type": "panel",
+      "id": "stat",
+      "name": "Stat",
+      "version": ""
+    }
+  ],
+  "id": null,
+  "uid": "ai-code-reviewer",
+  "title": "AI Code Reviewer",
+  "tags": ["ai-code-reviewer"],
+  "timezone": "browser",
+  "schemaVersion": 38,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "pluginId": "prometheus",
+        "label": "Datasource",
+        "hide": 0,
+        "query": "prometheus",
+        "current": {},
+        "options": [],
+        "refresh": 1
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Gateway",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
+    },
+    {
+      "id": 2,
+      "title": "Gateway — Request Rate (req/s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "mode": "palette-classic" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(rate(http_requests_total{app=\"gateway\"}[5m])) by (method, handler, status)",
+          "legendFormat": "{{method}} {{handler}} {{status}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Gateway — p99 Latency (s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": { "mode": "palette-classic" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{app=\"gateway\"}[5m])) by (le))",
+          "legendFormat": "p99"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket{app=\"gateway\"}[5m])) by (le))",
+          "legendFormat": "p50"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Gateway — Error Rate (5xx/s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "fixedColor": "red", "mode": "fixed" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(rate(http_requests_total{app=\"gateway\", status=~\"5..\"}[5m]))",
+          "legendFormat": "5xx errors"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Webhook",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 9 }
+    },
+    {
+      "id": 11,
+      "title": "Webhook — Request Rate (req/s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 10 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "mode": "palette-classic" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(rate(http_requests_total{app=\"webhook\"}[5m])) by (method, handler, status)",
+          "legendFormat": "{{method}} {{handler}} {{status}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Webhook — p99 Latency (s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 10 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": { "mode": "palette-classic" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{app=\"webhook\"}[5m])) by (le))",
+          "legendFormat": "p99"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket{app=\"webhook\"}[5m])) by (le))",
+          "legendFormat": "p50"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Webhook — Error Rate (5xx/s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 10 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "fixedColor": "red", "mode": "fixed" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(rate(http_requests_total{app=\"webhook\", status=~\"5..\"}[5m]))",
+          "legendFormat": "5xx errors"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "title": "Orchestrator",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 18 }
+    },
+    {
+      "id": 21,
+      "title": "Orchestrator — Request Rate (req/s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 19 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "mode": "palette-classic" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(rate(http_requests_total{app=\"orchestrator\"}[5m])) by (method, handler, status)",
+          "legendFormat": "{{method}} {{handler}} {{status}}"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "title": "Orchestrator — p99 Latency (s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 19 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": { "mode": "palette-classic" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{app=\"orchestrator\"}[5m])) by (le))",
+          "legendFormat": "p99"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket{app=\"orchestrator\"}[5m])) by (le))",
+          "legendFormat": "p50"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "title": "Orchestrator — Error Rate (5xx/s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 19 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "fixedColor": "red", "mode": "fixed" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(rate(http_requests_total{app=\"orchestrator\", status=~\"5..\"}[5m]))",
+          "legendFormat": "5xx errors"
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "title": "Reviewer",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 27 }
+    },
+    {
+      "id": 31,
+      "title": "Reviewer — Request Rate (req/s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 28 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "mode": "palette-classic" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(rate(http_requests_total{app=\"reviewer\"}[5m])) by (method, handler, status)",
+          "legendFormat": "{{method}} {{handler}} {{status}}"
+        }
+      ]
+    },
+    {
+      "id": 32,
+      "title": "Reviewer — p99 Latency (s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 28 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": { "mode": "palette-classic" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{app=\"reviewer\"}[5m])) by (le))",
+          "legendFormat": "p99"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket{app=\"reviewer\"}[5m])) by (le))",
+          "legendFormat": "p50"
+        }
+      ]
+    },
+    {
+      "id": 33,
+      "title": "Reviewer — Error Rate (5xx/s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 28 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "fixedColor": "red", "mode": "fixed" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(rate(http_requests_total{app=\"reviewer\", status=~\"5..\"}[5m]))",
+          "legendFormat": "5xx errors"
+        }
+      ]
+    },
+    {
+      "id": 40,
+      "title": "Learner",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 36 }
+    },
+    {
+      "id": 41,
+      "title": "Learner — Request Rate (req/s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 37 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "mode": "palette-classic" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(rate(http_requests_total{app=\"learner\"}[5m])) by (method, handler, status)",
+          "legendFormat": "{{method}} {{handler}} {{status}}"
+        }
+      ]
+    },
+    {
+      "id": 42,
+      "title": "Learner — p99 Latency (s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 37 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": { "mode": "palette-classic" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{app=\"learner\"}[5m])) by (le))",
+          "legendFormat": "p99"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket{app=\"learner\"}[5m])) by (le))",
+          "legendFormat": "p50"
+        }
+      ]
+    },
+    {
+      "id": 43,
+      "title": "Learner — Error Rate (5xx/s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 37 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "fixedColor": "red", "mode": "fixed" }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(rate(http_requests_total{app=\"learner\", status=~\"5..\"}[5m]))",
+          "legendFormat": "5xx errors"
+        }
+      ]
+    },
+    {
+      "id": 50,
+      "title": "Overall Health",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 45 }
+    },
+    {
+      "id": 51,
+      "title": "Total Request Rate (all services)",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 46 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 10 },
+              { "color": "red", "value": 50 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(rate(http_requests_total{app=~\"gateway|webhook|orchestrator|reviewer|learner\"}[5m]))",
+          "legendFormat": "req/s"
+        }
+      ]
+    },
+    {
+      "id": 52,
+      "title": "Total Error Rate (all services)",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 46 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 0.01 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum(rate(http_requests_total{app=~\"gateway|webhook|orchestrator|reviewer|learner\", status=~\"5..\"}[5m]))",
+          "legendFormat": "5xx/s"
+        }
+      ]
+    },
+    {
+      "id": 53,
+      "title": "Overall p99 Latency",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 46 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.5 },
+              { "color": "red", "value": 2 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{app=~\"gateway|webhook|orchestrator|reviewer|learner\"}[5m])) by (le))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 54,
+      "title": "Running Pods",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 46 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 5 },
+              { "color": "green", "value": 10 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "count(up{job=\"kubernetes-pods\", namespace=\"default\"} == 1)",
+          "legendFormat": "pods"
+        }
+      ]
+    }
+  ]
+}</code></pre>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 330" role="img" aria-label="Wireframe of the dashboard: five rows, one per service, each with three panels for request rate, p99 and p50 latency, and 5xx error rate; an Overall Health row with four stat tiles">
+  <text class="title" x="380" y="22" text-anchor="middle">The dashboard's layout (illustration, simplified)</text>
+  <rect class="ui-window" x="20" y="36" width="720" height="282" rx="8"/>
+  <rect class="ui-chrome" x="20" y="36" width="720" height="28" rx="8"/>
+  <text class="small" x="36" y="55">AI Code Reviewer   last 1 h   refresh 30 s</text>
+  <text class="label" x="36" y="84">Overall Health</text>
+  <rect class="box-solid" x="36" y="92" width="166" height="46" rx="6"/>
+  <text class="on-solid" x="119" y="112" text-anchor="middle">Total req/s</text>
+  <text class="on-solid" x="119" y="129" text-anchor="middle">stat</text>
+  <rect class="box-solid" x="210" y="92" width="166" height="46" rx="6"/>
+  <text class="on-solid" x="293" y="112" text-anchor="middle">Total 5xx/s</text>
+  <text class="on-solid" x="293" y="129" text-anchor="middle">stat</text>
+  <rect class="box-solid" x="384" y="92" width="166" height="46" rx="6"/>
+  <text class="on-solid" x="467" y="112" text-anchor="middle">Overall p99</text>
+  <text class="on-solid" x="467" y="129" text-anchor="middle">stat</text>
+  <rect class="box-solid" x="558" y="92" width="166" height="46" rx="6"/>
+  <text class="on-solid" x="641" y="112" text-anchor="middle">Running Pods</text>
+  <text class="on-solid" x="641" y="129" text-anchor="middle">stat</text>
+  <text class="label" x="36" y="162">Gateway  (same row for webhook, orchestrator, reviewer, learner)</text>
+  <rect class="box" x="36" y="170" width="226" height="92" rx="6"/>
+  <text x="149" y="190" text-anchor="middle">Request Rate</text>
+  <path class="line" d="M50,250 L90,232 L130,240 L170,214 L210,222 L250,200"/>
+  <rect class="box" x="268" y="170" width="226" height="92" rx="6"/>
+  <text x="381" y="190" text-anchor="middle">p99 + p50 Latency</text>
+  <path class="line" d="M282,236 L322,226 L362,244 L402,210 L442,230 L482,220"/>
+  <path class="line dashed" d="M282,250 L322,246 L362,252 L402,244 L442,248 L482,246"/>
+  <rect class="box" x="500" y="170" width="226" height="92" rx="6"/>
+  <text x="613" y="190" text-anchor="middle">Error Rate (5xx/s)</text>
+  <path class="line" d="M514,252 H712"/>
+  <text class="small" x="380" y="290" text-anchor="middle">6 row headers + 15 time series + 4 stats = 25 panels</text>
+  <text class="small" x="380" y="306" text-anchor="middle">uid ai-code-reviewer, schemaVersion 38, data source picked at import</text>
+</svg>
+<figcaption>Checked by parsing the JSON: 25 panel entries, of which 6 are collapsible row headers, 15 are time-series graphs and 4
+are stat tiles. The video counts 19 tiles, which is the same thing without the row headers.</figcaption>
+</figure>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Panel</th><th>PromQL (for the gateway)</th><th>What it shows</th></tr>
+<tr><td>Request Rate</td><td><code>sum(rate(http_requests_total{app="gateway"}[5m])) by (method, handler, status)</code></td><td>Requests per second over a sliding 5-minute window, one line per endpoint and status group.</td></tr>
+<tr><td>p99 Latency</td><td><code>histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{app="gateway"}[5m])) by (le))</code> and the same with <code>0.50</code></td><td>The time 99% of requests beat (<a class="term" href="glossary.html#p99-latency">p99</a>) and the median. The title says p99, but the panel draws p50 as a second line.</td></tr>
+<tr><td>Error Rate</td><td><code>sum(rate(http_requests_total{app="gateway", status=~"5.."}[5m]))</code></td><td>Server errors per second.</td></tr>
+<tr><td>Total Error Rate</td><td>the same over all five apps</td><td>The video calls it a total count of errors, "not a rate". It is a rate, in errors per second.</td></tr>
+<tr><td>Running Pods</td><td><code>count(up{job="kubernetes-pods", namespace="default"} == 1)</code></td><td>How many scraped pods answered the last scrape. The subtitles say "ports"; it means pods.</td></tr>
+</table></div>
+<p>He explains latency with a gaming comparison: a high ping in an online shooter is the same idea, the time between asking and
+getting an answer. He suggests adding node or cluster panels if you want more. The <code>DS_PROMETHEUS</code> input at the top of the
+file makes Grafana ask which Prometheus data source to use when you import it.</p>
+
+<h4>What you should see</h4>
+<p>Nothing yet. On page 33, after the Helm installs and the import, the dashboard fills within a minute or two of traffic. Expect
+the orchestrator's latency panel to show tens of seconds, because <code>/analyze</code> waits for four LLM calls.</p>
+
+<h4>Common mistakes</h4>
+<ul>
+<li><strong>Testing the dashboard against a local Prometheus with this file.</strong> The panels stay empty (no <code>app</code> label). Add a relabel rule or use the Helm chart's pod discovery.</li>
+<li><strong>Forgetting the pod annotations.</strong> Without <code>prometheus.io/scrape: "true"</code> the chart's discovery skips the pod.</li>
+<li><strong>Picking the wrong data source at import.</strong> Every panel shows "No data". Re-import and choose the Prometheus data source.</li>
+</ul>
+
+<h3>Lecture 125 · Understanding LLM Evaluation Metrics</h3>
+<p>A concept lecture with no code. The tool is <a class="term" href="glossary.html#ragas">RAGAS</a>, and the two scores are
+faithfulness and answer relevancy. Both use an LLM as the judge. In this project it is the same kind of model that wrote the
+reviews.</p>
+
+<h4>Faithfulness: does the answer stick to what it was given?</h4>
+<p>The presenter's example: a reviewer looks at a deliberately wasteful loop, something like
+<code>for i in range(10000000000): print(i)</code>, and claims two problems, "memory leak" and "inefficient loop". Each claim is
+checked against the code. The loop really is inefficient, but printing numbers one at a time does not leak memory. One of two
+claims holds, so faithfulness is 1/2 = 0.5.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Faithfulness: the answer is split into claims, each claim is checked against the context by the judge LLM, one is supported and one is not, so the score is 1 out of 2 equals 0.5">
+  <text class="title" x="380" y="22" text-anchor="middle">Faithfulness = supported claims / all claims</text>
+  <rect class="box" x="20" y="45" width="200" height="70" rx="8"/>
+  <text x="120" y="68" text-anchor="middle">Answer (the review)</text>
+  <text class="small" x="120" y="88" text-anchor="middle">"memory leak and an</text>
+  <text class="small" x="120" y="103" text-anchor="middle">inefficient loop"</text>
+  <path class="arrow" d="M222,80 H268"/>
+  <text class="small" x="245" y="72" text-anchor="middle">split</text>
+  <rect class="box-bad" x="270" y="45" width="190" height="32" rx="6"/>
+  <text x="365" y="66" text-anchor="middle">claim 1: memory leak</text>
+  <rect class="box-ok" x="270" y="85" width="190" height="32" rx="6"/>
+  <text x="365" y="106" text-anchor="middle">claim 2: slow loop</text>
+  <rect class="box-info" x="20" y="160" width="200" height="60" rx="8"/>
+  <text x="120" y="184" text-anchor="middle">Context</text>
+  <text class="small" x="120" y="202" text-anchor="middle">the code that was reviewed</text>
+  <rect class="box-solid" x="270" y="160" width="190" height="60" rx="8"/>
+  <text class="on-solid" x="365" y="185" text-anchor="middle">judge LLM</text>
+  <text class="on-solid" x="365" y="204" text-anchor="middle">supported by context?</text>
+  <path class="arrow" d="M222,190 H268"/>
+  <path class="arrow" d="M365,119 V158"/>
+  <text class="bad" x="500" y="66">no  (0)</text>
+  <text class="ok" x="500" y="106">yes (1)</text>
+  <path class="arrow-accent" d="M462,190 H560"/>
+  <rect class="box-warn" x="562" y="160" width="178" height="60" rx="8"/>
+  <text class="title" x="651" y="186" text-anchor="middle">1 / 2 = 0.5</text>
+  <text class="small" x="651" y="205" text-anchor="middle">faithfulness score</text>
+  <text class="small" x="380" y="252" text-anchor="middle">The check is against the CONTEXT you pass in, not against the truth in general.</text>
+</svg>
+<figcaption>RAGAS asks the judge to break the answer into short statements, then asks, statement by statement, whether the given
+context supports it. A low score means "not backed by the context". That suggests hallucination only if the context really
+contains the evidence, which is where this project goes wrong next lecture.</figcaption>
+</figure>
+
+<h4>Answer relevancy: does the answer address the question?</h4>
+<p>His example question is "What issues are in the code?". An answer that names a vulnerability and a bug is on topic, so it
+scores high. An answer about a country's head of government is off topic, so it scores low. He describes this as the meaning of
+the question and the answer being similar. RAGAS does it in a roundabout way that the video skips: the judge writes a few questions
+that the answer <em>would</em> fit, an embedding model turns those and the real question into vectors, and the score is their average
+cosine similarity.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Answer relevancy: the judge LLM generates questions from the answer, an embedding model turns generated and original questions into vectors, and the mean cosine similarity is the score">
+  <text class="title" x="380" y="22" text-anchor="middle">How RAGAS computes answer relevancy</text>
+  <rect class="box" x="20" y="60" width="150" height="50" rx="8"/>
+  <text x="95" y="82" text-anchor="middle">Answer</text>
+  <text class="small" x="95" y="99" text-anchor="middle">"eval() is unsafe"</text>
+  <path class="arrow" d="M172,85 H218"/>
+  <rect class="box-solid" x="220" y="60" width="140" height="50" rx="8"/>
+  <text class="on-solid" x="290" y="82" text-anchor="middle">judge LLM</text>
+  <text class="on-solid" x="290" y="99" text-anchor="middle">invent questions</text>
+  <path class="arrow" d="M362,85 H398"/>
+  <rect class="box-info" x="400" y="40" width="160" height="90" rx="8"/>
+  <text class="small" x="480" y="62" text-anchor="middle">"Why is eval risky?"</text>
+  <text class="small" x="480" y="82" text-anchor="middle">"What is unsafe here?"</text>
+  <text class="small" x="480" y="102" text-anchor="middle">"Is eval() dangerous?"</text>
+  <rect class="box" x="400" y="160" width="160" height="50" rx="8"/>
+  <text x="480" y="182" text-anchor="middle">Real question</text>
+  <text class="small" x="480" y="199" text-anchor="middle">"What issues exist?"</text>
+  <rect class="box2" x="600" y="95" width="140" height="70" rx="8"/>
+  <text x="670" y="118" text-anchor="middle">embeddings</text>
+  <text class="small" x="670" y="136" text-anchor="middle">mean cosine</text>
+  <text class="small" x="670" y="152" text-anchor="middle">similarity 0..1</text>
+  <path class="arrow" d="M562,95 L598,115"/>
+  <path class="arrow" d="M562,180 L598,150"/>
+</svg>
+<figcaption>Because of the embedding step, answer relevancy needs an embedding model as well as a judge. With the course's
+OpenAI setup that is OpenAI's embedding API. The Claude version on the next lecture uses the local
+<code>sentence-transformers/all-MiniLM-L6-v2</code> model instead, so no OpenAI key is needed.</figcaption>
+</figure>
+
+<div class="callout"><strong>Good to know: what these scores can and cannot tell you.</strong> Both scores measure the answer
+against the inputs you hand the judge. They cannot tell you whether the review found the <em>important</em> problems (that needs
+labelled examples), and the judge itself can be wrong. They work best as a trend: if the weekly average drops after a prompt change,
+look closer.</div>
+
+<h4>What you should see</h4>
+<p>Nothing to run. You should come away knowing that faithfulness compares the answer with the <strong>context</strong>, and answer
+relevancy compares it with the <strong>question</strong>.</p>
+
+<h4>Common mistakes</h4>
+<ul>
+<li><strong>Reading a low faithfulness score as "the reviewer lies".</strong> It can just as well mean the context was missing.</li>
+<li><strong>Comparing scores from different judge models.</strong> A stricter judge gives lower numbers for the same answers.</li>
+</ul>
+
+<h3>Lecture 126 · Implementing LLM Evaluation in Code</h3>
+<p>The presenter starts with an honest admission. Faithfulness needs the reviewed code as context, but the <code>findings</code>
+table stores only the file name, line, severity and message, never the code. So faithfulness will come out very low, while answer
+relevancy is unaffected. He suggests storing the code snippet too as an optional improvement, and moves on.</p>
+
+<h4>scripts/evaluate.py</h4>
+<div class="code-tabs"><pre data-file="scripts/evaluate.py" data-lang="py" data-tag="as in the repo"><code>import os
+import sys
+
+import psycopg2
+from datasets import Dataset
+from ragas import evaluate
+from ragas.metrics import faithfulness, answer_relevancy
+
+
+def main():
+    database_url = os.environ["DATABASE_URL"].replace("postgresql+asyncpg://", "postgresql://")
+    conn = psycopg2.connect(database_url)
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT f.message, f.file
+        FROM findings f
+        JOIN pull_requests pr ON pr.id = f.pr_id
+        ORDER BY f.created_at DESC
+        LIMIT 50
+        """
+    )
+    rows = cursor.fetchall()
+    cursor.close()
+    conn.close()
+
+    if not rows:
+        print("No findings found, skipping evaluation.")
+        sys.exit(0)
+
+    data = {
+        "question": [],
+        "answer": [],
+        "contexts": [],
+    }
+
+    for message, file in rows:
+        data["question"].append("What issues exist in this code?")
+        data["answer"].append(message or "")
+        data["contexts"].append([file or ""])
+
+    dataset = Dataset.from_dict(data)
+    results = evaluate(dataset, metrics=[faithfulness, answer_relevancy])
+
+    print("Evaluation results:")
+    print(results)
+
+    scores = results.to_pandas()
+    faithfulness_score = scores["faithfulness"].mean() if "faithfulness" in scores.columns else 1.0
+    print(f"Mean faithfulness: {faithfulness_score:.4f}")
+
+    if faithfulness_score &lt; 0.7:
+        print(f"Faithfulness score {faithfulness_score:.4f} is below threshold 0.7")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()</code></pre><pre data-file="scripts/evaluate.py" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code>import os
+import sys
+
+import psycopg2
+from anthropic import Anthropic, AsyncAnthropic
+from datasets import Dataset
+from langchain_community.embeddings import HuggingFaceEmbeddings
+from langchain_core.outputs import Generation, LLMResult
+from ragas import evaluate
+from ragas.llms.base import BaseRagasLLM
+from ragas.metrics import faithfulness, answer_relevancy
+
+MODEL = "claude-haiku-5-5"
+
+
+class ClaudeJudge(BaseRagasLLM):
+    """RAGAS judge backed by Claude. RAGAS passes a temperature; Claude Haiku 5.5 takes none, so it is ignored."""
+
+    def __init__(self):
+        super().__init__()
+        self.client = Anthropic()
+        self.aclient = AsyncAnthropic()
+
+    @staticmethod
+    def _text(response) -&gt; str:
+        return next((b.text for b in response.content if b.type == "text"), "")
+
+    def generate_text(self, prompt, n=1, temperature=None, stop=None, callbacks=None) -&gt; LLMResult:
+        texts = []
+        for _ in range(n):
+            response = self.client.messages.create(
+                model=MODEL, max_tokens=2000, messages=[{"role": "user", "content": prompt.to_string()}]
+            )
+            texts.append(self._text(response))
+        return LLMResult(generations=[[Generation(text=t) for t in texts]])
+
+    async def agenerate_text(self, prompt, n=1, temperature=None, stop=None, callbacks=None) -&gt; LLMResult:
+        texts = []
+        for _ in range(n):
+            response = await self.aclient.messages.create(
+                model=MODEL, max_tokens=2000, messages=[{"role": "user", "content": prompt.to_string()}]
+            )
+            texts.append(self._text(response))
+        return LLMResult(generations=[[Generation(text=t) for t in texts]])
+
+
+def main():
+    database_url = os.environ["DATABASE_URL"].replace("postgresql+asyncpg://", "postgresql://")
+    conn = psycopg2.connect(database_url)
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT f.message, f.file
+        FROM findings f
+        JOIN pull_requests pr ON pr.id = f.pr_id
+        ORDER BY f.created_at DESC
+        LIMIT 50
+        """
+    )
+    rows = cursor.fetchall()
+    cursor.close()
+    conn.close()
+
+    if not rows:
+        print("No findings found, skipping evaluation.")
+        sys.exit(0)
+
+    data = {
+        "question": [],
+        "answer": [],
+        "contexts": [],
+    }
+
+    for message, file in rows:
+        data["question"].append("What issues exist in this code?")
+        data["answer"].append(message or "")
+        data["contexts"].append([file or ""])
+
+    dataset = Dataset.from_dict(data)
+    results = evaluate(
+        dataset,
+        metrics=[faithfulness, answer_relevancy],
+        llm=ClaudeJudge(),
+        embeddings=HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2"),
+    )
+
+    print("Evaluation results:")
+    print(results)
+
+    scores = results.to_pandas()
+    faithfulness_score = scores["faithfulness"].mean() if "faithfulness" in scores.columns else 1.0
+    print(f"Mean faithfulness: {faithfulness_score:.4f}")
+
+    if faithfulness_score &lt; 0.7:
+        print(f"Faithfulness score {faithfulness_score:.4f} is below threshold 0.7")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()</code></pre></div>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-7</td><td>imports</td><td><code>os</code> and <code>sys</code> for the environment and the exit code; <code>psycopg2</code>, a plain synchronous PostgreSQL driver; <code>Dataset</code> from Hugging Face's <code>datasets</code>, the table format RAGAS 0.1 expects; RAGAS's <code>evaluate</code> and the two metrics.</td></tr>
+<tr><td>11</td><td><code>.replace("postgresql+asyncpg://", "postgresql://")</code></td><td>The services' URL names the asyncpg driver; psycopg2 only understands the plain form. The video does not mention this line.</td></tr>
+<tr><td>12-13</td><td>connect, cursor</td><td>Open a connection and a cursor to run SQL.</td></tr>
+<tr><td>15-23</td><td>the query</td><td>The 50 newest findings, message and file. The <code>JOIN</code> drops findings whose <code>pr_id</code> is empty.</td></tr>
+<tr><td>24-26</td><td>fetch, close</td><td>All rows into memory, then close the cursor and connection.</td></tr>
+<tr><td>28-30</td><td>no rows</td><td>Print "No findings found, skipping evaluation." and exit with code 0 (success).</td></tr>
+<tr><td>32-41</td><td>the dataset</td><td>Three columns. <strong>question</strong>: the same text for every row. <strong>answer</strong>: the finding's message. <strong>contexts</strong>: a list holding only the <em>file name</em>, which is the flaw he admitted.</td></tr>
+<tr><td>43-44</td><td><code>Dataset.from_dict</code>, <code>evaluate</code></td><td>Score every row with both metrics. RAGAS 0.1 uses OpenAI by default for the judge and the embeddings, through <code>langchain-openai</code> and <code>OPENAI_API_KEY</code>.</td></tr>
+<tr><td>46-51</td><td>print, mean</td><td>Print the averages, turn the per-row scores into a <a class="term" href="glossary.html#dataframe">DataFrame</a> and take the mean faithfulness (1.0 if the column is missing).</td></tr>
+<tr><td>53-55</td><td>threshold</td><td>Below 0.7, print a message and exit with code 1, so the Kubernetes Job (and the workflow waiting for it) is marked failed. The video only says it "shows" that the score is below the threshold.</td></tr>
+</table></div>
+<div class="callout" data-prov="claude"><strong>What changes in the Claude tab.</strong> A small <code>ClaudeJudge</code> class
+(lines 16-44) plugs Claude into RAGAS as its LLM. RAGAS calls <code>generate_text</code> or <code>agenerate_text</code> with a prompt.
+The class sends it to <code>claude-haiku-5-5</code> with <code>max_tokens=2000</code> and returns the text in the format RAGAS expects
+(<code>LLMResult</code>). RAGAS passes a temperature, which the class ignores on purpose, because this Claude model takes none. Lines
+81-86 hand RAGAS that judge plus the local <code>all-MiniLM-L6-v2</code> embedding model. Everything else is the course's script. It
+needs <code>ANTHROPIC_API_KEY</code>, and the Dockerfile below adds <code>anthropic</code> and <code>sentence-transformers</code>.</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 290" role="img" aria-label="Evaluation pipeline: a weekly cron or manual run of the evaluate workflow builds and pushes the image to ECR, applies a Kubernetes Job on EKS, the Job reads findings from RDS and calls the judge LLM, and its logs are printed in the Actions run">
+  <text class="title" x="380" y="22" text-anchor="middle">Where the evaluation really runs</text>
+  <rect class="box-warn" x="20" y="50" width="160" height="56" rx="8"/>
+  <text x="100" y="74" text-anchor="middle">evaluate.yml</text>
+  <text class="small" x="100" y="92" text-anchor="middle">Mon 09:00 UTC or manual</text>
+  <path class="arrow" d="M182,78 H228"/>
+  <rect class="box" x="230" y="50" width="150" height="56" rx="8"/>
+  <text x="305" y="74" text-anchor="middle">build + push</text>
+  <text class="small" x="305" y="92" text-anchor="middle">image to ECR</text>
+  <path class="arrow" d="M382,78 H428"/>
+  <rect class="box-solid" x="430" y="40" width="310" height="76" rx="8"/>
+  <text class="on-solid" x="585" y="66" text-anchor="middle">EKS: Kubernetes Job "evaluate"</text>
+  <text class="on-solid" x="585" y="86" text-anchor="middle">python evaluate.py</text>
+  <text class="on-solid" x="585" y="104" text-anchor="middle">runs once, then stops</text>
+  <rect class="box-info" x="430" y="170" width="140" height="50" rx="8"/>
+  <text x="500" y="192" text-anchor="middle">RDS</text>
+  <text class="small" x="500" y="209" text-anchor="middle">50 newest findings</text>
+  <rect class="box-info" x="600" y="170" width="140" height="50" rx="8"/>
+  <text x="670" y="192" text-anchor="middle">judge LLM</text>
+  <text class="small" x="670" y="209" text-anchor="middle">+ embeddings</text>
+  <path class="arrow" d="M500,118 V168"/>
+  <path class="arrow" d="M670,118 V168"/>
+  <rect class="box-ok" x="20" y="170" width="360" height="50" rx="8"/>
+  <text x="200" y="192" text-anchor="middle">GitHub Actions log</text>
+  <text class="small" x="200" y="209" text-anchor="middle">kubectl wait (600 s), then kubectl logs job/evaluate</text>
+  <path class="arrow-ok" d="M428,100 L382,170"/>
+  <text class="small" x="380" y="262" text-anchor="middle">The runner only builds the image and prints the Job's logs; the scoring happens inside the cluster.</text>
+</svg>
+<figcaption>The presenter says the script runs inside the GitHub Action. In the repository, <code>.github/workflows/evaluate.yml</code>
+pushes the image, then applies <code>infra/k8s/evaluate-job.yaml</code> as a Kubernetes Job on EKS (with the image name filled in by
+<code>sed</code>) and prints the Job's logs. Only the output appears in GitHub Actions. That is also why the Job needs the database
+URL from the cluster's Secret.</figcaption>
+</figure>
+
+<h4>scripts/Dockerfile</h4>
+<p>No requirements file: the packages are installed directly in the Dockerfile. The course's version no longer builds a working
+image today, so here it is twice, as recorded and with the fix.</p>
+<pre data-file="scripts/Dockerfile" data-lang="text" data-tag="As in the video"><code>FROM python:3.11-slim
+WORKDIR /app
+RUN pip install --no-cache-dir "ragas==0.1.21" "langchain-openai==0.1.25" psycopg2-binary datasets
+COPY scripts/evaluate.py .
+CMD ["python", "evaluate.py"]</code></pre>
+<pre data-file="scripts/Dockerfile" data-lang="text" data-tag="Runs today"><code>FROM python:3.11-slim
+WORKDIR /app
+RUN pip install --no-cache-dir "ragas==0.1.21" "langchain-openai==0.1.25" psycopg2-binary "datasets==4.0.0" "pyarrow==19.0.1"
+COPY scripts/evaluate.py .
+CMD ["python", "evaluate.py"]</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-2</td><td><code>FROM python:3.11-slim</code>, <code>WORKDIR /app</code></td><td>One small Python image. The subtitles garble this as several images; there is only one.</td></tr>
+<tr><td>3</td><td><code>pip install "ragas==0.1.21" "langchain-openai==0.1.25" psycopg2-binary datasets</code></td><td>RAGAS pinned to 0.1.21 (its 0.1 API: <code>evaluate(dataset, metrics=[...])</code>); <code>langchain-openai</code> so RAGAS can call OpenAI for judging and embeddings; the pre-built psycopg2; Hugging Face <code>datasets</code>, <strong>unpinned</strong>.</td></tr>
+<tr><td>3 (Runs today)</td><td><code>"datasets==4.0.0" "pyarrow==19.0.1"</code></td><td>Pins the two packages that broke. See the callout below.</td></tr>
+<tr><td>4</td><td><code>COPY scripts/evaluate.py .</code></td><td>Built from the repository root, like the services.</td></tr>
+<tr><td>5</td><td><code>CMD ["python", "evaluate.py"]</code></td><td>Run the script once. When it exits, the container stops, and the Job counts as succeeded (exit 0) or failed (exit 1).</td></tr>
+</table></div>
+<div class="callout warn"><strong>Runs today: the unpinned <code>datasets</code> breaks the image.</strong> Installing the course's line
+in December 2026 pulls the newest <code>datasets</code>, which needs a <code>pyarrow</code> built for NumPy 2. But the old LangChain
+that <code>ragas==0.1.21</code> brings in pins NumPy 1.26. The script then fails at import with
+<code>ImportError: ... pyarrow requires NumPy 2.0 or newer, found 1.26.4</code>. Pinning <code>datasets==4.0.0</code> and
+<code>pyarrow==19.0.1</code> (both still built for NumPy 1.26) fixes it. We reproduced the error and the fix in a uv environment with
+the same pins. The Docker image itself was not built in the cloud.</div>
+<p>The Claude version of the Dockerfile adds the Anthropic SDK and sentence-transformers (CPU-only PyTorch, to keep the image
+smaller) and downloads the MiniLM model at build time, so the Job does not fetch it on every run:</p>
+<pre data-file="scripts/Dockerfile (Claude version)" data-lang="text" data-tag="Claude + Gemini · no OpenAI key"><code>FROM python:3.11-slim
+WORKDIR /app
+RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu \
+    "ragas==0.1.21" "langchain-openai==0.1.25" psycopg2-binary "datasets==4.0.0" "pyarrow==19.0.1" \
+    "anthropic==2.21.0" "sentence-transformers==6.3.0"
+RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
+COPY scripts/evaluate.py .
+CMD ["python", "evaluate.py"]</code></pre>
+
+<h4>What we measured</h4>
+<p>We seeded the local database with the three findings the README's test pull request produces (hard-coded password,
+<code>eval()</code>, unclear names) and ran both versions.</p>
+<pre data-lang="text" data-tag="tests/evaluate_course_output.txt"><code>$ OPENAI_API_KEY=&lt;no working key&gt; python scripts/evaluate.py      # same 3 findings
+Exception raised in Job[5]: APIConnectionError(Connection error.)
+... (all 6 judge calls fail the same way)
+Evaluation results:
+{'faithfulness': nan, 'answer_relevancy': nan}
+Mean faithfulness: nan
+(exit code 0: nan &lt; 0.7 is False, so the job reports success)</code></pre>
+<pre data-lang="text" data-tag="tests/evaluate_claude_output.txt (real Anthropic API)"><code>Evaluation results:
+{'faithfulness': 0.0000, 'answer_relevancy': 0.2983}
+Mean faithfulness: 0.0000
+Faithfulness score 0.0000 is below threshold 0.7
+(exit code 1: the job fails)</code></pre>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 280" role="img" aria-label="Bar chart: course run with failing judge gives NaN and passes; Claude run gives faithfulness 0.00 and answer relevancy 0.30, both below the 0.7 threshold line, and the job fails">
+  <text class="title" x="380" y="22" text-anchor="middle">Measured scores against the 0.7 threshold</text>
+  <path class="line" d="M90,230 H720"/>
+  <path class="line" d="M90,50 V230"/>
+  <text class="small" x="80" y="234" text-anchor="end">0</text>
+  <text class="small" x="80" y="144" text-anchor="end">0.5</text>
+  <text class="small" x="80" y="54" text-anchor="end">1</text>
+  <path class="arrow-bad" d="M90,104 H718"/>
+  <text class="small bad" x="716" y="96" text-anchor="end">threshold 0.7</text>
+  <rect class="box-warn" x="130" y="120" width="110" height="110" rx="4"/>
+  <text x="185" y="170" text-anchor="middle">NaN</text>
+  <text class="small" x="185" y="188" text-anchor="middle">no value</text>
+  <text class="small" x="185" y="250" text-anchor="middle">course, judge failed</text>
+  <text class="small warn" x="185" y="266" text-anchor="middle">exit 0: "passes"</text>
+  <rect class="box-bad" x="330" y="227" width="110" height="3"/>
+  <text x="385" y="218" text-anchor="middle">0.00</text>
+  <text class="small" x="385" y="250" text-anchor="middle">Claude: faithfulness</text>
+  <rect class="box-info" x="520" y="176" width="110" height="54"/>
+  <text x="575" y="168" text-anchor="middle">0.30</text>
+  <text class="small" x="575" y="250" text-anchor="middle">Claude: relevancy</text>
+  <text class="small bad" x="480" y="266" text-anchor="middle">exit 1: job fails</text>
+</svg>
+<figcaption>Faithfulness is 0 because the only context is a file name like <code>test_code.py</code>, so the judge cannot confirm
+any claim. Relevancy is about 0.3 because every finding is judged against the same generic question. A first run gave 0.31, a
+second 0.30, so it varies a little between runs. The NaN bar is drawn for illustration only: NaN has no height, and that is the
+problem.</figcaption>
+</figure>
+
+<div class="callout warn"><strong>Not in the video: a broken judge looks like a pass.</strong> When every judge call fails (no
+credit, a wrong key, a network block), RAGAS 0.1 logs the exceptions and returns <code>nan</code> scores instead of stopping. In
+Python, any comparison with <code>nan</code> is <code>False</code>, so <code>nan &lt; 0.7</code> never triggers the exit, and the job
+ends with code 0, which looks like a success. A one-line guard fixes it: <code>import math</code>, then
+<code>if math.isnan(faithfulness_score) or faithfulness_score &lt; 0.7:</code>.</div>
+<div class="callout"><strong>Good to know: getting a meaningful faithfulness score.</strong> As the presenter suggests, store the
+reviewed code with each finding (for example the diff hunk for that file), and pass it as <code>contexts</code> instead of the file
+name. Until then, expect faithfulness near 0 and a failing weekly job, which is what the real Claude run shows. If the job's
+failure bothers you, lower or remove the threshold. Do not hide a NaN.</div>
+
+<p>His closing advice: for serious evaluation, use several metrics and tools, and consider exporting the scores as Prometheus
+metrics with their own Grafana dashboard. For two numbers once a week, he finds the log output enough. He also explains why this
+script is not a microservice: it does not keep running and serve requests, it runs once and exits.</p>
+
+<h4>What you should see</h4>
+<p>Later, in the Actions log of the "evaluate" workflow on page 33: either "No findings found, skipping evaluation." or a results
+line like the ones above. With the course's data, expect a faithfulness near 0 and a failed run.</p>
+
+<h4>Common mistakes</h4>
+<ul>
+<li><strong>Leaving <code>datasets</code> unpinned.</strong> The NumPy/pyarrow import error above.</li>
+<li><strong>Passing the asyncpg URL to psycopg2.</strong> Line 11 exists for that reason. Keep it if you change the query.</li>
+<li><strong>No OpenAI credit.</strong> Not an error but a silent NaN pass. Check the log for <code>Exception raised in Job</code>.</li>
+<li><strong>Running it before any review.</strong> An empty <code>findings</code> table gives the skip message, not scores.</li>
+</ul>
+
+<h2>What you built</h2>
+<p>All five services now exist. The orchestrator authenticates as a GitHub App, downloads the diff, adds the repository's top
+patterns and runs four LLM agents in parallel with LangGraph. The reviewer posts the findings as one GitHub review, with a
+summary-only fallback. The learner counts recurring warnings and errors per repository. Prometheus and Grafana files describe the
+monitoring, and a RAGAS script scores the reviews once a week. You also know the three places where the code does not do what the
+video says, and the small fixes for each.</p>
+<div class="recap">
+<ul>
+<li><strong>GitHub App auth:</strong> RS256-signed JWT (iat now-60, exp now+600, iss App ID), exchanged for a one-hour installation token. The diff comes from the PR URL with <code>Accept: application/vnd.github.v3.diff</code>.</li>
+<li><strong>LangGraph:</strong> <code>fan_out</code> returns four <code>Send</code>s. Agents add findings through the <code>operator.add</code> reducer, which also makes <code>merge_node</code> double every finding (fix: a separate <code>merged</code> key).</li>
+<li><strong>Agents:</strong> <code>gpt-4o-mini</code> via <code>langfuse.openai.OpenAI</code> (4 Langfuse traces per PR). Claude tab: <code>claude-haiku-5-5</code> with <code>@observe</code>. A real run produced 15 findings from 4 agents.</li>
+<li><strong>Reviewer:</strong> one <code>COMMENT</code> review with inline comments (<code>side: "RIGHT"</code>). On 422 it re-posts the summary only. The token is fetched even when there are no findings.</li>
+<li><strong>Learner:</strong> <code>INSERT … ON CONFLICT DO UPDATE</code> raises <code>frequency</code>, per repository and exact text, warning/error only. Its Celery worker defines no task, so learning never runs until you add <code>trigger_learning</code>.</li>
+<li><strong>Monitoring:</strong> Prometheus scrapes <code>/metrics</code> every 15 s. The 25-panel dashboard filters on <code>app=</code>, which only the Helm chart's pod discovery provides.</li>
+<li><strong>Evaluation:</strong> faithfulness checks claims against the context, relevancy checks the answer against the question. With file names as context, faithfulness is 0 (exit 1). If the judge fails, the scores are NaN and the job still passes (exit 0). Today the Dockerfile needs <code>datasets==4.0.0</code> and <code>pyarrow==19.0.1</code>.</li>
+</ul>
+</div>
+
+<nav class="pager">
+<a class="prev" href="30-p08-alembic-gateway-webhook.html"><small>← Previous · Step 30</small>Project 8 · Alembic migrations, the gateway and the webhook service</a>
+<a class="next" href="32-p08-kubernetes-terraform-cicd.html"><small>Next · Step 32 →</small>Project 8 · Kubernetes manifests, Terraform and the GitHub Actions pipelines</a>
+</nav>
+</main>
+</body>
+</html>

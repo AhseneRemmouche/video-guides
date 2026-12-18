@@ -1,0 +1,942 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>53 · Project 13 · GCP VM, Jenkins CI, Docker Hub, Argo CD and webhooks</title>
+<meta name="description" content="Docker, Minikube and Jenkins on one VM, the GitHub and Docker Hub credentials, Argo CD in three parts, the Groq Secret, automatic image tags and build-on-push.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261218">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261218" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">LLMOps &amp; AIOps Bootcamp · Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 53/68</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 53 of 68 · Section 14 · lectures 223-230</div>
+  <h1>Project 13 · GCP VM, Jenkins CI, Docker Hub, Argo CD and webhooks</h1>
+  <p class="lead">Docker, Minikube and Jenkins on one VM, the GitHub and Docker Hub credentials, Argo CD in three parts, the Groq Secret, automatic image tags and build-on-push.</p>
+  <span class="video-link extra">Udemy · 8 lectures · 1 h 47</span>
+</section>
+<p>The app works on your laptop and its code, Dockerfile and Kubernetes files are on GitHub. This page covers lectures 223 to 230, the delivery half of Project 13. You rent a <a class="term" href="glossary.html#virtual-machine">virtual machine</a> on <a class="term" href="glossary.html#gcp">Google Cloud</a> and install <a class="term" href="glossary.html#docker">Docker</a>, <a class="term" href="glossary.html#minikube">Minikube</a> and <a class="term" href="glossary.html#kubectl">kubectl</a> on it. You run <a class="term" href="glossary.html#jenkins">Jenkins</a> in a container and connect it to GitHub and <a class="term" href="glossary.html#docker-hub">Docker Hub</a>, then install <a class="term" href="glossary.html#argo-cd">Argo CD</a> in three parts. Finally you automate everything: a push to GitHub builds a new image with a new tag, writes that tag into the manifest, and Argo CD rolls the pods to it.</p>
+
+<div class="callout"><p><strong>What this page could and could not verify.</strong> Creating cloud resources is outside what this guide does for you, so the VM, Jenkins and Argo CD steps are described from the subtitles and the presenter's repository history (commit <code>2811a5f</code>). They were not run against a real cluster. What was checked: every Jenkinsfile was read line by line. The <code>sed</code> line that rewrites the tag was run on the real <code>deployment.yaml</code> (v15 became v16; v1 became v17 in our copy). The manifests passed kubeconform ("Valid: 2, Invalid: 0"). The Argo CD Application file was parsed and checked (path, branch, namespace, self heal). The images were built and started locally with Docker. The presenter's kubeconfig in the zip contains a real client key; it is not shown or copied here.</p></div>
+
+<h2>The concepts the instructor introduces</h2>
+
+<h3>One VM, many containers</h3>
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Inside the GCP VM: Docker Engine runs two containers on the docker network named minikube: the Jenkins container (ports 8080 and 50000, with the host docker socket mounted) and the Minikube container, which is the Kubernetes node at 192.168.49.2. Inside Minikube run the argocd namespace with Argo CD, the two app pods and the Secret.">
+  <text class="title" x="380" y="22" text-anchor="middle">What runs where on the VM</text>
+  <rect class="zone" x="10" y="36" width="740" height="250" rx="8"/>
+  <text class="label" x="380" y="56" text-anchor="middle">GCP VM: Ubuntu 24.04, e2-standard-4 (4 vCPU, 16 GB)</text>
+  <rect class="box-info" x="24" y="70" width="712" height="34" rx="6"/>
+  <text x="380" y="92" text-anchor="middle">Docker Engine (/var/run/docker.sock), network "minikube"</text>
+  <rect class="box-solid" x="24" y="120" width="220" height="150" rx="8"/>
+  <text class="on-solid" x="134" y="146" text-anchor="middle">container: jenkins</text>
+  <text class="on-solid small" x="134" y="170" text-anchor="middle">jenkins/jenkins:lts</text>
+  <text class="on-solid small" x="134" y="192" text-anchor="middle">ports 8080, 50000</text>
+  <text class="on-solid small" x="134" y="214" text-anchor="middle">uses the VM's docker</text>
+  <text class="on-solid small" x="134" y="236" text-anchor="middle">to build images</text>
+  <rect class="box-ok" x="264" y="120" width="472" height="150" rx="8"/>
+  <text x="500" y="144" text-anchor="middle">container: minikube = the Kubernetes node (192.168.49.2)</text>
+  <rect class="box" x="280" y="158" width="210" height="96" rx="6"/>
+  <text x="385" y="180" text-anchor="middle">namespace argocd</text>
+  <text class="small" x="385" y="202" text-anchor="middle">argocd-server (UI :31704)</text>
+  <text class="small" x="385" y="222" text-anchor="middle">repo-server, controller ...</text>
+  <text class="small" x="385" y="242" text-anchor="middle">Secret groq-api-secret</text>
+  <rect class="box" x="506" y="158" width="214" height="96" rx="6"/>
+  <text x="613" y="180" text-anchor="middle">the app (also argocd ns)</text>
+  <text class="small" x="613" y="202" text-anchor="middle">Deployment llmops-app</text>
+  <text class="small" x="613" y="222" text-anchor="middle">2 pods :8501</text>
+  <text class="small" x="613" y="242" text-anchor="middle">Service llmops-service :80</text>
+  <path class="arrow-accent" d="M246,195 H262"/>
+</svg>
+<figcaption>Jenkins and Minikube are both containers on the same Docker network, so Jenkins can reach the cluster's API at <code>https://192.168.49.2:8443</code>. <strong>Everything shares the VM's 16 GB, which is why the course picks a large VM.</strong></figcaption>
+</figure>
+
+<h3>Ports you will open</h3>
+<figure class="diagram">
+<svg viewBox="0 0 760 240" role="img" aria-label="Port map from your browser to the VM: 8080 reaches Jenkins; 31704 reaches the Argo CD UI through a kubectl port-forward to argocd-server port 80; 9090 reaches the app through a port-forward to llmops-service port 80, which forwards to 8501 in a pod.">
+  <text class="title" x="380" y="22" text-anchor="middle">Three ports on the VM's external IP</text>
+  <rect class="box" x="10" y="90" width="130" height="60" rx="8"/>
+  <text x="75" y="116" text-anchor="middle">your browser</text>
+  <text class="small" x="75" y="136" text-anchor="middle">VM_EXTERNAL_IP</text>
+  <rect class="box-solid" x="250" y="40" width="190" height="44" rx="8"/>
+  <text class="on-solid" x="345" y="67" text-anchor="middle">Jenkins container</text>
+  <rect class="box-info" x="250" y="100" width="190" height="44" rx="8"/>
+  <text x="345" y="127" text-anchor="middle">port-forward 31704 to 80</text>
+  <rect class="box-info" x="250" y="160" width="190" height="44" rx="8"/>
+  <text x="345" y="187" text-anchor="middle">port-forward 9090 to 80</text>
+  <rect class="box" x="490" y="100" width="120" height="44" rx="8"/>
+  <text class="small" x="550" y="127" text-anchor="middle">argocd-server</text>
+  <rect class="box" x="490" y="160" width="120" height="44" rx="8"/>
+  <text class="small" x="550" y="187" text-anchor="middle">llmops-service</text>
+  <rect class="box-ok" x="640" y="160" width="110" height="44" rx="8"/>
+  <text class="small" x="695" y="187" text-anchor="middle">pod :8501</text>
+  <path class="arrow" d="M142,110 L248,62"/>
+  <path class="arrow" d="M142,120 H248"/>
+  <path class="arrow" d="M142,132 L248,182"/>
+  <text class="small" x="190" y="76">:8080</text>
+  <text class="small" x="196" y="116">:31704</text>
+  <text class="small" x="186" y="176">:9090</text>
+  <path class="arrow" d="M442,122 H488"/>
+  <path class="arrow" d="M442,182 H488"/>
+  <path class="arrow-ok" d="M612,182 H638"/>
+</svg>
+<figcaption>The two port-forwards each keep a terminal busy and must be restarted after the pods they point to are replaced. <strong>Only these three ports need to be open in the firewall, and only to your own IP.</strong></figcaption>
+</figure>
+
+<h3>Credentials: who holds which key</h3>
+<details class="primer"><summary>New to Jenkins credentials? Stored once, used by ID</summary>
+<p><a class="term" href="glossary.html#jenkins-credentials">Jenkins credentials</a> are secrets saved in Jenkins (Manage Jenkins, Credentials) under an ID you choose. A <a class="term" href="glossary.html#jenkinsfile">Jenkinsfile</a> refers only to the ID, so the file can live in a public repository. Jenkins masks the values in build logs. This project uses three: a GitHub token, a Docker Hub token, and a kubeconfig file for the cluster. The Groq key is not in Jenkins at all; it goes straight into the cluster as a <a class="term" href="glossary.html#k8s-secret">Kubernetes Secret</a>.</p>
+</details>
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Map of the four secrets: github-token (username and password kind) used by checkout and commit stages; dockerhub-token used by the push stage; kubeconfig secret file used by the sync stage; the Groq key stored as a Kubernetes Secret and read by the pods.">
+  <text class="title" x="380" y="22" text-anchor="middle">Four secrets, four places they are used</text>
+  <rect class="box-warn" x="10" y="44" width="200" height="44" rx="8"/><text x="110" y="71" text-anchor="middle">github-token</text>
+  <rect class="box-warn" x="10" y="98" width="200" height="44" rx="8"/><text x="110" y="125" text-anchor="middle">dockerhub-token</text>
+  <rect class="box-warn" x="10" y="152" width="200" height="44" rx="8"/><text x="110" y="179" text-anchor="middle">kubeconfig (secret file)</text>
+  <rect class="box-warn" x="10" y="206" width="200" height="34" rx="8"/><text x="110" y="228" text-anchor="middle">Groq API key</text>
+  <rect class="box" x="300" y="44" width="200" height="44" rx="8"/><text class="small" x="400" y="71" text-anchor="middle">checkout + commit/push stages</text>
+  <rect class="box" x="300" y="98" width="200" height="44" rx="8"/><text class="small" x="400" y="125" text-anchor="middle">push image stage</text>
+  <rect class="box" x="300" y="152" width="200" height="44" rx="8"/><text class="small" x="400" y="179" text-anchor="middle">argocd login + sync stage</text>
+  <rect class="box-ok" x="300" y="206" width="200" height="34" rx="8"/><text class="small" x="400" y="228" text-anchor="middle">Secret groq-api-secret</text>
+  <rect class="box-info" x="560" y="98" width="190" height="98" rx="8"/>
+  <text x="655" y="128" text-anchor="middle">Jenkins</text>
+  <text class="small" x="655" y="150" text-anchor="middle">refers by ID only,</text>
+  <text class="small" x="655" y="168" text-anchor="middle">masks values in logs</text>
+  <rect class="box-ok" x="560" y="206" width="190" height="34" rx="8"/><text class="small" x="655" y="228" text-anchor="middle">pods: env GROQ_API_KEY</text>
+  <path class="arrow" d="M212,66 H298"/>
+  <path class="arrow" d="M212,120 H298"/>
+  <path class="arrow" d="M212,174 H298"/>
+  <path class="arrow" d="M212,223 H298"/>
+  <path class="line dashed" d="M502,66 L558,130"/>
+  <path class="line dashed" d="M502,120 L558,140"/>
+  <path class="line dashed" d="M502,174 L558,160"/>
+  <path class="arrow-ok" d="M502,223 H558"/>
+</svg>
+<figcaption>Revoke all four when you finish (the video only deletes the VM and the Docker Hub repository). <strong>None of them belongs in Git, in a Dockerfile or in a chat.</strong></figcaption>
+</figure>
+
+<h3>How Argo CD decides to deploy</h3>
+<details class="primer"><summary>New to Argo CD? An Application compares Git with the cluster</summary>
+<p>You tell Argo CD what to deploy with an <a class="term" href="glossary.html#argocd-application">Application</a>: a repository URL, a branch, a folder of manifests and a target namespace. Argo CD renders the folder and compares it with what runs in the cluster. If they match the app is <em>Synced</em>; if Git changed it is <em>OutOfSync</em>, and with an automatic <a class="term" href="glossary.html#sync-policy">sync policy</a> Argo CD applies the change (it checks Git about every three minutes, or at once when told with <code>argocd app sync</code>). With <a class="term" href="glossary.html#self-heal">self heal</a>, manual changes in the cluster are reverted to match Git. Health is separate: <em>Healthy</em> means the pods are running and ready.</p>
+</details>
+<figure class="diagram">
+<svg viewBox="0 0 760 240" role="img" aria-label="Argo CD reconciliation loop: read manifests from Git at main/manifests, compare with live objects in namespace argocd, if different apply (sync), then report Synced and Healthy; repeat every few minutes or on argocd app sync.">
+  <text class="title" x="380" y="22" text-anchor="middle">The loop Argo CD runs for the Application "study"</text>
+  <rect class="box2" x="20" y="90" width="150" height="60" rx="8"/>
+  <text x="95" y="116" text-anchor="middle">Git: main</text>
+  <text class="small" x="95" y="136" text-anchor="middle">manifests/</text>
+  <rect class="box-info" x="220" y="90" width="150" height="60" rx="8"/>
+  <text x="295" y="116" text-anchor="middle">compare</text>
+  <text class="small" x="295" y="136" text-anchor="middle">desired vs live</text>
+  <rect class="box-warn" x="420" y="40" width="150" height="54" rx="8"/>
+  <text x="495" y="64" text-anchor="middle">OutOfSync</text>
+  <text class="small" x="495" y="82" text-anchor="middle">apply (sync)</text>
+  <rect class="box-ok" x="420" y="146" width="150" height="54" rx="8"/>
+  <text x="495" y="170" text-anchor="middle">Synced</text>
+  <text class="small" x="495" y="188" text-anchor="middle">nothing to do</text>
+  <rect class="box-ok" x="610" y="90" width="140" height="60" rx="8"/>
+  <text x="680" y="116" text-anchor="middle">namespace</text>
+  <text class="small" x="680" y="136" text-anchor="middle">argocd: pods</text>
+  <path class="arrow" d="M172,120 H218"/>
+  <path class="arrow-accent" d="M372,110 L418,70"/>
+  <path class="arrow-ok" d="M372,130 L418,170"/>
+  <path class="arrow-accent" d="M572,67 L640,88"/>
+  <path class="line dashed" d="M680,152 V220 H95 V152"/>
+  <text class="small" x="390" y="214" text-anchor="middle">every ~3 minutes, or at once on "argocd app sync study"</text>
+</svg>
+<figcaption>Argo CD only notices a change in Git. <strong>A new image pushed with the same tag changes nothing in Git, so nothing is deployed: this is the <code>:latest</code> problem of lecture 229.</strong></figcaption>
+</figure>
+
+<h3>The Jenkinsfile grows over four lectures</h3>
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Evolution of the Jenkinsfile: lecture 225 only checkout; lecture 226 adds build and push with tag latest; lecture 229 adds install kubectl and argocd and sync; lecture 230 adds the BUILD_NUMBER tag, the sed update and the commit stage.">
+  <text class="title" x="380" y="22" text-anchor="middle">Stages switched on, lecture by lecture</text>
+  <text class="label" x="10" y="64">225</text>
+  <text class="label" x="10" y="114">226</text>
+  <text class="label" x="10" y="164">229</text>
+  <text class="label" x="10" y="214">230</text>
+  <rect class="box-ok" x="50" y="44" width="90" height="32" rx="6"/><text class="small" x="95" y="65" text-anchor="middle">checkout</text>
+  <rect class="box-ok" x="50" y="94" width="90" height="32" rx="6"/><text class="small" x="95" y="115" text-anchor="middle">checkout</text>
+  <rect class="box-ok" x="146" y="94" width="110" height="32" rx="6"/><text class="small" x="201" y="115" text-anchor="middle">build :latest</text>
+  <rect class="box-ok" x="262" y="94" width="110" height="32" rx="6"/><text class="small" x="317" y="115" text-anchor="middle">push :latest</text>
+  <rect class="box-ok" x="50" y="144" width="90" height="32" rx="6"/><text class="small" x="95" y="165" text-anchor="middle">checkout</text>
+  <rect class="box-ok" x="146" y="144" width="110" height="32" rx="6"/><text class="small" x="201" y="165" text-anchor="middle">build</text>
+  <rect class="box-ok" x="262" y="144" width="110" height="32" rx="6"/><text class="small" x="317" y="165" text-anchor="middle">push</text>
+  <rect class="box-info" x="378" y="144" width="170" height="32" rx="6"/><text class="small" x="463" y="165" text-anchor="middle">install kubectl + argocd</text>
+  <rect class="box-info" x="554" y="144" width="110" height="32" rx="6"/><text class="small" x="609" y="165" text-anchor="middle">argocd sync</text>
+  <rect class="box-ok" x="50" y="194" width="90" height="32" rx="6"/><text class="small" x="95" y="215" text-anchor="middle">checkout</text>
+  <rect class="box-warn" x="146" y="194" width="110" height="32" rx="6"/><text class="small" x="201" y="215" text-anchor="middle">build vN</text>
+  <rect class="box-warn" x="262" y="194" width="110" height="32" rx="6"/><text class="small" x="317" y="215" text-anchor="middle">push vN</text>
+  <rect class="box-warn" x="378" y="194" width="80" height="32" rx="6"/><text class="small" x="418" y="215" text-anchor="middle">sed tag</text>
+  <rect class="box-warn" x="464" y="194" width="84" height="32" rx="6"/><text class="small" x="506" y="215" text-anchor="middle">git push</text>
+  <rect class="box-info" x="554" y="194" width="90" height="32" rx="6"/><text class="small" x="599" y="215" text-anchor="middle">install</text>
+  <rect class="box-info" x="650" y="194" width="100" height="32" rx="6"/><text class="small" x="700" y="215" text-anchor="middle">argocd sync</text>
+</svg>
+<figcaption>The presenter works by commenting stages out and back in. <strong>Seven stages in the end: three for CI, two for GitOps, two for telling Argo CD to sync at once.</strong></figcaption>
+</figure>
+
+<h2>What you will do</h2>
+<ul>
+<li>Create a GCP VM and install Docker Engine, Minikube and kubectl (lecture 223).</li>
+<li>Run Jenkins as a container on the Minikube network, unlock it and add plugins (lecture 224).</li>
+<li>Connect Jenkins to GitHub with a token and run a first pipeline that only checks out (lecture 225).</li>
+<li>Build the image and push it to Docker Hub from Jenkins (lecture 226).</li>
+<li>Install Argo CD and open its UI (lecture 227), give Jenkins a kubeconfig (lecture 228), create the Secret and the Argo CD Application and deploy (lecture 229).</li>
+<li>Add a GitHub webhook and automatic image tags, then clean up (lecture 230).</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 130" role="img" aria-label="Timeline of lectures 223 to 230: 223 VM 15 minutes, 224 Jenkins 10, 225 GitHub 12, 226 Docker Hub 9, 227 Argo CD part 1 8, 228 part 2 14, 229 part 3 22, 230 webhooks 16">
+  <text class="title" x="380" y="22" text-anchor="middle">Lectures 223 to 230 at a glance</text>
+  <path class="line" d="M40,64 H720"/>
+  <circle class="dot" cx="60" cy="64" r="8"/>
+  <circle class="dot" cx="150" cy="64" r="8"/>
+  <circle class="dot" cx="240" cy="64" r="8"/>
+  <circle class="dot" cx="330" cy="64" r="8"/>
+  <circle class="dot-info" cx="420" cy="64" r="8"/>
+  <circle class="dot-info" cx="510" cy="64" r="8"/>
+  <circle class="dot-info" cx="600" cy="64" r="8"/>
+  <circle class="dot-ok" cx="690" cy="64" r="8"/>
+  <text class="label" x="60" y="44" text-anchor="middle">223 · 15</text>
+  <text class="label" x="150" y="44" text-anchor="middle">224 · 10</text>
+  <text class="label" x="240" y="44" text-anchor="middle">225 · 12</text>
+  <text class="label" x="330" y="44" text-anchor="middle">226 · 9</text>
+  <text class="label" x="420" y="44" text-anchor="middle">227 · 8</text>
+  <text class="label" x="510" y="44" text-anchor="middle">228 · 14</text>
+  <text class="label" x="600" y="44" text-anchor="middle">229 · 22</text>
+  <text class="label" x="690" y="44" text-anchor="middle">230 · 16</text>
+  <text class="small" x="60" y="94" text-anchor="middle">VM</text>
+  <text class="small" x="150" y="94" text-anchor="middle">Jenkins</text>
+  <text class="small" x="240" y="94" text-anchor="middle">GitHub</text>
+  <text class="small" x="330" y="94" text-anchor="middle">Docker Hub</text>
+  <text class="small" x="420" y="94" text-anchor="middle">Argo CD 1</text>
+  <text class="small" x="510" y="94" text-anchor="middle">Argo CD 2</text>
+  <text class="small" x="600" y="94" text-anchor="middle">Argo CD 3</text>
+  <text class="small" x="690" y="94" text-anchor="middle">webhook</text>
+</svg>
+<figcaption>Minutes per lecture, from the subtitles. <strong>Budget about two hours plus waiting time for installs; keep the VM running between lectures only while you work (it costs roughly USD 0.15 an hour).</strong></figcaption>
+</figure>
+
+<h2>Lesson by lesson</h2>
+
+<h3>Lecture 223 · Setup GCP VM Instance</h3>
+<p>The presenter first checks that the Dockerfile and the <code>manifests</code> folder are pushed, because the VM will clone the repository. In the Google Cloud console (new accounts get USD 300 of free credit) he creates a VM under Compute Engine, VM instances, Create instance.</p>
+<ol class="steps">
+<li>Name, region and zone: defaults are fine. Machine: series <strong>E2</strong>, type <strong>e2-standard-4</strong> (4 vCPU, 16 GB).</li>
+<li>OS and storage: <strong>Ubuntu</strong>, <strong>Ubuntu 24.04 LTS</strong> (x86/64), disk <strong>150 GB</strong> (the course's written notes say 256; 150 is plenty).</li>
+<li>Networking: tick <strong>Allow HTTP</strong>, <strong>Allow HTTPS</strong>, load balancer health checks, and enable <strong>IP forwarding</strong>. Create.</li>
+<li>Click <strong>SSH</strong> next to the VM to open a terminal in the browser. Paste with right-click, Paste.</li>
+</ol>
+<pre data-file="VM terminal" data-lang="sh" data-tag="lecture 223"><code># Lecture 223, in the browser SSH window of the VM (paste with right-click &gt; Paste, not Ctrl+V)
+git clone https://github.com/&lt;your-user&gt;/STUDY-BUDDY-AI.git
+ls
+cd STUDY-BUDDY-AI</code></pre>
+<p>Then he installs Docker Engine from docs.docker.com (two blocks: add the apt repository, install the packages), runs the post-install steps so Docker works without <code>sudo</code>, and makes Docker start on boot:</p>
+<pre data-file="VM terminal" data-lang="sh" data-tag="lecture 223 · docs.docker.com"><code># Step 1 (docs.docker.com, "Install using the apt repository"): add Docker's apt repository
+sudo apt update
+sudo apt install ca-certificates curl
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+
+sudo tee /etc/apt/sources.list.d/docker.sources &lt;&lt;EOT
+Types: deb
+URIs: https://download.docker.com/linux/ubuntu
+Suites: $(. /etc/os-release &amp;&amp; echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc
+EOT
+
+sudo apt update
+
+# Step 2: install Docker Engine and its plugins (answer Y)
+sudo apt install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+# Test (still needs sudo at this point)
+sudo docker run hello-world</code></pre>
+<pre data-file="VM terminal" data-lang="sh" data-tag="lecture 223"><code># docs.docker.com, "Post-installation steps for Linux": run Docker without sudo
+sudo groupadd docker
+sudo usermod -aG docker $USER
+newgrp docker
+docker run hello-world
+
+# Start Docker and containerd automatically when the VM boots
+sudo systemctl enable docker.service
+sudo systemctl enable containerd.service
+
+# Verify
+systemctl status docker
+docker ps
+docker ps -a</code></pre>
+<p>Minikube needs Docker first (it runs the cluster as a Docker container) and at least 2 CPUs, 2 GB of memory and 20 GB of disk. kubectl comes from snap:</p>
+<pre data-file="VM terminal" data-lang="sh" data-tag="lecture 223 · minikube.sigs.k8s.io"><code># minikube.sigs.k8s.io/docs/start: Linux, x86-64, Stable, Binary download
+curl -LO https://github.com/kubernetes/minikube/releases/latest/download/minikube-linux-amd64
+sudo install minikube-linux-amd64 /usr/local/bin/minikube &amp;&amp; rm minikube-linux-amd64
+
+# Start a one-node Kubernetes cluster (it runs as a Docker container)
+minikube start
+
+# Verify
+minikube status
+minikube kubectl -- get nodes
+minikube kubectl -- cluster-info
+docker ps</code></pre>
+<pre data-file="VM terminal" data-lang="sh" data-tag="lecture 223"><code># kubernetes.io "Install kubectl on Linux", section "Install using other package management" (snap)
+sudo snap install kubectl --classic
+kubectl version --client
+
+# kubectl reads ~/.kube/config, which minikube start wrote, so this works too:
+kubectl get nodes</code></pre>
+<pre data-file="VM terminal" data-lang="sh" data-tag="end of lecture 223"><code># Lecture 223: the three tools are ready when all of these answer
+systemctl status docker      # active (running); press q (or Ctrl+C) to leave
+docker ps -a                 # the hello-world container, Exited
+kubectl version --client
+minikube status              # host, kubelet, apiserver: Running; kubeconfig: Configured</code></pre>
+<h4>What you should see</h4>
+<p><code>minikube status</code> lists <em>host: Running, kubelet: Running, apiserver: Running, kubeconfig: Configured</em>. <code>docker ps</code> shows one container named <code>minikube</code>.</p>
+<div class="callout warn"><p><strong>Common mistakes.</strong> <code>newgrp docker</code> opens a new shell; if <code>docker ps</code> still says "permission denied", close the SSH window and open a new one. <code>minikube start</code> as root fails with a "driver should not be used with root privileges" error: run it as your normal user.</p></div>
+
+<h3>Lecture 224 · Jenkins Setup for Continuous Integration</h3>
+<p>Jenkins runs as a Docker container on the VM. The presenter checks the Docker networks (Minikube created one called <code>minikube</code>), then starts Jenkins on that network. Two mounts give Jenkins the VM's Docker: the socket and the <code>docker</code> program.</p>
+<pre data-file="VM terminal" data-lang="sh" data-tag="lecture 224"><code># Which Docker networks exist? minikube start created one called "minikube".
+docker network ls
+
+# Run Jenkins as a container on the same network as Minikube
+docker run -d --name jenkins \
+  -p 8080:8080 \
+  -p 50000:50000 \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v $(which docker):/usr/bin/docker \
+  -u root \
+  -e DOCKER_GID=$(getent group docker | cut -d: -f3) \
+  --network minikube \
+  jenkins/jenkins:lts</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Option</th><th>What it does &amp; why</th></tr>
+<tr><td><code>-p 8080:8080</code>, <code>-p 50000:50000</code></td><td>The web UI, and the port Jenkins agents use (not needed here).</td></tr>
+<tr><td><code>-v /var/run/docker.sock:/var/run/docker.sock</code></td><td>The <a class="term" href="glossary.html#docker-socket">Docker socket</a>: <code>docker build</code> inside Jenkins talks to the VM's Docker Engine. Whoever controls this socket controls the VM, so keep Jenkins private.</td></tr>
+<tr><td><code>-v $(which docker):/usr/bin/docker</code></td><td>Lends the VM's <code>docker</code> program to the container.</td></tr>
+<tr><td><code>-u root</code>, <code>DOCKER_GID</code></td><td>Runs as root so it may use the socket (and install tools in lecture 229).</td></tr>
+<tr><td><code>--network minikube</code></td><td>Same network as the cluster, so <code>https://192.168.49.2:8443</code> is reachable from Jenkins.</td></tr>
+</table></div>
+<p>Opening <code>http://VM_EXTERNAL_IP:8080</code> fails the first time: GCP blocks the port. The presenter creates a firewall rule in VPC network, Firewall: ingress, allow, all instances, source <code>0.0.0.0/0</code>, all protocols and ports.</p>
+<div class="callout warn"><p><strong>Safer firewall rule.</strong> "All ports from everywhere" exposes Jenkins (which can run any command on the VM through the Docker socket) to the whole internet. Open only the three ports this project uses, only to your own IP (search "what is my IP" to find it):</p></div>
+<pre data-file="Cloud Shell" data-lang="sh" data-tag="not in the video · narrower rule"><code># Not in the video: the console rule opens ALL ports to the whole internet. This opens only Jenkins (8080),
+# the Argo CD UI (31704) and the app (9090), and only for your own IP. Run it in Cloud Shell; replace &lt;YOUR_PUBLIC_IP&gt;.
+gcloud compute firewall-rules create allow-study-buddy \
+  --network=default --direction=INGRESS --action=ALLOW \
+  --rules=tcp:8080,tcp:31704,tcp:9090 \
+  --source-ranges=&lt;YOUR_PUBLIC_IP&gt;/32</code></pre>
+<p>Unlock Jenkins with the password from its log, choose <strong>Install suggested plugins</strong>, create the admin user, and keep the URL. Then Manage Jenkins, Plugins, Available: install <strong>Docker</strong>, <strong>Docker Pipeline</strong> and <strong>Kubernetes</strong>.</p>
+<pre data-file="VM terminal" data-lang="sh" data-tag="lecture 224"><code># Lecture 224: is Jenkins running, and what is the first-login password?
+docker ps
+docker logs jenkins          # the password is printed between two lines of asterisks</code></pre>
+<pre data-file="VM terminal" data-lang="sh" data-tag="lecture 224"><code># Lecture 224: inside the Jenkins container (the course does this in every project; this pipeline does not use Python)
+docker exec -it jenkins bash
+apt update -y
+apt install -y python3
+python3 --version
+ln -s /usr/bin/python3 /usr/bin/python
+python --version
+apt install -y python3-pip
+apt install -y python3-venv
+exit
+
+# back on the VM: restart Jenkins so it picks up the new plugins
+docker restart jenkins</code></pre>
+<div class="callout"><p><strong>Good to know.</strong> The Python installation inside Jenkins is a habit from other projects of the course; this pipeline never runs Python in Jenkins (Python runs inside the image). It does no harm. The restart at the end is what matters, so the new plugins load.</p></div>
+
+<h3>Lecture 225 · GitHub Integration with Jenkins</h3>
+<p>Jenkins needs to read (and later write) your repository. The presenter creates a GitHub <a class="term" href="glossary.html#personal-access-token">personal access token</a> (classic) under Settings, Developer settings, ticking repo, workflow and several admin scopes. In Jenkins: Manage Jenkins, Credentials, global, Add credentials: kind <strong>Username with password</strong>, username = your GitHub user, password = the token, ID <code>github-token</code>.</p>
+<div class="callout warn"><p><strong>Smaller token.</strong> The admin scopes are not needed. A classic token with only <code>repo</code> works; better, a fine-grained token limited to this one repository with <em>Contents: Read and write</em> (needed for the commit stage of lecture 230). Give it an expiry date.</p></div>
+<p>Then: New Item, name "Study Buddy AI", type <strong>Pipeline</strong>. Under Pipeline choose <strong>Pipeline script from SCM</strong>, SCM Git, your repository URL, credential <code>github-token</code>, branch <code>*/main</code>, script path <code>Jenkinsfile</code>. The checkout line can be generated with Pipeline Syntax, "checkout: Check out from version control". The presenter copies the full Jenkinsfile from his repository and comments out everything after the first stage:</p>
+<pre data-file="Jenkinsfile" data-lang="groovy" data-tag="As in the video (lecture 225)"><code>pipeline {
+    agent any
+    // environment {
+    //     DOCKER_HUB_REPO = "dataguru97/llmops"
+    //     DOCKER_HUB_CREDENTIALS_ID = "dockerhub-token"
+    // }
+    stages {
+        stage('Checkout Github') {
+            steps {
+                echo 'Checking out code from GitHub...'
+                checkout scmGit(branches: [[name: '*/main']], extensions: [], userRemoteConfigs: [[credentialsId: 'github-token', url: 'https://github.com/data-guru0/STUDY-BUDDY-AI.git']])
+            }
+        }        
+        // stage('Build Docker Image') {
+        //     steps {
+        //         script {
+        //             echo 'Building Docker image...'
+        //             dockerImage = docker.build("${DOCKER_HUB_REPO}:latest")
+        //         }
+        //     }
+        // }
+        // stage('Push Image to DockerHub') {
+        //     steps {
+        //         script {
+        //             echo 'Pushing Docker image to DockerHub...'
+        //             docker.withRegistry('https://registry.hub.docker.com' , "${DOCKER_HUB_CREDENTIALS_ID}") {
+        //                 dockerImage.push('latest')
+        //             }
+        //         }
+        //     }
+        // }
+        // stage('Install Kubectl &amp; ArgoCD CLI Setup') {
+        //     steps {
+        //         sh '''
+        //         echo 'installing Kubectl &amp; ArgoCD cli...'
+        //         curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+        //         chmod +x kubectl
+        //         mv kubectl /usr/local/bin/kubectl
+        //         curl -sSL -o /usr/local/bin/argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+        //         chmod +x /usr/local/bin/argocd
+        //         '''
+        //     }
+        // }
+        // stage('Apply Kubernetes &amp; Sync App with ArgoCD') {
+        //     steps {
+        //         script {
+        //             kubeconfig(credentialsId: 'kubeconfig', serverUrl: 'https://192.168.49.2:8443') {
+        //                 sh '''
+        //                 argocd login 104.197.241.164:31704 --username admin --password $(kubectl get secret -n argocd argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d) --insecure
+        //                 argocd app sync gitopsapp
+        //                 '''
+        //             }
+        //         }
+        //     }
+        // }
+    }
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-2</td><td><code>pipeline { agent any</code></td><td>A <a class="term" href="glossary.html#declarative-pipeline">declarative pipeline</a> that may run on any agent: here, the Jenkins container itself.</td></tr>
+<tr><td>3-6</td><td><code>// environment { ... }</code></td><td>Commented out for now; <code>//</code> starts a comment in <a class="term" href="glossary.html#groovy">Groovy</a>.</td></tr>
+<tr><td>8-12</td><td><code>stage('Checkout Github') { ... checkout scmGit(branches: [[name: '*/main']], ..., credentialsId: 'github-token', url: '...') }</code></td><td>Clones the main branch with the token. Replace the URL with yours.</td></tr>
+</table></div>
+<p>The Jenkinsfile is written in VS Code, pushed, and pulled on the VM clone. Pushing from the VM asks for a password: that is the GitHub token.</p>
+<pre data-file="VM terminal" data-lang="sh" data-tag="lecture 225"><code># Lecture 225, on the VM clone: tell Git who you are, then bring in the Jenkinsfile you pushed from the laptop
+git config --global user.email "you@example.com"
+git config --global user.name "&lt;your-github-user&gt;"
+git pull --no-rebase origin main
+# when you change files on the VM and push, the password Git asks for is the GitHub token, not your password
+git add .
+git commit -m "commit"
+git push origin main</code></pre>
+<h4>What you should see</h4>
+<p><strong>Build Now</strong> gives a green build; the job's Workspace lists the repository files.</p>
+<div class="callout warn"><p><strong>Good to know: a 60 MB file in the repository.</strong> In the repository history, the commit of this lecture also added a <code>kubectl</code> program file (it was downloaded into the project folder on the VM and then committed by <code>git add .</code>); it was deleted two days later. Run <code>git status</code> before <code>git add .</code> on the VM.</p></div>
+
+<h3>Lecture 226 · Build and Push Image to DockerHub</h3>
+<p>The presenter adds a Docker tool in Manage Jenkins, Tools (name "Docker", install automatically from docker.com). On Docker Hub he creates a public repository <code>studybuddy</code> and a personal access token (Account settings, Personal access tokens: Read, Write, Delete; no expiry), stored in Jenkins as a Username with password credential with ID <code>dockerhub-token</code>. He uncomments the environment block and the build and push stages, and sets the Deployment's image to his Docker Hub repository with the tag <code>latest</code>.</p>
+<pre data-file="Jenkinsfile" data-lang="groovy" data-tag="As in the video (lecture 226)"><code>pipeline {
+    agent any
+    environment {
+        DOCKER_HUB_REPO = "dataguru97/studybuddy"
+        DOCKER_HUB_CREDENTIALS_ID = "dockerhub-token"
+    }
+    stages {
+        stage('Checkout Github') {
+            steps {
+                echo 'Checking out code from GitHub...'
+                checkout scmGit(branches: [[name: '*/main']], extensions: [], userRemoteConfigs: [[credentialsId: 'github-token', url: 'https://github.com/data-guru0/STUDY-BUDDY-AI.git']])
+            }
+        }        
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    echo 'Building Docker image...'
+                    dockerImage = docker.build("${DOCKER_HUB_REPO}:latest")
+                }
+            }
+        }
+        stage('Push Image to DockerHub') {
+            steps {
+                script {
+                    echo 'Pushing Docker image to DockerHub...'
+                    docker.withRegistry('https://registry.hub.docker.com' , "${DOCKER_HUB_CREDENTIALS_ID}") {
+                        dockerImage.push('latest')
+                    }
+                }
+            }
+        }
+        // stage('Install Kubectl &amp; ArgoCD CLI Setup') {
+        //     steps {
+        //         sh '''
+        //         echo 'installing Kubectl &amp; ArgoCD cli...'
+        //         curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+        //         chmod +x kubectl
+        //         mv kubectl /usr/local/bin/kubectl
+        //         curl -sSL -o /usr/local/bin/argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+        //         chmod +x /usr/local/bin/argocd
+        //         '''
+        //     }
+        // }
+        // stage('Apply Kubernetes &amp; Sync App with ArgoCD') {
+        //     steps {
+        //         script {
+        //             kubeconfig(credentialsId: 'kubeconfig', serverUrl: 'https://192.168.49.2:8443') {
+        //                 sh '''
+        //                 argocd login 104.197.241.164:31704 --username admin --password $(kubectl get secret -n argocd argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d) --insecure
+        //                 argocd app sync gitopsapp
+        //                 '''
+        //             }
+        //         }
+        //     }
+        // }
+    }
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-6</td><td><code>environment { DOCKER_HUB_REPO = "..."; DOCKER_HUB_CREDENTIALS_ID = "dockerhub-token" }</code></td><td>Values every stage can use as <code>${...}</code>. Use your Docker Hub user in the repository name.</td></tr>
+<tr><td>15-22</td><td><code>dockerImage = docker.build("${DOCKER_HUB_REPO}:latest")</code></td><td>The Docker Pipeline plugin's <code>docker.build</code>: runs <code>docker build</code> on the checked-out folder and keeps a handle to the image. Inside <code>script { }</code> because it assigns a variable.</td></tr>
+<tr><td>23-32</td><td><code>docker.withRegistry('https://registry.hub.docker.com', "${DOCKER_HUB_CREDENTIALS_ID}") { dockerImage.push('latest') }</code></td><td>Logs in to Docker Hub with the token for the duration of the block, then pushes.</td></tr>
+</table></div>
+<pre data-file="manifests/deployment.yaml" data-lang="yaml" data-tag="image line set to your Docker Hub repository with :latest in this lecture"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llmops-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: llmops-app
+  template:
+    metadata:
+      labels:
+        app: llmops-app
+    spec:
+      containers:
+      - name: llmops-app
+        image: dataguru97/llmops:latest
+        ports:
+        - containerPort: 8501
+        env:
+        - name: GROQ_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: groq-api-secret
+              key: GROQ_API_KEY</code></pre>
+<pre data-file="laptop, then VM terminal" data-lang="sh" data-tag="lectures 226-229"><code># Lectures 226-229, every time you change a file in VS Code: push from the laptop ...
+git add .
+git commit -m "Add Docker build and push stages"
+git push origin main
+# ... and, in the VM terminal, inside the repo folder:
+git pull origin main</code></pre>
+<h4>What you should see</h4>
+<p>A green build and, on Docker Hub, the repository with tag <code>latest</code> (about 318 MB compressed in the video).</p>
+<div class="callout"><p><strong>Good to know.</strong> The Docker tool configured under Manage Jenkins, Tools is never used: the Jenkinsfile has no <code>tools { }</code> block, and <code>docker.build</code> uses the <code>docker</code> program mounted from the VM. Leaving it configured is harmless. For the Docker Hub token, choose an expiry date and only Read and Write.</p></div>
+
+<h3>Lecture 227 · ArgoCD Setup - Part 1</h3>
+<p>Argo CD is installed into the cluster from its official manifest, into its own <a class="term" href="glossary.html#namespace">namespace</a>.</p>
+<pre data-file="VM terminal" data-lang="sh" data-tag="lecture 227"><code># Lecture 227, VM terminal
+kubectl get namespace
+kubectl create ns argocd
+kubectl get namespace
+
+kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+
+# wait until every pod shows 1/1 Running (run it again until they do)
+kubectl get all -n argocd
+
+# argocd-server is ClusterIP (inside the cluster only)
+kubectl get svc -n argocd</code></pre>
+<p>The <code>argocd-server</code> service is <a class="term" href="glossary.html#clusterip">ClusterIP</a>, reachable only inside the cluster. The presenter opens it in the vim editor, changes <code>type: ClusterIP</code> to <code>type: NodePort</code> (press <kbd>i</kbd> to edit, <kbd>Esc</kbd> then <code>:wq!</code> to save), and then forwards port 31704 on all of the VM's addresses to it:</p>
+<pre data-file="VM terminal" data-lang="sh" data-tag="lecture 227"><code># Lecture 227: change argocd-server to NodePort in the editor (type: ClusterIP -&gt; type: NodePort, then Esc :wq!)
+kubectl edit svc argocd-server -n argocd
+# same change in one command, no editor (not in the video):
+kubectl patch svc argocd-server -n argocd -p '{"spec": {"type": "NodePort"}}'
+kubectl get svc -n argocd
+
+# open the UI from your browser: this terminal stays busy while it runs
+kubectl port-forward --address 0.0.0.0 service/argocd-server 31704:80 -n argocd</code></pre>
+<p>Open <code>https://VM_EXTERNAL_IP:31704</code>, accept the certificate warning (Argo CD uses a self-signed certificate), and log in as <code>admin</code>. The password is in a Secret; read it in a second SSH window, because the first is busy with the port-forward:</p>
+<pre data-file="second VM terminal" data-lang="sh" data-tag="lecture 227"><code># Lecture 227, in a SECOND SSH window: the admin password (user name: admin)
+kubectl get secret -n argocd argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d; echo</code></pre>
+<div class="callout"><p><strong>Good to know.</strong> With the port-forward in place, the NodePort change is not actually needed (port-forward works with ClusterIP too). It does no harm, and the course keeps it. Note that forwarding to <code>0.0.0.0</code> makes the UI reachable by anyone who can reach that port: another reason for the narrow firewall rule.</p></div>
+
+<h3>Lecture 228 · ArgoCD Setup - Part 2</h3>
+<p>Jenkins will run <code>kubectl</code> against the cluster, so it needs the cluster's address and keys: a <a class="term" href="glossary.html#kubeconfig">kubeconfig</a> file. Minikube wrote one to <code>~/.kube/config</code>, but it points to three certificate files on the VM's disk that Jenkins cannot see. The presenter copies the file to Notepad, renames <code>certificate-authority</code>, <code>client-certificate</code> and <code>client-key</code> to the same names with <code>-data</code> appended, and replaces each file path with the file's content in <a class="term" href="glossary.html#base64">base64</a>:</p>
+<pre data-file="VM terminal" data-lang="sh" data-tag="lecture 228"><code># Lecture 228: where kubectl keeps its settings
+cd ~
+ls -la
+ls -la .kube/
+cat .kube/config
+kubectl cluster-info          # "Kubernetes control plane is running at https://192.168.49.2:8443"</code></pre>
+<pre data-file="VM terminal" data-lang="sh" data-tag="lecture 228"><code># On the VM: print each certificate file as one long base64 line.
+# Replace &lt;your-vm-user&gt; with your Linux user name on the VM (the part before @ in the prompt).
+cat /home/&lt;your-vm-user&gt;/.minikube/ca.crt | base64 -w 0; echo
+cat /home/&lt;your-vm-user&gt;/.minikube/profiles/minikube/client.crt | base64 -w 0; echo
+cat /home/&lt;your-vm-user&gt;/.minikube/profiles/minikube/client.key | base64 -w 0; echo</code></pre>
+<p>He saves the result as a file named <code>kubeconfig</code> (no <code>.txt</code>; he uses Git Bash and <code>vi</code> for that) and adds it in Jenkins as a credential of kind <strong>Secret file</strong> with ID <code>kubeconfig</code>. kubectl can do the whole conversion in one command:</p>
+<pre data-file="VM terminal" data-lang="sh" data-tag="not in the video · same result"><code># Shortcut (not in the video): kubectl can embed the three files for you.
+# --minify keeps only the current context (minikube), --flatten replaces file paths with *-data fields.
+kubectl config view --flatten --minify &gt; ~/jenkins-kubeconfig
+# Download it to your laptop from the browser SSH window (gear icon &gt; Download file), path: jenkins-kubeconfig
+# Treat it like a password: it gives full control of the cluster. Delete the copy once it is in Jenkins.</code></pre>
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Kubeconfig conversion: the original file has three fields that are file paths (certificate-authority, client-certificate, client-key). The converted file has certificate-authority-data, client-certificate-data and client-key-data containing the base64 content, so it works on any machine, including inside Jenkins.">
+  <text class="title" x="380" y="22" text-anchor="middle">Why the kubeconfig must be converted for Jenkins</text>
+  <rect class="box" x="10" y="44" width="320" height="160" rx="8"/>
+  <text x="170" y="68" text-anchor="middle">~/.kube/config (VM)</text>
+  <text class="mono small" x="24" y="96">server: https://192.168.49.2:8443</text>
+  <text class="mono small" x="24" y="120">certificate-authority: /home/.../ca.crt</text>
+  <text class="mono small" x="24" y="144">client-certificate: .../client.crt</text>
+  <text class="mono small" x="24" y="168">client-key: .../client.key</text>
+  <text class="small bad" x="24" y="192">paths that exist only on the VM</text>
+  <rect class="box-ok" x="430" y="44" width="320" height="160" rx="8"/>
+  <text x="590" y="68" text-anchor="middle">kubeconfig (Jenkins secret file)</text>
+  <text class="mono small" x="444" y="96">server: https://192.168.49.2:8443</text>
+  <text class="mono small" x="444" y="120">certificate-authority-data: LS0t...</text>
+  <text class="mono small" x="444" y="144">client-certificate-data: LS0t...</text>
+  <text class="mono small" x="444" y="168">client-key-data: LS0t...</text>
+  <text class="small ok" x="444" y="192">self-contained: works anywhere</text>
+  <path class="arrow-accent" d="M332,124 H428"/>
+  <text class="small" x="380" y="114" text-anchor="middle">base64</text>
+</svg>
+<figcaption><code>LS0t</code> is how every base64-encoded certificate starts (it encodes <code>---</code>). <strong>The client key gives full control of the cluster: treat this file like a password, and never commit or share it.</strong></figcaption>
+</figure>
+<p>The pipeline syntax generator (snippet "kubeconfig: Setup Kubernetes CLI") would produce the step that uses it; the server URL comes from <code>kubectl cluster-info</code>. The given Jenkinsfile already contains it (next lecture).</p>
+
+<h3>Lecture 229 · ArgoCD Setup - Part 3</h3>
+<p>The longest Argo CD lecture: the last two stages of the pipeline, the repository in Argo CD, the Groq Secret, the Application, and two rounds of fixing errors.</p>
+<p><strong>1. Jenkinsfile.</strong> The presenter uncomments the last two stages:</p>
+<pre data-file="Jenkinsfile" data-lang="groovy" data-tag="As in the video (lecture 229)"><code>pipeline {
+    agent any
+    environment {
+        DOCKER_HUB_REPO = "dataguru97/studybuddy"
+        DOCKER_HUB_CREDENTIALS_ID = "dockerhub-token"
+    }
+    stages {
+        stage('Checkout Github') {
+            steps {
+                echo 'Checking out code from GitHub...'
+                checkout scmGit(branches: [[name: '*/main']], extensions: [], userRemoteConfigs: [[credentialsId: 'github-token', url: 'https://github.com/data-guru0/STUDY-BUDDY-AI.git']])
+            }
+        }        
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    echo 'Building Docker image...'
+                    dockerImage = docker.build("${DOCKER_HUB_REPO}:latest")
+                }
+            }
+        }
+        stage('Push Image to DockerHub') {
+            steps {
+                script {
+                    echo 'Pushing Docker image to DockerHub...'
+                    docker.withRegistry('https://registry.hub.docker.com' , "${DOCKER_HUB_CREDENTIALS_ID}") {
+                        dockerImage.push('latest')
+                    }
+                }
+            }
+        }
+        stage('Install Kubectl &amp; ArgoCD CLI Setup') {
+            steps {
+                sh '''
+                echo 'installing Kubectl &amp; ArgoCD cli...'
+                curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+                chmod +x kubectl
+                mv kubectl /usr/local/bin/kubectl
+                curl -sSL -o /usr/local/bin/argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+                chmod +x /usr/local/bin/argocd
+                '''
+            }
+        }
+        stage('Apply Kubernetes &amp; Sync App with ArgoCD') {
+            steps {
+                script {
+                    kubeconfig(credentialsId: 'kubeconfig', serverUrl: 'https://192.168.49.2:8443') {
+                        sh '''
+                        argocd login 34.45.193.5:31704 --username admin --password $(kubectl get secret -n argocd argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d) --insecure
+                        argocd app sync study
+                        '''
+                    }
+                }
+            }
+        }
+    }
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>32-43</td><td><code>stage('Install Kubectl &amp; ArgoCD CLI Setup')</code></td><td>Downloads the current <code>kubectl</code> and the <a class="term" href="glossary.html#argocd-cli">argocd CLI</a> into <code>/usr/local/bin</code> of the Jenkins container on every build. The presenter calls it a temporary fix; installing both once (<code>docker exec</code>) would make builds faster. It needs <code>-u root</code>.</td></tr>
+<tr><td>44-55</td><td><code>kubeconfig(credentialsId: 'kubeconfig', serverUrl: 'https://192.168.49.2:8443') { ... }</code></td><td>Writes the secret file to a temporary place and points <code>kubectl</code> at it for the block. (The newer Kubernetes CLI plugin step <code>withKubeConfig</code> does the same.)</td></tr>
+<tr><td>49</td><td><code>argocd login IP:31704 --username admin --password $(kubectl get secret ... | base64 -d) --insecure</code></td><td>Logs in to Argo CD through the VM's external IP and the port-forward of lecture 227 (which must be running). The password is read from the cluster rather than written into the file. <code>--insecure</code> accepts the self-signed certificate. Put your own VM IP here.</td></tr>
+<tr><td>50</td><td><code>argocd app sync study</code></td><td>Asks Argo CD to sync the Application named <code>study</code> now, instead of within three minutes.</td></tr>
+</table></div>
+
+<p><strong>2. Argo CD UI.</strong> Settings, Repositories, Connect repo: via HTTPS, type git, project default, your repository URL, username and the GitHub token. Status must show <em>Successful</em>.</p>
+<p><strong>3. The Secret</strong> with the Groq key, in the namespace where the app will run (<code>argocd</code>):</p>
+<pre data-file="VM terminal" data-lang="sh" data-tag="lecture 229"><code># Lecture 229: put the Groq key into the cluster as a Secret, in the namespace the app runs in (argocd).
+# Type your real key between the quotes in the VM terminal; never commit it.
+kubectl create secret generic groq-api-secret \
+  --from-literal=GROQ_API_KEY="&lt;your-groq-key&gt;" \
+  -n argocd
+
+# check that it exists (this shows the name, not the value)
+kubectl get secret groq-api-secret -n argocd</code></pre>
+<p><strong>4. The Application.</strong> Applications, New App: name <code>study</code>, project <code>default</code>, sync policy <strong>Automatic</strong> with <strong>Prune resources</strong> and <strong>Self heal</strong>; source: the repository, revision <code>main</code>, path <code>manifests</code>; destination: cluster URL <code>https://kubernetes.default.svc</code>, namespace <code>argocd</code>. Create. The same Application written as a file (not in the video; the guide's project keeps it in <code>argocd/application.yaml</code> and you can apply it with <code>kubectl apply -f</code> instead of clicking):</p>
+<pre data-file="argocd/application.yaml" data-lang="yaml" data-tag="not in the video · the form as YAML"><code># Not in the video: the Argo CD app of lecture 229 written as a file instead of clicked in the UI.
+# Apply once on the VM:  kubectl apply -f argocd/application.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: study
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/YOUR_GITHUB_USER/STUDY-BUDDY-AI.git
+    targetRevision: main
+    path: manifests
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Field</th><th>UI field</th><th>Meaning</th></tr>
+<tr><td><code>metadata.name: study</code></td><td>Application Name</td><td>The name <code>argocd app sync</code> uses.</td></tr>
+<tr><td><code>source.repoURL</code>, <code>targetRevision: main</code>, <code>path: manifests</code></td><td>Repository URL, Revision, Path</td><td>Which folder of which branch is the desired state.</td></tr>
+<tr><td><code>destination.server</code>, <code>namespace: argocd</code></td><td>Cluster URL, Namespace</td><td>The same cluster Argo CD runs in, and the namespace of the pods (where the Secret is).</td></tr>
+<tr><td><code>syncPolicy.automated.prune</code>, <code>selfHeal</code></td><td>Automatic, Prune resources, Self heal</td><td>Apply new commits; delete what was removed from Git; undo manual changes.</td></tr>
+</table></div>
+<p><strong>5. Run it.</strong> Push, pull on the VM, Build Now. The Application turns Synced and Healthy with a Deployment, a Service and two pods. Then open the app:</p>
+<pre data-file="VM terminals" data-lang="sh" data-tag="lecture 229"><code># Lecture 229: is the app running? (2/2 = both replicas ready)
+kubectl get deploy -n argocd
+kubectl get pods -n argocd
+
+# terminal 1 (the course runs it; a NodePort service does not need it):
+minikube tunnel
+
+# terminal 2: forward port 9090 on the VM to the Service, then open http://&lt;VM_EXTERNAL_IP&gt;:9090
+kubectl port-forward svc/llmops-service -n argocd --address 0.0.0.0 9090:80</code></pre>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="The two errors of lecture 229 and their fixes. Error 1: pods crash with SyntaxError f-string unmatched bracket because the image uses Python 3.10; fix the quotes. Then pushing a new image with tag latest changes nothing in Git so Argo CD does not redeploy; fix by using a new tag v5 in Jenkinsfile and deployment.yaml. Error 2 in helpers.py, same fix, tag v1.">
+  <text class="title" x="380" y="22" text-anchor="middle">Lecture 229's debugging, in order</text>
+  <rect class="box-bad" x="10" y="44" width="230" height="70" rx="8"/>
+  <text x="125" y="70" text-anchor="middle">pods: SyntaxError</text>
+  <text class="small" x="125" y="92" text-anchor="middle">f-string in application.py</text>
+  <rect class="box-ok" x="265" y="44" width="230" height="70" rx="8"/>
+  <text x="380" y="70" text-anchor="middle">single quotes inside</text>
+  <text class="small" x="380" y="92" text-anchor="middle">rebuild, push :latest</text>
+  <rect class="box-warn" x="520" y="44" width="230" height="70" rx="8"/>
+  <text x="635" y="70" text-anchor="middle">nothing changes</text>
+  <text class="small" x="635" y="92" text-anchor="middle">same manifest, no sync</text>
+  <rect class="box-ok" x="520" y="150" width="230" height="70" rx="8"/>
+  <text x="635" y="176" text-anchor="middle">tag v5 in Jenkinsfile</text>
+  <text class="small" x="635" y="198" text-anchor="middle">and deployment.yaml</text>
+  <rect class="box-bad" x="265" y="150" width="230" height="70" rx="8"/>
+  <text x="380" y="176" text-anchor="middle">pods: SyntaxError</text>
+  <text class="small" x="380" y="198" text-anchor="middle">f-string in helpers.py</text>
+  <rect class="box-ok" x="10" y="150" width="230" height="70" rx="8"/>
+  <text x="125" y="176" text-anchor="middle">fix quotes, tag v1</text>
+  <text class="small" x="125" y="198" text-anchor="middle">quiz works</text>
+  <path class="arrow" d="M242,79 H263"/>
+  <path class="arrow" d="M497,79 H518"/>
+  <path class="arrow" d="M635,116 V148"/>
+  <path class="arrow" d="M518,185 H497"/>
+  <path class="arrow" d="M263,185 H242"/>
+</svg>
+<figcaption>Both errors are the Python 3.10 f-string problem from lecture 221 (on 3.12 they would not exist). <strong>Read <code>kubectl logs</code> of a pod first; the traceback names the file and line.</strong></figcaption>
+</figure>
+<div class="callout warn"><p><strong>Video vs reality: "Argo CD caches images".</strong> When the fixed image was pushed under the same tag <code>latest</code>, nothing changed, and the presenter explains that Argo CD caches images. The actual reason: Argo CD compares Git with the cluster, and <code>deployment.yaml</code> still says <code>...:latest</code>, so the app is already Synced and nothing is applied; the running pods keep the image they pulled. (Kubernetes would pull <code>latest</code> again only for new pods.) A new tag changes the file in Git, which triggers a rollout. That is exactly why lecture 230 makes the tag change on every build. The repository history also shows an experiment with <code>imagePullPolicy: Always</code> that was dropped.</p></div>
+<div class="callout"><p><strong>Good to know.</strong> <code>minikube tunnel</code> is for LoadBalancer services; this Service is NodePort, and the port-forward alone is what makes the app reachable. After every rollout the old pods are gone, so restart the port-forward. Deploying the app into the <code>argocd</code> namespace works, but a separate namespace (for example <code>study-buddy</code>, with the Secret created there and the Application's destination changed) keeps Argo CD's own objects apart from your app's.</p></div>
+
+<h3>Lecture 230 · Webhooks, Remaining Stages and Cleanup</h3>
+<p><strong>Webhook.</strong> In the GitHub repository: Settings, Webhooks, Add webhook. Payload URL <code>http://VM_EXTERNAL_IP:8080/github-webhook/</code> (with the final slash), content type <code>application/json</code>, event "Just the push event". In the Jenkins job: Configure, Triggers, tick <strong>GitHub hook trigger for GITScm polling</strong>. A change of the page title and a push start build 7 without clicking Build Now.</p>
+<pre data-file="VS Code terminal" data-lang="sh" data-tag="lecture 230"><code># Lecture 230: change something visible (the title in application.py), push, and watch Jenkins start by itself
+git add .
+git commit -m "Change title"
+git push origin main</code></pre>
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Sequence after a push: developer pushes to GitHub; GitHub posts to the Jenkins webhook; Jenkins builds and pushes image vN to Docker Hub, rewrites the tag with sed and pushes a commit to GitHub, then runs argocd app sync; Argo CD reads Git and rolls the pods; pods pull vN from Docker Hub.">
+  <text class="title" x="380" y="22" text-anchor="middle">One push, end to end (lecture 230)</text>
+  <rect class="box" x="10" y="36" width="110" height="30" rx="6"/><text class="small" x="65" y="56" text-anchor="middle">you</text>
+  <rect class="box2" x="160" y="36" width="110" height="30" rx="6"/><text class="small" x="215" y="56" text-anchor="middle">GitHub</text>
+  <rect class="box-solid" x="310" y="36" width="110" height="30" rx="6"/><text class="on-solid small" x="365" y="56" text-anchor="middle">Jenkins</text>
+  <rect class="box" x="460" y="36" width="110" height="30" rx="6"/><text class="small" x="515" y="56" text-anchor="middle">Docker Hub</text>
+  <rect class="box-info" x="610" y="36" width="140" height="30" rx="6"/><text class="small" x="680" y="56" text-anchor="middle">Argo CD + pods</text>
+  <path class="line dashed" d="M65,68 V260"/><path class="line dashed" d="M215,68 V260"/><path class="line dashed" d="M365,68 V260"/><path class="line dashed" d="M515,68 V260"/><path class="line dashed" d="M680,68 V260"/>
+  <path class="arrow" d="M67,88 H213"/><text class="small" x="140" y="82" text-anchor="middle">git push</text>
+  <path class="arrow-accent" d="M217,110 H363"/><text class="small" x="290" y="104" text-anchor="middle">webhook POST</text>
+  <path class="arrow" d="M367,132 H513"/><text class="small" x="440" y="126" text-anchor="middle">push image vN</text>
+  <path class="arrow-accent" d="M363,160 H217"/><text class="small" x="290" y="154" text-anchor="middle">commit "image: ...:vN"</text>
+  <path class="arrow" d="M367,188 H678"/><text class="small" x="520" y="182" text-anchor="middle">argocd app sync study</text>
+  <path class="arrow" d="M678,212 H217"/><text class="small" x="450" y="206" text-anchor="middle">read manifests/</text>
+  <path class="arrow-ok" d="M678,240 H517"/><text class="small" x="600" y="234" text-anchor="middle">pull vN</text>
+</svg>
+<figcaption>Time flows down. <strong>Jenkins's own commit (fourth arrow) is also a push to the watched branch; see the loop warning below.</strong></figcaption>
+</figure>
+
+<p><strong>Automatic tags.</strong> The presenter adds <code>IMAGE_TAG = "v${BUILD_NUMBER}"</code>, builds and pushes with it, replaces the tag in <code>deployment.yaml</code> with a placeholder, and adds two stages: one rewrites the image line with <a class="term" href="glossary.html#sed">sed</a> (a command he found on Stack Overflow), the other commits and pushes the changed file with the GitHub token. Final Jenkinsfile (presenter's e-mail replaced):</p>
+<pre data-file="Jenkinsfile" data-lang="groovy" data-tag="As in the video (final, lecture 230)"><code>pipeline {
+    agent any
+    environment {
+        DOCKER_HUB_REPO = "dataguru97/studybuddy"
+        DOCKER_HUB_CREDENTIALS_ID = "dockerhub-token"
+        IMAGE_TAG = "v${BUILD_NUMBER}"
+    }
+    stages {
+        stage('Checkout Github') {
+            steps {
+                echo 'Checking out code from GitHub...'
+                checkout scmGit(branches: [[name: '*/main']], extensions: [], userRemoteConfigs: [[credentialsId: 'github-token', url: 'https://github.com/data-guru0/STUDY-BUDDY-AI.git']])
+            }
+        }        
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    echo 'Building Docker image...'
+                    dockerImage = docker.build("${DOCKER_HUB_REPO}:${IMAGE_TAG}")
+                }
+            }
+        }
+        stage('Push Image to DockerHub') {
+            steps {
+                script {
+                    echo 'Pushing Docker image to DockerHub...'
+                    docker.withRegistry('https://registry.hub.docker.com' , "${DOCKER_HUB_CREDENTIALS_ID}") {
+                        dockerImage.push("${IMAGE_TAG}")
+                    }
+                }
+            }
+        }
+        stage('Update Deployment YAML with New Tag') {
+            steps {
+                script {
+                    sh """
+                    sed -i 's|image: dataguru97/studybuddy:.*|image: dataguru97/studybuddy:${IMAGE_TAG}|' manifests/deployment.yaml
+                    """
+                }
+            }
+        }
+
+        stage('Commit Updated YAML') {
+            steps {
+                script {
+                    withCredentials([usernamePassword(credentialsId: 'github-token', usernameVariable: 'GIT_USER', passwordVariable: 'GIT_PASS')]) {
+                        sh '''
+                        git config user.name "data-guru0"
+                        git config user.email "you@example.com"
+                        git add manifests/deployment.yaml
+                        git commit -m "Update image tag to ${IMAGE_TAG}" || echo "No changes to commit"
+                        git push https://${GIT_USER}:${GIT_PASS}@github.com/data-guru0/STUDY-BUDDY-AI.git HEAD:main
+                        '''
+                    }
+                }
+            }
+        }
+        stage('Install Kubectl &amp; ArgoCD CLI Setup') {
+            steps {
+                sh '''
+                echo 'installing Kubectl &amp; ArgoCD cli...'
+                curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+                chmod +x kubectl
+                mv kubectl /usr/local/bin/kubectl
+                curl -sSL -o /usr/local/bin/argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+                chmod +x /usr/local/bin/argocd
+                '''
+            }
+        }
+        stage('Apply Kubernetes &amp; Sync App with ArgoCD') {
+            steps {
+                script {
+                    kubeconfig(credentialsId: 'kubeconfig', serverUrl: 'https://192.168.49.2:8443') {
+                        sh '''
+                        argocd login 34.45.193.5:31704 --username admin --password $(kubectl get secret -n argocd argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d) --insecure
+                        argocd app sync study
+                        '''
+                    }
+                }
+            }
+        }
+    }
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>6</td><td><code>IMAGE_TAG = "v${BUILD_NUMBER}"</code></td><td><a class="term" href="glossary.html#build-number">BUILD_NUMBER</a> is set by Jenkins for each run, so build 17 makes <code>v17</code>. Every build gets a new tag, so every build changes Git.</td></tr>
+<tr><td>19, 28</td><td><code>docker.build("${DOCKER_HUB_REPO}:${IMAGE_TAG}")</code>, <code>dockerImage.push("${IMAGE_TAG}")</code></td><td>Build and push under the new tag.</td></tr>
+<tr><td>36-38</td><td><code>sh """ sed -i 's|image: dataguru97/studybuddy:.*|image: dataguru97/studybuddy:${IMAGE_TAG}|' manifests/deployment.yaml """</code></td><td>Triple double quotes: Groovy fills in <code>${IMAGE_TAG}</code> first. <code>s|old|new|</code> uses <code>|</code> as separator because the text contains <code>/</code>; <code>.*</code> matches whatever tag is there now (including the placeholder). <code>-i</code> edits the file in place. Tested: <code>v15</code> became <code>v16</code>.</td></tr>
+<tr><td>46</td><td><code>withCredentials([usernamePassword(credentialsId: 'github-token', usernameVariable: 'GIT_USER', passwordVariable: 'GIT_PASS')])</code></td><td>Puts the token into two environment variables for the block only; Jenkins masks them in the log.</td></tr>
+<tr><td>47-53</td><td><code>sh ''' git config ...; git add ...; git commit -m "Update image tag to ${IMAGE_TAG}" || echo "No changes to commit"; git push https://${GIT_USER}:${GIT_PASS}@github.com/...git HEAD:main '''</code></td><td>Triple single quotes: Groovy leaves <code>${...}</code> alone and the shell fills them from the environment, so the token never passes through Groovy strings. <code>|| echo</code> keeps the stage green when nothing changed. <code>HEAD:main</code> pushes the checked-out commit (Jenkins works on a detached HEAD) to <code>main</code>.</td></tr>
+<tr><td>58-81</td><td>install, <code>argocd login</code>, <code>argocd app sync study</code></td><td>As in lecture 229. Replace the IP and the server URL with yours.</td></tr>
+</table></div>
+<h4>What you should see</h4>
+<p>Pushing a new title ("NEW NEW NEW") starts build 17; Docker Hub gets <code>v17</code>; GitHub gets a commit "Update image tag to v17"; Argo CD shows the old pods terminating and two new ones running. After restarting the port-forward the new title appears.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Webhook loop: a human push triggers build N, which commits a tag change and pushes to main; that push triggers the webhook again, starting build N+1, which commits again, and so on. The repository history shows bot commits v12 to v15 two minutes apart. Fix: ignore commits from the bot or with the message Update image tag, or keep manifests in a second repository.">
+  <text class="title" x="380" y="22" text-anchor="middle">Risk: the pipeline triggers itself</text>
+  <rect class="box" x="20" y="90" width="140" height="56" rx="8"/>
+  <text x="90" y="114" text-anchor="middle">push to main</text>
+  <text class="small" x="90" y="134" text-anchor="middle">(you, or Jenkins)</text>
+  <rect class="box-solid" x="250" y="90" width="140" height="56" rx="8"/>
+  <text class="on-solid" x="320" y="114" text-anchor="middle">build N</text>
+  <text class="on-solid small" x="320" y="134" text-anchor="middle">via webhook</text>
+  <rect class="box-warn" x="480" y="90" width="160" height="56" rx="8"/>
+  <text x="560" y="114" text-anchor="middle">commit + push</text>
+  <text class="small" x="560" y="134" text-anchor="middle">"Update image tag to vN"</text>
+  <path class="arrow" d="M162,118 H248"/>
+  <path class="arrow" d="M392,118 H478"/>
+  <path class="arrow-bad" d="M560,148 V190 H90 V148"/>
+  <text class="small bad" x="325" y="208" text-anchor="middle">a push to main again: build N+1 ... (history: v12, v13, v14, v15 two minutes apart)</text>
+  <rect class="box-ok" x="470" y="34" width="280" height="44" rx="8"/>
+  <text class="small" x="615" y="52" text-anchor="middle">fix: ignore commits from the bot user /</text>
+  <text class="small" x="615" y="68" text-anchor="middle">with that message, or a separate repo</text>
+</svg>
+<figcaption>The presenter's repository has four bot commits (v12 to v15) in a row, two minutes apart, with no human commit between them, which is what this loop produces. <strong>This guide did not run the fix; check your first builds and stop the job if builds keep starting.</strong></figcaption>
+</figure>
+<div class="callout warn"><p><strong>Stopping the loop (not in the video, not tested here).</strong> Two common ways: (1) in the job's Git settings, Additional Behaviours, add <em>Polling ignores commits from certain users</em> with the bot user that the commit stage sets, or <em>Polling ignores commits with certain messages</em> with the pattern <code>.*Update image tag.*</code>; (2) keep the <code>manifests</code> folder in a second repository that Jenkins writes to and Argo CD reads from, so the app repository's webhook never sees the bot's commits. Also, this pipeline does not "roll back to the last successful pipeline", as the lecture repeats: a failed build stops before the commit stage, so Git and the cluster keep the last good tag.</p></div>
+
+<p><strong>Cleanup.</strong> The presenter deletes the VM and the Docker Hub repository. Add the rest, so nothing keeps costing money or stays usable:</p>
+<pre data-file="Cloud console / Cloud Shell" data-lang="sh" data-tag="lecture 230 plus the missing steps"><code># Lecture 230 cleanup, plus the steps the video leaves out (marked "ours")
+# 1. Google Cloud console: Compute Engine &gt; VM instances &gt; select the VM &gt; Delete
+#    (or, from Cloud Shell)
+gcloud compute instances delete &lt;vm-name&gt; --zone=&lt;zone&gt;
+# 2. ours: delete the wide-open firewall rule
+gcloud compute firewall-rules delete &lt;rule-name&gt;
+# 3. Docker Hub: repository &gt; Settings &gt; Delete repository
+# 4. ours: revoke the GitHub token (Settings &gt; Developer settings &gt; Personal access tokens &gt; Delete)
+# 5. ours: delete the Docker Hub access token (Account settings &gt; Personal access tokens)
+# 6. ours: delete the Groq API key in console.groq.com &gt; API Keys (and the Anthropic key if you used Claude)</code></pre>
+
+<h2>What you built</h2>
+<p>A complete GitOps delivery for Study Buddy AI: a GCP VM with Docker, Minikube and Jenkins; a pipeline that checks out, builds an image tagged with the build number, pushes it to Docker Hub, writes the tag into <code>deployment.yaml</code> and commits it; and Argo CD, which keeps two pods in the cluster equal to that file, with the Groq key injected from a Kubernetes Secret. A push to GitHub is all it takes to ship a new version. The next page rebuilds the whole project from an empty folder in VS Code, in Python or in TypeScript, with Groq or Claude.</p>
+<div class="recap">
+<h3>Recap</h3>
+<ul>
+<li><strong>VM</strong>: e2-standard-4, Ubuntu 24.04; Docker Engine, Minikube (<code>minikube start</code>), kubectl (snap). Open only ports 8080, 31704 and 9090, only to your IP.</li>
+<li><strong>Jenkins</strong>: container on the <code>minikube</code> network with the Docker socket; plugins Docker, Docker Pipeline, Kubernetes; credentials <code>github-token</code>, <code>dockerhub-token</code>, <code>kubeconfig</code>.</li>
+<li><strong>Argo CD</strong>: installed in namespace <code>argocd</code>, UI via port-forward 31704; Application <code>study</code> on <code>main</code>/<code>manifests</code> with automatic sync, prune and self heal.</li>
+<li><strong>Secret</strong>: <code>kubectl create secret generic groq-api-secret ... -n argocd</code>, read by the pods.</li>
+<li><strong>Tags</strong>: <code>:latest</code> does not change Git, so nothing deploys; <code>v${BUILD_NUMBER}</code> plus <code>sed</code> plus a commit makes every build a deployment.</li>
+<li><strong>Webhook</strong>: <code>/github-webhook/</code> plus the GitHub hook trigger; beware of the self-trigger loop. Clean up the VM, the firewall rule and all four keys.</li>
+</ul>
+</div>
+
+<nav class="pager">
+<a class="prev" href="52-p13-streamlit-docker-k8s.html"><small>← Previous · Step 52</small>Project 13 · Quiz manager, Streamlit page, Dockerfile and Kubernetes files</a>
+<a class="next" href="54-p13-build.html"><small>Next · Step 54 →</small>Project 13 · Project Build: Study Buddy AI and its GitOps pipeline from an empty folder</a>
+</nav>
+</main>
+</body>
+</html>

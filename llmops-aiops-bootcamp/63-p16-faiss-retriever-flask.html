@@ -1,0 +1,993 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>63 · Project 16 · Embeddings, the FAISS index, the LLM, RetrievalQA and the Flask chat</title>
+<meta name="description" content="Local MiniLM embeddings, a FAISS index on disk, Mistral via Hugging Face (Groq and Claude today), a k=1 RetrievalQA chain with a strict prompt, and the chat page with its hidden pitfalls.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261218">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261218" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">LLMOps &amp; AIOps Bootcamp · Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 63/68</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 63 of 68 · Section 17 · lectures 261-266</div>
+  <h1>Project 16 · Embeddings, the FAISS index, the LLM, RetrievalQA and the Flask chat</h1>
+  <p class="lead">Local MiniLM embeddings, a FAISS index on disk, Mistral via Hugging Face (Groq and Claude today), a k=1 RetrievalQA chain with a strict prompt, and the chat page with its hidden pitfalls.</p>
+  <span class="video-link extra">Udemy · 6 lectures · 1 h 26</span>
+</section>
+<p>The chunks from page 62 now become a searchable index, and the index gets a voice. In six lectures the presenter writes the
+embedding model, the <a class="term" href="glossary.html#faiss">FAISS</a> store (save and load), the data loader that builds the
+index once, the connection to the Mistral model on <a class="term" href="glossary.html#hugging-face">Hugging Face</a>, a
+<a class="term" href="glossary.html#retrievalqa">RetrievalQA</a> chain with a custom prompt, and finally the
+<a class="term" href="glossary.html#flask">Flask</a> chat page. At the end of the page the chatbot answers questions in the browser.</p>
+<p>Several things here no longer run as shown with today's packages (LangChain 1.0 moved <code>RetrievalQA</code>, and the presenter's
+own repository replaced Mistral with Groq in July 2025), and a few behave differently from what the video says (the chat has no memory,
+and the line-break filter shows <code>&lt;br&gt;</code> as text). Each case is shown, verified, and fixed next to the video's code.</p>
+
+<div class="callout warn"><strong>Educational project, not medical advice.</strong> The answers are two or three lines generated from
+one chunk of a PDF. They can be wrong or incomplete. Do not use this chatbot, or anything you build from it, to make health decisions;
+ask a qualified professional.</div>
+
+<h2>The concepts the instructor introduces</h2>
+
+<h3>Embeddings: text as points</h3>
+<details class="primer"><summary>New to embeddings? What the 384 numbers mean</summary>
+<p>An <a class="term" href="glossary.html#embedding-model">embedding model</a> reads a text and returns a fixed-length list of numbers, a
+vector. It is trained so that texts with similar meaning get vectors that point in similar directions. "Wheezing and a tight chest"
+and an asthma paragraph end up close together even though they share few words. <code>all-MiniLM-L6-v2</code> returns 384 numbers per
+text; it is small (about 90 MB), fast on a CPU, and popular for English.</p>
+<p>Searching then means: embed the question, and find the stored vectors with the smallest distance to it. That is all FAISS does,
+very fast.</p>
+</details>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Illustrative 2-D picture of the sample PDF's chunks as points: asthma chunks, diabetes chunks and cold and flu chunks form groups; the question about wheezing lands next to the asthma group and with k equal 1 only the single nearest chunk is retrieved">
+  <text class="title" x="380" y="22" text-anchor="middle">Chunks as points (illustrative: 2 of 384 dimensions)</text>
+  <rect class="zone" x="20" y="36" width="720" height="210" rx="8"/>
+  <circle class="dot-info" cx="130" cy="90" r="7"/><circle class="dot-info" cx="165" cy="115" r="7"/>
+  <text class="label" x="90" y="150">asthma chunks</text>
+  <circle class="dot-ok" cx="420" cy="80" r="7"/><circle class="dot-ok" cx="455" cy="105" r="7"/><circle class="dot-ok" cx="400" cy="112" r="7"/>
+  <text class="label" x="370" y="142">diabetes / blood pressure</text>
+  <circle class="dot-warn" cx="610" cy="175" r="7"/><circle class="dot-warn" cx="645" cy="200" r="7"/><circle class="dot-warn" cx="585" cy="205" r="7"/>
+  <text class="label" x="560" y="232">cold, flu, dehydration</text>
+  <circle class="dot-bad" cx="200" cy="160" r="9"/>
+  <text class="bad" x="216" y="200">question: "wheezing and inhalers?"</text>
+  <path class="line dashed" d="M200,160 L165,115"/>
+  <text class="small" x="230" y="222">k = 1: only the single nearest chunk is used</text>
+</svg>
+<figcaption>Positions are invented for the picture; the search itself is real (a test on the build page checks that this question
+finds the asthma chunk). <strong>FAISS always returns k chunks, even when none is really close.</strong></figcaption>
+</figure>
+
+<h3>What FAISS keeps on disk</h3>
+<figure class="diagram">
+<svg viewBox="0 0 760 240" role="img" aria-label="FAISS save and load: save_local writes vectorstore/db_faiss/index.faiss with the vectors and index.pkl, a pickle with the chunk texts, metadata and the id map; load_local reads both back and needs the same embedding model; loading a pickle can run code, hence allow_dangerous_deserialization">
+  <text class="title" x="380" y="22" text-anchor="middle">vectorstore/db_faiss: two files</text>
+  <rect class="box-solid" x="20" y="60" width="180" height="60" rx="8"/><text class="on-solid" x="110" y="86" text-anchor="middle">FAISS in memory</text><text class="small on-solid" x="110" y="104" text-anchor="middle">vectors + docstore</text>
+  <rect class="box-info" x="290" y="44" width="200" height="50" rx="8"/><text x="390" y="66" text-anchor="middle">index.faiss</text><text class="small" x="390" y="84" text-anchor="middle">9 vectors x 384 floats (14 KB)</text>
+  <rect class="box-warn" x="290" y="110" width="200" height="50" rx="8"/><text x="390" y="132" text-anchor="middle">index.pkl (pickle)</text><text class="small" x="390" y="150" text-anchor="middle">chunk texts, metadata, ids</text>
+  <rect class="box-solid" x="560" y="60" width="180" height="60" rx="8"/><text class="on-solid" x="650" y="86" text-anchor="middle">FAISS in memory</text><text class="small on-solid" x="650" y="104" text-anchor="middle">same embedding model</text>
+  <path class="arrow" d="M202,80 L288,70"/><path class="arrow" d="M202,100 L288,134"/>
+  <text class="small" x="245" y="60" text-anchor="middle">save_local</text>
+  <path class="arrow" d="M492,70 L558,80"/><path class="arrow" d="M492,134 L558,100"/>
+  <text class="small" x="525" y="60" text-anchor="middle">load_local</text>
+  <text class="small bad" x="390" y="190" text-anchor="middle">a pickle can run code while loading:</text>
+  <text class="small bad" x="390" y="206" text-anchor="middle">allow_dangerous_deserialization=True only for files you made yourself</text>
+</svg>
+<figcaption>Sizes from the sample run (14 KB and 5 KB). <strong>The question must be embedded with the same model</strong> that built the
+index, or the distances mean nothing.</figcaption>
+</figure>
+
+<h3>The chain: RetrievalQA with "stuff"</h3>
+<details class="primer"><summary>New to RetrievalQA? What "stuff" and k mean</summary>
+<p><code>RetrievalQA</code> is a ready-made LangChain chain with two steps: ask a <a class="term" href="glossary.html#retriever">retriever</a>
+for the chunks that match the question, then call the model with a prompt that contains them. <code>chain_type="stuff"</code> is the
+simplest way of doing the second step: all retrieved chunks are "stuffed" into the <code>{context}</code> slot of one prompt
+(a <a class="term" href="glossary.html#stuff-chain">stuff chain</a>). <code>k</code> is how many chunks the retriever returns; this
+project uses 1.</p>
+</details>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 290" role="img" aria-label="Sequence of one question through RetrievalQA: Flask calls invoke with query; the chain asks the FAISS retriever, which embeds the question with MiniLM and returns 1 chunk; the chain fills the prompt template with context and question and calls the LLM; the LLM returns text; the chain returns a dictionary with query and result">
+  <text class="title" x="380" y="22" text-anchor="middle">One question through the chain</text>
+  <rect class="box" x="14" y="36" width="110" height="32" rx="8"/><text x="69" y="57" text-anchor="middle">Flask</text>
+  <rect class="box-solid" x="170" y="36" width="130" height="32" rx="8"/><text class="on-solid" x="235" y="57" text-anchor="middle">RetrievalQA</text>
+  <rect class="box-info" x="350" y="36" width="130" height="32" rx="8"/><text x="415" y="57" text-anchor="middle">FAISS retriever</text>
+  <rect class="box2" x="520" y="36" width="100" height="32" rx="8"/><text x="570" y="57" text-anchor="middle">MiniLM</text>
+  <rect class="box2" x="646" y="36" width="100" height="32" rx="8"/><text x="696" y="57" text-anchor="middle">LLM</text>
+  <path class="line dashed" d="M69,70 V280"/><path class="line dashed" d="M235,70 V280"/><path class="line dashed" d="M415,70 V280"/><path class="line dashed" d="M570,70 V280"/><path class="line dashed" d="M696,70 V280"/>
+  <path class="arrow" d="M71,92 H231"/><text class="label" x="150" y="86" text-anchor="middle">1 invoke({"query": q})</text>
+  <path class="arrow" d="M237,116 H411"/><text class="label" x="324" y="110" text-anchor="middle">2 relevant docs for q</text>
+  <path class="arrow" d="M417,140 H566"/><text class="label" x="492" y="134" text-anchor="middle">3 embed q</text>
+  <path class="arrow" d="M413,164 H239"/><text class="label" x="324" y="158" text-anchor="middle">4 one chunk (k=1)</text>
+  <path class="arrow-accent" d="M237,196 H692"/><text class="label" x="464" y="190" text-anchor="middle">5 prompt: instructions + context + question</text>
+  <path class="arrow" d="M694,224 H239"/><text class="label" x="464" y="218" text-anchor="middle">6 2-3 line answer</text>
+  <path class="arrow" d="M233,256 H73"/><text class="label" x="150" y="250" text-anchor="middle">7 {"query", "result"}</text>
+</svg>
+<figcaption>Only step 5 costs money or free quota. <strong>The chat history is not part of any arrow</strong>: the model only ever sees
+the current question.</figcaption>
+</figure>
+
+<h2>What you will do</h2>
+<ul>
+<li>Write <code>embeddings.py</code>, <code>vector_store.py</code> and <code>data_loader.py</code>, and build <code>vectorstore/db_faiss</code>.</li>
+<li>Write <code>llm.py</code> twice, as the presenter does (the deprecated <code>HuggingFaceHub</code>, then <code>HuggingFaceEndpoint</code>),
+and see the Groq and Claude alternatives.</li>
+<li>Write <code>retriever.py</code> with the custom prompt and <code>k=1</code>.</li>
+<li>Write <code>templates/index.html</code> and <code>application.py</code>, run the chat, and understand its three surprises.</li>
+</ul>
+
+<h2>Lesson by lesson</h2>
+
+<h3>Lecture 261 · Embeddings Code</h3>
+<p>A short lecture: one function that returns the embedding model. The presenter picks <code>sentence-transformers/all-MiniLM-L6-v2</code>
+as "the most common and most reliable" and mentions that models trained on medical text also exist on the Hub.</p>
+<pre data-file="app/components/embeddings.py" data-lang="py" data-tag="As in the video (unchanged today)"><code>from langchain_huggingface import HuggingFaceEmbeddings
+
+from app.common.logger import get_logger
+from app.common.custom_exception import CustomException
+
+logger = get_logger(__name__)
+
+def get_embedding_model():
+    try:
+        logger.info("Intializing our Huggingface embedding model")
+
+        model = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
+
+        logger.info("Huggingface embedding model loaded sucesfully....")
+
+        return model
+
+    except Exception as e:
+        error_message=CustomException("Error occured while loading embedding model" , e)
+        logger.error(str(error_message))
+        raise error_message</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>from langchain_huggingface import HuggingFaceEmbeddings</code></td><td>LangChain's wrapper around <a class="term" href="glossary.html#sentence-transformers">sentence-transformers</a>.</td></tr>
+<tr><td>3-6</td><td>logger, <code>CustomException</code>, <code>get_logger(__name__)</code></td><td>The usual helpers.</td></tr>
+<tr><td>8</td><td><code>def get_embedding_model():</code></td><td>Called by both functions of <code>vector_store.py</code>.</td></tr>
+<tr><td>12</td><td><code>HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")</code></td><td>Downloads the model from the Hub the first time (into your user cache) and runs it <strong>on your computer</strong> with PyTorch. No token, no internet after the first download.</td></tr>
+<tr><td>16</td><td><code>return model</code></td><td>An object with <code>embed_documents(list)</code> and <code>embed_query(text)</code>, both returning 384 numbers per text.</td></tr>
+<tr><td>18-21</td><td><code>except ... raise error_message</code></td><td>Unlike the other components, this one re-raises: without an embedding model nothing else can work.</td></tr>
+</table></div>
+<div class="callout"><strong>Video vs how it works.</strong> In lecture 257 the presenter says the Hugging Face token is used for the
+embedding model too. <code>HuggingFaceEmbeddings</code> runs the model locally; the token is only needed for the hosted Mistral model.
+That is also why it needs <code>sentence-transformers</code> and PyTorch installed (page 62, lecture 258).</div>
+
+<h3>Lecture 262 · Vector Store Code using FAISS</h3>
+<p>Two functions: one loads an index that already exists, the other creates a new one from chunks.</p>
+<pre data-file="app/components/vector_store.py" data-lang="py" data-tag="As in the video (unchanged today)"><code>from langchain_community.vectorstores import FAISS
+import os
+from app.components.embeddings import get_embedding_model
+
+from app.common.logger import get_logger
+from app.common.custom_exception import CustomException
+
+from app.config.config import DB_FAISS_PATH
+
+logger = get_logger(__name__)
+
+def load_vector_store():
+    try:
+        embedding_model = get_embedding_model()
+
+        if os.path.exists(DB_FAISS_PATH):
+            logger.info("Loading existing vectorstore...")
+            return FAISS.load_local(
+                DB_FAISS_PATH,
+                embedding_model,
+                allow_dangerous_deserialization=True
+            )
+        else:
+            logger.warning("No vectore store found..")
+
+    except Exception as e:
+        error_message = CustomException("Failed to load vectorstore" , e)
+        logger.error(str(error_message))
+
+# Creating new vectorstore function
+def save_vector_store(text_chunks):
+    try:
+        if not text_chunks:
+            raise CustomException("No chunks were found..")
+
+        logger.info("Generating your new vectorstore")
+
+        embedding_model = get_embedding_model()
+
+        db = FAISS.from_documents(text_chunks,embedding_model)
+
+        logger.info("Saving vectorstoree")
+
+        db.save_local(DB_FAISS_PATH)
+
+        logger.info("Vectostore saved sucesfulyy...")
+
+        return db
+
+    except Exception as e:
+        error_message = CustomException("Failed to craete new vectorstore " , e)
+        logger.error(str(error_message))</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>from langchain_community.vectorstores import FAISS</code></td><td>LangChain's FAISS store. Today <code>langchain-community</code> prints a warning that it is being "sunset"; the class still works (checked with 0.4.2).</td></tr>
+<tr><td>3</td><td><code>from app.components.embeddings import get_embedding_model</code></td><td>The function from lecture 261.</td></tr>
+<tr><td>12-14</td><td><code>def load_vector_store():</code>, <code>embedding_model = get_embedding_model()</code></td><td>The model is loaded first, because FAISS needs it to embed future questions.</td></tr>
+<tr><td>16-22</td><td><code>if os.path.exists(DB_FAISS_PATH): return FAISS.load_local(..., allow_dangerous_deserialization=True)</code></td><td>Reads <code>index.faiss</code> and <code>index.pkl</code>. The last argument must be <code>True</code> because <code>index.pkl</code> is a <a class="term" href="glossary.html#pickle-file">pickle</a>, and unpickling a file from someone else can run their code. The presenter only says "make sure it is true"; it is safe here because you built the file yourself.</td></tr>
+<tr><td>23-24</td><td><code>else: logger.warning("No vectore store found..")</code></td><td>No index yet: a warning, and the function returns <code>None</code> (no <code>return</code> statement means <code>None</code> in Python).</td></tr>
+<tr><td>26-28</td><td><code>except ...</code></td><td>Also returns <code>None</code> implicitly. The retriever checks for <code>None</code> (lecture 265).</td></tr>
+<tr><td>31-34</td><td><code>def save_vector_store(text_chunks):</code>, empty check</td><td>Builds a new index from the chunks of lecture 260.</td></tr>
+<tr><td>40</td><td><code>FAISS.from_documents(text_chunks,embedding_model)</code></td><td>Embeds every chunk (the slow part) and puts the vectors in a FAISS index, the texts and metadata in a docstore.</td></tr>
+<tr><td>44</td><td><code>db.save_local(DB_FAISS_PATH)</code></td><td>Writes the two files, creating <code>vectorstore/db_faiss/</code> if needed.</td></tr>
+<tr><td>48</td><td><code>return db</code></td><td>The new store, ready to search.</td></tr>
+</table></div>
+
+<h3>Lecture 263 · Data Loader Code</h3>
+<p>The "most important file" of the components: it chains the three previous steps and is run once from the terminal. While writing it
+the presenter notices his <code>data</code> folder is inside <code>app/</code> and moves it to the project root.</p>
+<pre data-file="app/components/data_loader.py" data-lang="py" data-tag="As in the video (unchanged today)"><code>import os
+from app.components.pdf_loader import load_pdf_files,create_text_chunks
+from app.components.vector_store import save_vector_store
+from app.config.config import DB_FAISS_PATH
+
+from app.common.logger import get_logger
+from app.common.custom_exception import CustomException
+
+logger = get_logger(__name__)
+
+def process_and_store_pdfs():
+    try:
+        logger.info("MAking the vectorstore....")
+
+        documents = load_pdf_files()
+
+        text_chunks = create_text_chunks(documents)
+
+        save_vector_store(text_chunks)
+
+        logger.info("Vectorstore created sucesfully....")
+
+    except Exception as e:
+        error_message = CustomException("Faialedd to create vectorstore",e)
+        logger.error(str(error_message))
+
+
+if __name__=="__main__":
+    process_and_store_pdfs()</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>from app.components.pdf_loader import load_pdf_files,create_text_chunks</code></td><td>The two functions of lecture 260 (he first types <code>data_loader</code> by mistake and corrects it).</td></tr>
+<tr><td>3</td><td><code>from app.components.vector_store import save_vector_store</code></td><td>Only the "create" function is needed here.</td></tr>
+<tr><td>4</td><td><code>from app.config.config import DB_FAISS_PATH</code></td><td>Imported but never used in this file.</td></tr>
+<tr><td>11-19</td><td><code>documents = load_pdf_files()</code>, <code>text_chunks = create_text_chunks(documents)</code>, <code>save_vector_store(text_chunks)</code></td><td>PDF pages, then chunks, then the saved index. Each step logs its own progress.</td></tr>
+<tr><td>21</td><td><code>logger.info("Vectorstore created sucesfully....")</code></td><td>Logged even when a step failed: each function swallows its errors and returns an empty value, so this line is reached anyway. Check the lines above it in the log.</td></tr>
+<tr><td>28-29</td><td><code>if __name__=="__main__": process_and_store_pdfs()</code></td><td>Runs only when you start this file directly, not when it is imported.</td></tr>
+</table></div>
+<pre data-file="terminal, (venv) active" data-lang="sh" data-tag="As in the video (lectures 263 and 266)"><code># from the project folder, with (venv) active (lectures 263 and 266)
+python app/components/data_loader.py     # builds vectorstore/db_faiss once
+python app/application.py                 # http://127.0.0.1:5000</code></pre>
+<p>With the course's packages and the sample PDF, the log looks like this (a minute of it is PyTorch and the model loading):</p>
+<pre data-file="logs/log_DATE.log" data-lang="text" data-tag="real output (course code, packages of May 2025)"><code>$ python app/components/data_loader.py      # course code, packages of May 2025, sample PDF in data/
+$ type logs\log_2026-12-16.log
+2026-12-16 01:18:12,203 - INFO - MAking the vectorstore....
+2026-12-16 01:18:12,203 - INFO - Loading files from data/
+2026-12-16 01:18:15,437 - INFO - Sucesfully fetched 3 documents
+2026-12-16 01:18:15,437 - INFO - Splitting 3 documents into chunks
+2026-12-16 01:18:15,438 - INFO - Generated 9 text chunks
+2026-12-16 01:18:15,439 - INFO - Generating your new vectorstore
+2026-12-16 01:18:15,439 - INFO - Intializing our Huggingface embedding model
+2026-12-16 01:19:23,844 - INFO - Use pytorch device_name: cpu
+2026-12-16 01:19:23,844 - INFO - Load pretrained SentenceTransformer: sentence-transformers/all-MiniLM-L6-v2
+2026-12-16 01:19:30,395 - INFO - Huggingface embedding model loaded sucesfully....
+2026-12-16 01:19:31,624 - INFO - Loading faiss with AVX2 support.
+2026-12-16 01:19:32,298 - INFO - Successfully loaded faiss with AVX2 support.
+2026-12-16 01:19:32,366 - INFO - Saving vectorstoree
+2026-12-16 01:19:32,370 - INFO - Vectostore saved sucesfulyy...
+2026-12-16 01:19:32,371 - INFO - Vectorstore created sucesfully....</code></pre>
+<figure class="diagram">
+<svg viewBox="0 0 760 220" role="img" aria-label="Call map of data_loader: process_and_store_pdfs calls load_pdf_files and create_text_chunks from pdf_loader, then save_vector_store from vector_store, which calls get_embedding_model from embeddings; the result is the folder vectorstore/db_faiss">
+  <text class="title" x="380" y="22" text-anchor="middle">data_loader.py ties three files together</text>
+  <rect class="box-solid" x="14" y="80" width="190" height="56" rx="8"/><text class="on-solid" x="109" y="104" text-anchor="middle">process_and_store_pdfs</text><text class="small on-solid" x="109" y="122" text-anchor="middle">data_loader.py</text>
+  <rect class="box" x="254" y="40" width="200" height="40" rx="8"/><text class="small" x="354" y="64" text-anchor="middle">1 load_pdf_files (pdf_loader)</text>
+  <rect class="box" x="254" y="90" width="200" height="40" rx="8"/><text class="small" x="354" y="114" text-anchor="middle">2 create_text_chunks (pdf_loader)</text>
+  <rect class="box" x="254" y="140" width="200" height="40" rx="8"/><text class="small" x="354" y="164" text-anchor="middle">3 save_vector_store (vector_store)</text>
+  <rect class="box2" x="504" y="140" width="110" height="40" rx="8"/><text class="small" x="559" y="164" text-anchor="middle">get_embedding_model</text>
+  <rect class="box-info" x="634" y="90" width="112" height="40" rx="8"/><text class="small" x="690" y="108" text-anchor="middle">vectorstore/</text><text class="small" x="690" y="122" text-anchor="middle">db_faiss</text>
+  <path class="arrow" d="M206,100 L252,62"/><path class="arrow" d="M206,108 H252"/><path class="arrow" d="M206,118 L252,158"/>
+  <path class="arrow" d="M456,160 H502"/><path class="arrow" d="M456,152 C560,130 600,118 632,112"/>
+</svg>
+<figcaption>Run it once per PDF change. <strong>The app never builds the index itself</strong>; that is why the course commits
+<code>vectorstore/</code> to GitHub and copies it into the image (page 64).</figcaption>
+</figure>
+<div class="callout ok"><strong>What you should see.</strong> A new folder <code>vectorstore/db_faiss</code> with <code>index.faiss</code>
+and <code>index.pkl</code>, and "Vectorstore created sucesfully...." at the end of the log (the presenter reads the log in VS Code). On
+the course's 10 MB book this takes several minutes on a laptop CPU.</div>
+<div class="callout warn"><strong>Common mistakes.</strong> <code>ModuleNotFoundError: No module named 'app'</code> when running
+<code>python app/components/data_loader.py</code>: the editable install (<code>pip install -e .</code>) is missing; the build page uses
+<code>python -m app.components.data_loader</code> instead, which works without it. An empty <code>vectorstore</code>: the log says
+"No documents were found"; the PDF is not in <code>data/</code> at the project root.</div>
+
+<h3>Lecture 264 · LLM Setup Code</h3>
+<p>The presenter connects the language model. He first writes it with LangChain's old <code>HuggingFaceHub</code> class, with the
+settings packed into <code>model_kwargs</code>. Reconstructed from the lecture (the subtitles give the token limit as "56"; the final file
+uses 256):</p>
+<pre data-lang="py" data-tag="Try the video's version: first attempt (replaced in lecture 266)"><code>from langchain.llms import HuggingFaceHub
+...
+        llm = HuggingFaceHub(
+            repo_id=huggingface_repo_id,
+            model_kwargs={
+                "temperature": 0.3,
+                "max_length": 256,
+                "return_full_text": False,
+            },
+            huggingfacehub_api_token=hf_token,
+        )</code></pre>
+<p>When he runs the app in lecture 266 this version fails ("there were some changes with LangChain"), and he replaces it with
+<code>HuggingFaceEndpoint</code>, settings as separate arguments and <code>max_new_tokens</code> instead of <code>max_length</code>. That
+final version is the one in the zip:</p>
+<pre data-file="app/components/llm.py" data-lang="py" data-tag="As in the video (final version, lecture 266)"><code>from langchain_huggingface import HuggingFaceEndpoint
+from app.config.config import HF_TOKEN,HUGGINGFACE_REPO_ID
+
+from app.common.logger import get_logger
+from app.common.custom_exception import CustomException
+
+logger = get_logger(__name__)
+
+def load_llm(huggingface_repo_id: str = HUGGINGFACE_REPO_ID , hf_token:str = HF_TOKEN):
+    try:
+        logger.info("Loading LLM from HuggingFace")
+
+        llm = HuggingFaceEndpoint(
+            repo_id=huggingface_repo_id,
+            huggingfacehub_api_token=hf_token,
+            temperature=0.3,
+            max_new_tokens=256,
+            return_full_text=False,
+        )
+
+        logger.info("LLM loaded sucesfully...")
+
+        return llm
+
+    except Exception as e:
+        error_message = CustomException("Failed to load a llm" , e)
+        logger.error(str(error_message))</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>from langchain_huggingface import HuggingFaceEndpoint</code></td><td>A LangChain LLM that sends text-generation requests to Hugging Face's hosted inference (an <a class="term" href="glossary.html#endpoint">endpoint</a>).</td></tr>
+<tr><td>2</td><td><code>from app.config.config import HF_TOKEN,HUGGINGFACE_REPO_ID</code></td><td>Token and model id from lecture 259.</td></tr>
+<tr><td>9</td><td><code>def load_llm(huggingface_repo_id: str = HUGGINGFACE_REPO_ID , hf_token:str = HF_TOKEN):</code></td><td>Defaults come from config, so <code>load_llm()</code> works with no arguments. Defaults are evaluated once, when the file is imported.</td></tr>
+<tr><td>13-15</td><td><code>HuggingFaceEndpoint(repo_id=..., huggingfacehub_api_token=...)</code></td><td>Which model, with which token. If the token is <code>None</code>, the class looks in the environment.</td></tr>
+<tr><td>16</td><td><code>temperature=0.3</code></td><td>Low randomness: the presenter wants factual, not creative, answers.</td></tr>
+<tr><td>17</td><td><code>max_new_tokens=256</code></td><td>At most 256 new <a class="term" href="glossary.html#token">tokens</a> per answer, to save quota and time.</td></tr>
+<tr><td>18</td><td><code>return_full_text=False</code></td><td>Text-generation models normally return the prompt plus the continuation; this returns only the answer.</td></tr>
+<tr><td>23-26</td><td><code>except ...</code></td><td>No <code>return</code>, so <code>None</code> on failure (the repository later adds <code>return None</code> explicitly).</td></tr>
+</table></div>
+<figure class="diagram">
+<svg viewBox="0 0 760 210" role="img" aria-label="Timeline of the LLM class: first attempt HuggingFaceHub from langchain.llms, deprecated; lecture 266 HuggingFaceEndpoint with Mistral 7B; July 2025 the repository switches to ChatGroq with llama-3.1-8b-instant; this guide adds a Claude variant with ChatAnthropic and claude-haiku-5-5">
+  <text class="title" x="380" y="22" text-anchor="middle">llm.py over time</text>
+  <path class="line" d="M30,100 H730"/>
+  <rect class="box-bad" x="14" y="44" width="170" height="44" rx="8"/><text class="small" x="99" y="64" text-anchor="middle">HuggingFaceHub</text><text class="small" x="99" y="80" text-anchor="middle">first attempt (264)</text>
+  <rect class="box" x="200" y="44" width="170" height="44" rx="8"/><text class="small" x="285" y="64" text-anchor="middle">HuggingFaceEndpoint</text><text class="small" x="285" y="80" text-anchor="middle">Mistral 7B (266, zip)</text>
+  <rect class="box-ok" x="386" y="44" width="170" height="44" rx="8"/><text class="small" x="471" y="64" text-anchor="middle">ChatGroq</text><text class="small" x="471" y="80" text-anchor="middle">repo, July 2025</text>
+  <rect class="box-info" x="572" y="44" width="174" height="44" rx="8"/><text class="small" x="659" y="64" text-anchor="middle">ChatAnthropic</text><text class="small" x="659" y="80" text-anchor="middle">this guide's variant</text>
+  <text class="small" x="99" y="124" text-anchor="middle">langchain.llms gone</text><text class="small" x="99" y="140" text-anchor="middle">in langchain 1.x</text>
+  <text class="small" x="285" y="124" text-anchor="middle">completion LLM,</text><text class="small" x="285" y="140" text-anchor="middle">needs HF quota</text>
+  <text class="small" x="471" y="124" text-anchor="middle">chat model, free tier,</text><text class="small" x="471" y="140" text-anchor="middle">llama-3.1-8b-instant</text>
+  <text class="small" x="659" y="124" text-anchor="middle">chat model,</text><text class="small" x="659" y="140" text-anchor="middle">claude-haiku-5-5</text>
+  <text class="small" x="380" y="186" text-anchor="middle">all four plug into the same RetrievalQA chain: only load_llm() changes</text>
+</svg>
+<figcaption>The chain does not care which model it gets. <strong>Swapping the model is a one-file change.</strong></figcaption>
+</figure>
+<p>The model call is the part that no longer works reliably as recorded: Hugging Face moved its free hosted inference to
+"Inference Providers", and which providers serve <code>Mistral-7B-Instruct-v0.3</code> has changed over time. The presenter's repository
+switched to Groq (free tier) in July 2025. Here is that version, and the same function for Claude (use the "APIs" switch at the top of
+the page):</p>
+<div class="code-tabs">
+<pre data-file="app/components/llm.py" data-lang="py" data-tag="Repo today (fc22214): Groq"><code>from langchain_groq import ChatGroq
+from app.config.config import GROQ_API_KEY
+from app.common.logger import get_logger
+from app.common.custom_exception import CustomException
+
+logger = get_logger(__name__)
+
+def load_llm(model_name: str = "llama-3.1-8b-instant", groq_api_key: str = GROQ_API_KEY):
+    try:
+        logger.info("Loading LLM from Groq using LLaMA3 model...")
+
+        llm = ChatGroq(
+            groq_api_key=groq_api_key,
+            model_name=model_name,
+            temperature=0.3,
+            max_tokens=256,
+        )
+
+        logger.info("LLM loaded successfully from Groq.")
+        return llm
+
+    except Exception as e:
+        error_message = CustomException("Failed to load an LLM from Groq", e)
+        logger.error(str(error_message))
+        return None</code></pre>
+<pre data-file="app/components/llm.py" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code>from langchain_anthropic import ChatAnthropic
+
+from app.common.logger import get_logger
+from app.common.custom_exception import CustomException
+
+logger = get_logger(__name__)
+
+def load_llm(model_name: str = "claude-haiku-5-5"):
+    try:
+        logger.info("Loading LLM from Anthropic (Claude)...")
+
+        llm = ChatAnthropic(
+            model=model_name,       # reads ANTHROPIC_API_KEY from the environment
+            max_tokens=4000,
+        )
+
+        logger.info("LLM loaded successfully from Anthropic.")
+        return llm
+
+    except Exception as e:
+        error_message = CustomException("Failed to load an LLM from Anthropic", e)
+        logger.error(str(error_message))
+        return None</code></pre>
+</div>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>Groq 1-2</td><td><code>from langchain_groq import ChatGroq</code>, <code>GROQ_API_KEY</code></td><td>Groq's chat model class and the key from <code>config.py</code> (key from console.groq.com).</td></tr>
+<tr><td>Groq 8</td><td><code>model_name: str = "llama-3.1-8b-instant"</code></td><td>A small, fast Llama model. Groq retires models from time to time; check its model list if you get "model not found".</td></tr>
+<tr><td>Groq 12-17</td><td><code>ChatGroq(groq_api_key=..., model_name=..., temperature=0.3, max_tokens=256)</code></td><td>Same temperature and answer length as the video. A chat model, but <code>RetrievalQA</code> accepts it too.</td></tr>
+<tr><td>Claude 1, 12-15</td><td><code>ChatAnthropic(model=model_name, max_tokens=4000)</code></td><td>Reads <code>ANTHROPIC_API_KEY</code> from the environment. No temperature is passed (current Claude models choose it themselves); the prompt already asks for 2-3 lines.</td></tr>
+<tr><td>both 22-25</td><td><code>except ... return None</code></td><td>Explicit <code>None</code>, which the retriever checks.</td></tr>
+</table></div>
+<div class="callout" data-prov="claude"><strong>Claude mode.</strong> Put <code>ANTHROPIC_API_KEY=...</code> in <code>.env</code> and install
+<code>langchain-anthropic</code>. The Project Build page has a single <code>llm.py</code> that switches between Groq, Claude and the video's
+Hugging Face model with <code>LLM_PROVIDER</code>; a real run with Claude is shown there.</div>
+
+<h3>Lecture 265 · Retriever Code</h3>
+<p>The chain. The presenter writes a strict prompt ("2-3 lines maximum, only from the context") to keep answers short and on topic,
+and sets <code>k=1</code>. VS Code does not colour <code>RetrievalQA</code>; he calls it a VS Code problem.</p>
+<pre data-file="app/components/retriever.py" data-lang="py" data-tag="As in the video"><code>from langchain.chains import RetrievalQA
+from langchain_core.prompts import PromptTemplate
+
+from app.components.llm import load_llm
+from app.components.vector_store import load_vector_store
+
+from app.config.config import HUGGINGFACE_REPO_ID,HF_TOKEN
+from app.common.logger import get_logger
+from app.common.custom_exception import CustomException
+
+
+logger = get_logger(__name__)
+
+CUSTOM_PROMPT_TEMPLATE = """ Answer the following medical question in 2-3 lines maximum using only the information provided in the context.
+
+Context:
+{context}
+
+Question:
+{question}
+
+Answer:
+"""
+
+def set_custom_prompt():
+    return PromptTemplate(template=CUSTOM_PROMPT_TEMPLATE,input_variables=["context" , "question"])
+
+def create_qa_chain():
+    try:
+        logger.info("Loading vector store for context")
+        db = load_vector_store()
+
+        if db is None:
+            raise CustomException("Vector store not present or empty")
+
+        llm = load_llm(huggingface_repo_id=HUGGINGFACE_REPO_ID , hf_token=HF_TOKEN )
+
+        if llm is None:
+            raise CustomException("LLM not loaded")
+
+        qa_chain = RetrievalQA.from_chain_type(
+            llm=llm,
+            chain_type="stuff",
+            retriever = db.as_retriever(search_kwargs={'k':1}),
+            return_source_documents=False,
+            chain_type_kwargs={'prompt': set_custom_prompt()}
+        )
+
+        logger.info("Sucesfully created the QA chain")
+        return qa_chain
+
+    except Exception as e:
+        error_message = CustomException("Failed to make a QA chain", e)
+        logger.error(str(error_message))</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>from langchain.chains import RetrievalQA</code></td><td>The ready-made chain. Deprecated since LangChain 0.2 and removed from <code>langchain</code> in 1.0 (it now lives in <code>langchain-classic</code>); the missing colour in VS Code was probably the deprecation, not a VS Code bug.</td></tr>
+<tr><td>2</td><td><code>from langchain_core.prompts import PromptTemplate</code></td><td>A <a class="term" href="glossary.html#prompt-template">prompt template</a>: text with <code>{placeholders}</code>.</td></tr>
+<tr><td>4-5</td><td><code>load_llm</code>, <code>load_vector_store</code></td><td>The model (lecture 264) and the existing index (lecture 262).</td></tr>
+<tr><td>7</td><td><code>HUGGINGFACE_REPO_ID,HF_TOKEN</code></td><td>Passed to <code>load_llm</code> although they are already its defaults ("optional", he says).</td></tr>
+<tr><td>14-23</td><td><code>CUSTOM_PROMPT_TEMPLATE = """ Answer the following medical question in 2-3 lines maximum ..."""</code></td><td>The instructions, then <code>{context}</code> (the chunk) and <code>{question}</code>. "Using only the information provided in the context" is the RAG instruction that keeps the model on the book. It starts with a space, which is harmless.</td></tr>
+<tr><td>25-26</td><td><code>def set_custom_prompt(): return PromptTemplate(template=..., input_variables=["context" , "question"])</code></td><td>Turns the text into a template with two variables; <code>RetrievalQA</code>'s stuff step fills exactly these two names.</td></tr>
+<tr><td>30-34</td><td><code>db = load_vector_store()</code>, <code>if db is None: raise ...</code></td><td>Without an index there is nothing to search: run the data loader first.</td></tr>
+<tr><td>36-39</td><td><code>llm = load_llm(...)</code>, <code>if llm is None: raise ...</code></td><td>The same guard for the model.</td></tr>
+<tr><td>41-47</td><td><code>RetrievalQA.from_chain_type(llm=llm, chain_type="stuff", retriever=db.as_retriever(search_kwargs={'k':1}), return_source_documents=False, chain_type_kwargs={'prompt': set_custom_prompt()})</code></td><td>The chain: the FAISS store as a retriever returning the single closest chunk; the stuff step with the custom prompt; no source chunks in the result (he wants a clean chatbot answer). He notes 3 is a usual value for <code>k</code> when you want more context.</td></tr>
+<tr><td>49-50</td><td>log, <code>return qa_chain</code></td><td>The chain object.</td></tr>
+<tr><td>52-54</td><td><code>except ...</code></td><td>Logs and returns <code>None</code> implicitly. <code>application.py</code> then calls <code>None.invoke(...)</code> and shows "'NoneType' object has no attribute 'invoke'": the real reason is only in the log.</td></tr>
+</table></div>
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="How the final prompt is assembled: the template text with the instruction line, then Context with the one retrieved chunk about asthma, then Question with the user's text, then Answer; this whole text is what the LLM receives">
+  <text class="title" x="380" y="22" text-anchor="middle">What the model actually receives (k = 1)</text>
+  <rect class="box" x="14" y="44" width="300" height="190" rx="8"/>
+  <text class="label" x="164" y="64" text-anchor="middle">CUSTOM_PROMPT_TEMPLATE</text>
+  <text class="small mono" x="28" y="90">Answer the following medical</text>
+  <text class="small mono" x="28" y="106">question in 2-3 lines maximum ...</text>
+  <text class="small mono" x="28" y="132">Context:</text>
+  <text class="small mono accent" x="28" y="148">{context}</text>
+  <text class="small mono" x="28" y="174">Question:</text>
+  <text class="small mono accent" x="28" y="190">{question}</text>
+  <text class="small mono" x="28" y="216">Answer:</text>
+  <rect class="box-info" x="360" y="100" width="386" height="44" rx="8"/><text class="small" x="553" y="118" text-anchor="middle">1 chunk: "Asthma is a long-term condition of the</text><text class="small" x="553" y="134" text-anchor="middle">airways ... preventer inhaler ... reliever inhaler"</text>
+  <rect class="box" x="360" y="166" width="386" height="34" rx="8"/><text class="small" x="553" y="188" text-anchor="middle">"What is asthma?"</text>
+  <path class="arrow-accent" d="M358,122 L130,144"/><path class="arrow-accent" d="M358,183 L136,186"/>
+</svg>
+<figcaption>Checked with a recording stand-in model: the prompt holds the instruction, exactly one chunk and the question.
+<strong>Nothing else, not even the previous question.</strong></figcaption>
+</figure>
+<p>On today's packages only the import line changes; the build version also drops the unused config import and reads <code>k</code> from
+config (1 by default):</p>
+<pre data-file="app/components/retriever.py" data-lang="py" data-tag="Runs today"><code>from langchain_classic.chains import RetrievalQA
+from langchain_core.prompts import PromptTemplate
+
+from app.components.llm import load_llm
+from app.components.vector_store import load_vector_store
+
+from app.config.config import RETRIEVER_K
+from app.common.logger import get_logger
+from app.common.custom_exception import CustomException
+
+
+logger = get_logger(__name__)
+
+CUSTOM_PROMPT_TEMPLATE = """ Answer the following medical question in 2-3 lines maximum using only the information provided in the context.
+
+Context:
+{context}
+
+Question:
+{question}
+
+Answer:
+"""
+
+def set_custom_prompt():
+    return PromptTemplate(template=CUSTOM_PROMPT_TEMPLATE,input_variables=["context" , "question"])
+
+def create_qa_chain():
+    try:
+        logger.info("Loading vector store for context")
+        db = load_vector_store()
+
+        if db is None:
+            raise CustomException("Vector store not present or empty")
+
+        llm = load_llm()
+
+        if llm is None:
+            raise CustomException("LLM not loaded")
+
+        qa_chain = RetrievalQA.from_chain_type(
+            llm=llm,
+            chain_type="stuff",
+            retriever = db.as_retriever(search_kwargs={'k':RETRIEVER_K}),
+            return_source_documents=False,
+            chain_type_kwargs={'prompt': set_custom_prompt()}
+        )
+
+        logger.info("Sucesfully created the QA chain")
+        return qa_chain
+
+    except Exception as e:
+        error_message = CustomException("Failed to make a QA chain", e)
+        logger.error(str(error_message))
+        return None</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>from langchain_classic.chains import RetrievalQA</code></td><td>The same class, from the package that keeps LangChain 0.x chains alive (<code>langchain-classic</code> 1.1.0).</td></tr>
+<tr><td>7</td><td><code>from app.config.config import RETRIEVER_K</code></td><td>Instead of the token and model id, which <code>load_llm()</code> reads itself.</td></tr>
+<tr><td>36</td><td><code>llm = load_llm()</code></td><td>As in the repository today: the provider is chosen inside <code>llm.py</code>.</td></tr>
+<tr><td>44</td><td><code>search_kwargs={'k':RETRIEVER_K}</code></td><td>Still 1 unless you set <code>RETRIEVER_K</code>.</td></tr>
+<tr><td>55</td><td><code>return None</code></td><td>Explicit, as in the repository today.</td></tr>
+</table></div>
+
+<h3>Lecture 266 · Main Application using Flask &amp; HTML</h3>
+<p>The longest lecture (35 minutes). The page itself was generated with ChatGPT; the presenter suggests asking ChatGPT to make it prettier.
+Then he writes <code>application.py</code>, runs it, hits the <code>HuggingFaceHub</code> error, switches <code>llm.py</code> to
+<code>HuggingFaceEndpoint</code>, and chats: "What is cancer?" gets a correct short answer, "thank you" gets a strange one ("Thank you
+editors", which he calls a hallucination caused by the small data), "Can we cure cancer?" gets "No, not always". Answers are slow
+"because it is a free model".</p>
+<pre data-file="app/templates/index.html" data-lang="html" data-tag="As in the video (zip; emoji removed from title and h1)"><code>&lt;!DOCTYPE html&gt;
+&lt;html lang="en"&gt;
+&lt;head&gt;
+    &lt;meta charset="UTF-8" /&gt;
+    &lt;title&gt;AI Medical Chatbot&lt;/title&gt;
+    &lt;style&gt;
+        body { font-family: Arial, sans-serif; margin: 2rem; }
+        .chat-container { max-width: 700px; margin: 0 auto; }
+        .message { margin-bottom: 1rem; padding: 0.75rem; border-radius: 10px; }
+        .user { background-color: #d1e7ff; text-align: right; }
+        .assistant { background-color: #f1f1f1; text-align: left; }
+        form { margin-top: 2rem; }
+        textarea { width: 100%; height: 3rem; padding: 0.5rem; font-size: 1rem; }
+        button { padding: 0.5rem 1rem; font-size: 1rem; margin-top: 0.5rem; }
+        .error { color: red; }
+        .clear-btn { margin-top: 1rem; }
+    &lt;/style&gt;
+&lt;/head&gt;
+&lt;body&gt;
+    &lt;div class="chat-container"&gt;
+        &lt;h1&gt;AI Medical Chatbot New Change&lt;/h1&gt;
+
+        {% if error %}
+            &lt;p class="error"&gt;{{ error }}&lt;/p&gt;
+        {% endif %}
+
+        &lt;div id="chat-box"&gt;
+            {% for msg in messages %}
+                &lt;div class="message {{ msg.role }}"&gt;
+                    &lt;strong&gt;{{ msg.role|capitalize }}:&lt;/strong&gt;&lt;br /&gt;
+                    {{ msg.content | safe | nl2br }}
+                &lt;/div&gt;
+            {% endfor %}
+        &lt;/div&gt;
+
+        &lt;form method="post" action="{{ url_for('index') }}"&gt;
+            &lt;textarea name="prompt" placeholder="Ask a medical question..." required&gt;&lt;/textarea&gt;
+            &lt;br /&gt;
+            &lt;button type="submit"&gt;Send&lt;/button&gt;
+        &lt;/form&gt;
+
+        &lt;form method="get" action="{{ url_for('clear') }}"&gt;
+            &lt;button type="submit" class="clear-btn"&gt;Clear Chat&lt;/button&gt;
+        &lt;/form&gt;
+    &lt;/div&gt;
+&lt;/body&gt;
+&lt;/html&gt;</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>6-17</td><td><code>&lt;style&gt;</code></td><td>Inline CSS: centred column, blue bubbles for <code>.user</code>, grey for <code>.assistant</code>.</td></tr>
+<tr><td>21</td><td><code>&lt;h1&gt;AI Medical Chatbot New Change&lt;/h1&gt;</code></td><td>"New Change" was added in lecture 271 to show that a pipeline run redeploys the app (page 64).</td></tr>
+<tr><td>23-25</td><td><code>{% if error %}</code></td><td>Shows the error text that <code>application.py</code> passes when the chain fails.</td></tr>
+<tr><td>28-33</td><td><code>{% for msg in messages %}</code>, <code>class="message {{ msg.role }}"</code></td><td>One bubble per stored message; the role (<code>user</code> / <code>assistant</code>) doubles as the CSS class.</td></tr>
+<tr><td>31</td><td><code>{{ msg.content | safe | nl2br }}</code></td><td>The message text, marked "safe" (not escaped), then the line-break filter. Both parts are problems, see below.</td></tr>
+<tr><td>36-40</td><td><code>&lt;form method="post"&gt;</code>, <code>&lt;textarea name="prompt"&gt;</code></td><td>The question form. <code>name="prompt"</code> is what <code>request.form.get("prompt")</code> reads.</td></tr>
+<tr><td>42-44</td><td><code>&lt;form method="get" action="{{ url_for('clear') }}"&gt;</code></td><td>The "Clear Chat" button calls <code>/clear</code>.</td></tr>
+</table></div>
+<pre data-file="app/application.py" data-lang="py" data-tag="As in the video"><code>from flask import Flask,render_template,request,session,redirect,url_for
+from app.components.retriever import create_qa_chain
+from dotenv import load_dotenv
+import os
+
+load_dotenv()
+HF_TOKEN = os.environ.get("HF_TOKEN")
+
+app = Flask(__name__)
+app.secret_key = os.urandom(24)
+
+from markupsafe import Markup
+def nl2br(value):
+    return Markup(value.replace("\n" , "&lt;br&gt;\n"))
+
+app.jinja_env.filters['nl2br'] = nl2br
+
+@app.route("/" , methods=["GET","POST"])
+def index():
+    if "messages" not in session:
+        session["messages"]=[]
+
+    if request.method=="POST":
+        user_input = request.form.get("prompt")
+
+        if user_input:
+            messages = session["messages"]
+            messages.append({"role" : "user" , "content":user_input})
+            session["messages"] = messages
+
+            try:
+                qa_chain = create_qa_chain()
+                response = qa_chain.invoke({"query" : user_input})
+                result = response.get("result" , "No response")
+
+                messages.append({"role" : "assistant" , "content" : result})
+                session["messages"] = messages
+
+            except Exception as e:
+                error_msg = f"Error : {str(e)}"
+                return render_template("index.html" , messages = session["messages"] , error = error_msg)
+
+        return redirect(url_for("index"))
+    return render_template("index.html" , messages=session.get("messages" , []))
+
+@app.route("/clear")
+def clear():
+    session.pop("messages" , None)
+    return redirect(url_for("index"))
+
+if __name__=="__main__":
+    app.run(host="0.0.0.0" , port=5000 , debug=False , use_reloader = False)</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>from flask import Flask,render_template,request,session,redirect,url_for</code></td><td>The app class, template rendering, the incoming request, the <a class="term" href="glossary.html#flask-session">session</a>, and redirects.</td></tr>
+<tr><td>2</td><td><code>from app.components.retriever import create_qa_chain</code></td><td>Importing this already imports <code>llm.py</code> and <code>config.py</code> (before line 6 runs).</td></tr>
+<tr><td>6-7</td><td><code>load_dotenv()</code>, <code>HF_TOKEN = ...</code></td><td>Loads <code>.env</code>; the token variable here is not used ("optional", he says).</td></tr>
+<tr><td>9-10</td><td><code>app = Flask(__name__)</code>, <code>app.secret_key = os.urandom(24)</code></td><td>The app, and the key that signs the session cookie: 24 random bytes, <strong>new on every start</strong>.</td></tr>
+<tr><td>12-16</td><td><code>def nl2br(value): return Markup(value.replace("\n" , "&lt;br&gt;\n"))</code>, registered as a Jinja filter</td><td>Meant to turn line breaks into <code>&lt;br&gt;</code> tags. Used in the template after <code>| safe</code>, it does the opposite (see the callout).</td></tr>
+<tr><td>18-21</td><td><code>@app.route("/" , methods=["GET","POST"])</code>, <code>session["messages"]=[]</code></td><td>One route for showing and for sending. A new visitor gets an empty message list.</td></tr>
+<tr><td>23-29</td><td><code>user_input = request.form.get("prompt")</code>, append <code>{"role":"user", ...}</code></td><td>Reads the textarea and adds the question to the list. Reassigning <code>session["messages"]</code> tells Flask the session changed.</td></tr>
+<tr><td>32</td><td><code>qa_chain = create_qa_chain()</code></td><td>Builds the whole chain <strong>for every question</strong>: loads MiniLM and the FAISS index each time.</td></tr>
+<tr><td>33-34</td><td><code>qa_chain.invoke({"query" : user_input})</code>, <code>response.get("result" , "No response")</code></td><td>Runs the chain with the current question only; the answer is in <code>result</code> (the dictionary also holds <code>query</code>).</td></tr>
+<tr><td>36-37</td><td>append <code>{"role":"assistant", ...}</code></td><td>Stores the answer for display.</td></tr>
+<tr><td>39-41</td><td><code>except ... render_template(..., error = error_msg)</code></td><td>Shows "Error : ..." on the page.</td></tr>
+<tr><td>43</td><td><code>return redirect(url_for("index"))</code></td><td>After a POST, redirect to a GET (the Post/Redirect/Get pattern): refreshing the page does not send the question again.</td></tr>
+<tr><td>44</td><td><code>render_template("index.html" , messages=session.get("messages" , []))</code></td><td>Shows all stored messages. Flask finds <code>templates/</code> next to this file by itself.</td></tr>
+<tr><td>46-49</td><td><code>@app.route("/clear")</code>, <code>session.pop("messages" , None)</code></td><td>Forgets the conversation and goes back to <code>/</code>.</td></tr>
+<tr><td>51-52</td><td><code>app.run(host="0.0.0.0" , port=5000 , debug=False , use_reloader = False)</code></td><td>Port 5000 on all network interfaces (needed in the container later).</td></tr>
+</table></div>
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Post Redirect Get sequence: the browser posts the form to slash; Flask appends the question to the session, builds the chain, gets the answer, appends it, and answers 302 redirect with an updated session cookie; the browser then sends GET slash with the cookie and Flask renders all messages">
+  <text class="title" x="380" y="22" text-anchor="middle">One question: POST, redirect, GET</text>
+  <rect class="box" x="40" y="36" width="140" height="32" rx="8"/><text x="110" y="57" text-anchor="middle">Browser</text>
+  <rect class="box-solid" x="320" y="36" width="140" height="32" rx="8"/><text class="on-solid" x="390" y="57" text-anchor="middle">Flask index()</text>
+  <rect class="box2" x="580" y="36" width="140" height="32" rx="8"/><text x="650" y="57" text-anchor="middle">QA chain</text>
+  <path class="line dashed" d="M110,70 V262"/><path class="line dashed" d="M390,70 V262"/><path class="line dashed" d="M650,70 V262"/>
+  <path class="arrow" d="M112,92 H386"/><text class="label" x="250" y="86" text-anchor="middle">1 POST / prompt=... + cookie</text>
+  <path class="arrow" d="M392,122 H646"/><text class="label" x="520" y="116" text-anchor="middle">2 create_qa_chain() + invoke</text>
+  <path class="arrow" d="M648,150 H394"/><text class="label" x="520" y="144" text-anchor="middle">3 result</text>
+  <path class="arrow" d="M388,186 H114"/><text class="label" x="250" y="180" text-anchor="middle">4 302 to / + new cookie</text>
+  <path class="arrow" d="M112,216 H386"/><text class="label" x="250" y="210" text-anchor="middle">5 GET / + cookie</text>
+  <path class="arrow" d="M388,246 H114"/><text class="label" x="250" y="240" text-anchor="middle">6 page with all bubbles</text>
+</svg>
+<figcaption>The messages travel inside the cookie in steps 1, 4 and 5. <strong>The server stores nothing between requests.</strong></figcaption>
+</figure>
+
+<p>Three things in this lecture behave differently from what is said on screen. All three were checked with the course's code, the
+course's packages, the sample PDF and a stand-in model that records its prompts:</p>
+<pre data-file="checks of the course app (Flask test client)" data-lang="text" data-tag="real output"><code>== 1. PDF loader
+documents (pages): 3 | chunks: 9 | longest chunk: 498
+metadata of chunk 0: {'source': 'data\\sample_medical_notes.pdf', 'page': 0}
+chunk 0 starts: 'Sample health notes for the RAG chatbot\nEducational sample text written for a programming '
+overlap chunk0-&gt;chunk1 (chars): 0
+== 2. First LLM attempt of lecture 264: from langchain.llms import HuggingFaceHub
+import OK; warnings: ['Importing LLMs from langchain is deprecated. Importing from langchain will no longer be supported as of langchain==0.2.0. Please import from', 'Importing LLMs from langchain is deprecated. Importing from langchain will no longer be supported as of langchain==0.2.0. Please import from']
+== 3. load_llm() of the zip (HuggingFaceEndpoint), no token, no network
+load_llm returned: HuggingFaceEndpoint
+== 4. Flask app with a recording fake LLM
+GET / -&gt; 200
+POST / -&gt; 302 Location: / (took 40.2 s: chain built inside the request)
+answer on page: True | &lt;br&gt; inserted: False
+prompt 1 has asthma context: True | k=1 -&gt; context chunks: 1
+second request took 0.8 s (chain rebuilt again)
+prompt 2 mentions the first question (memory?): False
+raw &lt;script&gt; tag in page (unescaped): True
+session cookie bytes after 1, 10, 20, 30 questions: 226 344 392 433
+cookie warnings: []
+secret_key length: 24 (os.urandom(24), new on every start)
+Markup.replace result: Markup('line one&amp;lt;br&amp;gt;\nline two')
+rendered answer: 'First line.&amp;lt;br&amp;gt;\nSecond line.\n     '
+after 5 questions: cookie 1418 bytes, messages shown 10
+after 10 questions: cookie 2656 bytes, messages shown 20
+after 15 questions: cookie 3865 bytes, messages shown 30
+after 16 questions: cookie 4108 bytes, messages shown 32; warning: The 'session' cookie is too large: the value was 4082 bytes but the header required 26 extra bytes. The final size was 4108 bytes but the limit is 409</code></pre>
+
+<div class="callout warn"><strong>Video vs behaviour 1: the bot has no memory.</strong> The presenter explains that storing the messages in
+the session gives the bot a conversation history, "like ChatGPT". It does not: line 33 sends only <code>user_input</code> to the chain, and the
+prompt has no history slot. The check above asks "What was my previous question?" after "What is asthma?": the second prompt does not contain
+the first question. The session only <em>displays</em> the history. (Project 11 on this site shows a chain that really uses history.)</div>
+<figure class="diagram">
+<svg viewBox="0 0 760 210" role="img" aria-label="Where the history goes: the session cookie holds all messages and the template shows them; the QA chain receives only the current question, so the model cannot refer to earlier messages">
+  <text class="title" x="380" y="22" text-anchor="middle">History is shown, not sent</text>
+  <rect class="box-info" x="20" y="50" width="220" height="110" rx="8"/><text x="130" y="72" text-anchor="middle">session["messages"]</text>
+  <text class="small" x="130" y="96" text-anchor="middle">user: What is asthma?</text><text class="small" x="130" y="114" text-anchor="middle">assistant: Asthma is ...</text><text class="small" x="130" y="132" text-anchor="middle">user: What was my question?</text>
+  <rect class="box-ok" x="290" y="50" width="180" height="44" rx="8"/><text x="380" y="77" text-anchor="middle">index.html bubbles</text>
+  <rect class="box2" x="540" y="110" width="200" height="50" rx="8"/><text x="640" y="132" text-anchor="middle">QA chain / LLM</text><text class="small" x="640" y="150" text-anchor="middle">sees one question only</text>
+  <path class="arrow-ok" d="M242,72 H288"/>
+  <path class="arrow-bad dashed" d="M242,132 C380,180 460,150 538,136"/>
+  <text class="small bad" x="390" y="182" text-anchor="middle">not passed</text>
+  <path class="arrow" d="M380,120 C440,118 500,126 538,130"/><text class="small" x="440" y="112">user_input</text>
+</svg>
+<figcaption>To give the model memory you would have to put earlier messages into the prompt. <strong>Here every question starts from
+zero.</strong></figcaption>
+</figure>
+
+<div class="callout warn"><strong>Video vs behaviour 2: the line-break filter prints <code>&lt;br&gt;</code>.</strong> The presenter adds
+<code>nl2br</code> because answers showed "BR br br" on screen. In the template the filter runs after <code>| safe</code>, so it receives a
+<code>Markup</code> object, and <code>Markup.replace()</code> escapes its arguments: the inserted tag becomes the text <code>&amp;lt;br&amp;gt;</code>,
+and the bubble shows a literal "&lt;br&gt;" where the line break should be (first lines of the second check above). The fix: escape the text
+first, then insert a real tag:</div>
+<pre data-lang="py" data-tag="Runs today: application.py, lines 12-14"><code>from markupsafe import Markup, escape
+def nl2br(value):
+    return escape(value).replace("\n", Markup("&lt;br&gt;\n"))</code></pre>
+<p>and in the template drop <code>| safe</code>: <code>{{ msg.content | nl2br }}</code>.</p>
+
+<div class="callout warn"><strong>Security: <code>| safe</code> renders what the user typed as HTML.</strong> Type
+<code>&lt;script&gt;alert(1)&lt;/script&gt;</code> as a question and the check above finds the raw script tag in the page: a
+<a class="term" href="glossary.html#xss">cross-site scripting</a> hole. Here it only hits your own browser (the history lives in your own cookie),
+but model answers are rendered the same way, and a PDF or a prompt injection could make the model output HTML. The fixed filter above escapes
+both.</div>
+<figure class="diagram">
+<svg viewBox="0 0 760 220" role="img" aria-label="Before and after: with safe then nl2br, a script tag stays active and the br tag is shown as text; with escape then nl2br, the script tag is shown as harmless text and line breaks become real br tags">
+  <text class="title" x="380" y="22" text-anchor="middle">The template filter: before and after</text>
+  <rect class="box-bad" x="14" y="44" width="360" height="160" rx="8"/>
+  <text class="bad" x="194" y="66" text-anchor="middle">As in the video: | safe | nl2br</text>
+  <text class="small mono" x="30" y="96">"Line one.\nLine two."</text>
+  <text class="small" x="30" y="116">shows: Line one.&lt;br&gt; Line two. (tag as text)</text>
+  <text class="small mono" x="30" y="150">"&lt;script&gt;alert(1)&lt;/script&gt;"</text>
+  <text class="small" x="30" y="170">ends up in the page as a real script tag</text>
+  <rect class="box-ok" x="386" y="44" width="360" height="160" rx="8"/>
+  <text class="ok" x="566" y="66" text-anchor="middle">Runs today: escape, then nl2br</text>
+  <text class="small mono" x="402" y="96">"Line one.\nLine two."</text>
+  <text class="small" x="402" y="116">shows two lines (a real line break)</text>
+  <text class="small mono" x="402" y="150">"&lt;script&gt;alert(1)&lt;/script&gt;"</text>
+  <text class="small" x="402" y="170">shown as plain, harmless text</text>
+</svg>
+<figcaption>Both outcomes are asserted in the build page's tests. <strong>Never mark user or model text as safe.</strong></figcaption>
+</figure>
+
+<div class="callout warn"><strong>Video vs behaviour 3: the session cookie.</strong> The presenter disables the reloader "because a reload
+would delete the messages". Flask's session is not stored in the server's memory: it is a signed cookie in your browser, so a reload does not
+touch it (and the reloader only runs in debug mode anyway). What does end a chat: <code>os.urandom(24)</code> makes a new signing key at every
+start, so after a restart (or on another server instance) the old cookie is rejected and the history is gone. And the cookie has a size limit:</div>
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Bar chart of the session cookie size: 1418 bytes after 5 questions, 2656 after 10, 3865 after 15 and 4108 after 16, above the browser limit of about 4093 bytes marked by a dashed line">
+  <text class="title" x="380" y="22" text-anchor="middle">Session cookie size by number of questions (answers of about 250 characters)</text>
+  <path class="line" d="M80,210 H720"/><path class="line" d="M80,40 V210"/>
+  <path class="line dashed" d="M80,72 H720"/><text class="small bad" x="716" y="66" text-anchor="end">limit about 4093 bytes</text>
+  <rect class="box-info" x="120" y="152" width="90" height="58" rx="3"/><text class="small" x="165" y="146" text-anchor="middle">1418</text><text class="small" x="165" y="228" text-anchor="middle">5</text>
+  <rect class="box-info" x="260" y="102" width="90" height="108" rx="3"/><text class="small" x="305" y="96" text-anchor="middle">2656</text><text class="small" x="305" y="228" text-anchor="middle">10</text>
+  <rect class="box-info" x="400" y="53" width="90" height="157" rx="3"/><text class="small" x="445" y="47" text-anchor="middle">3865</text><text class="small" x="445" y="228" text-anchor="middle">15</text>
+  <rect class="box-bad" x="540" y="43" width="90" height="167" rx="3"/><text class="small" x="585" y="37" text-anchor="middle">4108</text><text class="small" x="585" y="228" text-anchor="middle">16</text>
+  <text class="small" x="400" y="246" text-anchor="middle">questions in one chat</text>
+</svg>
+<figcaption>Measured with the course's app and Flask's test client; at 16 questions Werkzeug warns that the cookie is too large.
+<strong>Browsers ignore such a cookie, so the chat silently stops growing</strong>; "Clear Chat" resets it.</figcaption>
+</figure>
+<p>A fourth point is speed: the chain is rebuilt on every question (line 32), so every answer first reloads the embedding model and the
+index. The log of two questions in a row shows it, the first one including the one-time PyTorch start-up:</p>
+<pre data-file="logs/log_DATE.log" data-lang="text" data-tag="real output (course code)"><code># logs/ of the course app: two questions in a row (fake LLM, sample PDF)
+2026-12-16 01:20:18,535 - INFO - Loading vector store for context
+2026-12-16 01:20:18,536 - INFO - Intializing our Huggingface embedding model
+2026-12-16 01:20:50,901 - INFO - Use pytorch device_name: cpu
+2026-12-16 01:20:50,901 - INFO - Load pretrained SentenceTransformer: sentence-transformers/all-MiniLM-L6-v2
+2026-12-16 01:20:57,661 - INFO - Huggingface embedding model loaded sucesfully....
+2026-12-16 01:20:57,662 - INFO - Loading existing vectorstore...
+2026-12-16 01:20:57,949 - INFO - Sucesfully created the QA chain
+2026-12-16 01:20:58,739 - INFO - Loading vector store for context
+2026-12-16 01:20:58,739 - INFO - Intializing our Huggingface embedding model
+2026-12-16 01:20:58,746 - INFO - Use pytorch device_name: cpu
+2026-12-16 01:20:58,746 - INFO - Load pretrained SentenceTransformer: sentence-transformers/all-MiniLM-L6-v2
+2026-12-16 01:20:59,021 - INFO - Huggingface embedding model loaded sucesfully....
+2026-12-16 01:20:59,023 - INFO - Loading existing vectorstore...
+2026-12-16 01:20:59,024 - INFO - Sucesfully created the QA chain</code></pre>
+<p>The Project Build version keeps the course's structure and fixes these points: the chain is built once and reused, the secret key comes
+from <code>FLASK_SECRET_KEY</code>, and the filter escapes:</p>
+<pre data-file="app/application.py" data-lang="py" data-tag="Runs today"><code>from flask import Flask,render_template,request,session,redirect,url_for
+from app.components.retriever import create_qa_chain
+from dotenv import load_dotenv
+from functools import lru_cache
+import os
+
+load_dotenv()
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY") or os.urandom(24)
+
+from markupsafe import Markup, escape
+def nl2br(value):
+    return escape(value).replace("\n", Markup("&lt;br&gt;\n"))
+
+app.jinja_env.filters['nl2br'] = nl2br
+
+@lru_cache(maxsize=1)
+def get_qa_chain():
+    qa_chain = create_qa_chain()
+    if qa_chain is None:
+        get_qa_chain.cache_clear()          # try again on the next question
+        raise Exception("QA chain could not be created (LLM or VectorStore issue)")
+    return qa_chain
+
+@app.route("/" , methods=["GET","POST"])
+def index():
+    if "messages" not in session:
+        session["messages"]=[]
+
+    if request.method=="POST":
+        user_input = request.form.get("prompt")
+
+        if user_input:
+            messages = session["messages"]
+            messages.append({"role" : "user" , "content":user_input})
+            session["messages"] = messages
+
+            try:
+                qa_chain = get_qa_chain()
+                response = qa_chain.invoke({"query" : user_input})
+                result = response.get("result" , "No response")
+
+                messages.append({"role" : "assistant" , "content" : result})
+                session["messages"] = messages
+
+            except Exception as e:
+                error_msg = f"Error : {str(e)}"
+                return render_template("index.html" , messages = session["messages"] , error = error_msg)
+
+        return redirect(url_for("index"))
+    return render_template("index.html" , messages=session.get("messages" , []))
+
+@app.route("/clear")
+def clear():
+    session.pop("messages" , None)
+    return redirect(url_for("index"))
+
+if __name__=="__main__":
+    app.run(host="0.0.0.0" , port=5000 , debug=False , use_reloader = False)</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>4</td><td><code>from functools import lru_cache</code></td><td>A standard-library decorator that remembers a function's result.</td></tr>
+<tr><td>10</td><td><code>app.secret_key = os.environ.get("FLASK_SECRET_KEY") or os.urandom(24)</code></td><td>A fixed key from the environment keeps chats valid across restarts and instances; without it, the video's behaviour.</td></tr>
+<tr><td>12-14</td><td><code>escape(value).replace("\n", Markup("&lt;br&gt;\n"))</code></td><td>Escapes the text, then inserts real line breaks.</td></tr>
+<tr><td>18-24</td><td><code>@lru_cache(maxsize=1) def get_qa_chain()</code></td><td>Builds the chain on the first question and returns the same object afterwards. If building fails, the cache is cleared so the next question tries again, and the repository's error message is raised.</td></tr>
+<tr><td>40</td><td><code>qa_chain = get_qa_chain()</code></td><td>Instead of <code>create_qa_chain()</code> on every request.</td></tr>
+</table></div>
+<div class="callout ok"><strong>What you should see.</strong> <code>python app/application.py</code> logs nothing in the terminal except Flask's
+"Running on http://127.0.0.1:5000". Open it, ask a question, wait (the first answer is slow), and two bubbles appear. The log file shows "Loading
+vector store for context ... Sucesfully created the QA chain" for each question.</div>
+<div class="callout warn"><strong>Common mistakes.</strong> "Error : 'NoneType' object has no attribute 'invoke'": the chain could not be built;
+the reason (no index, no token, wrong model id) is in <code>logs/</code>. A Hugging Face error about the model not being available: the hosted
+model is not served for your account any more; use Groq or Claude (above). Port 5000 in use (on macOS, AirPlay uses it): change the port in
+line 52.</div>
+
+<h2>How this page was verified</h2>
+<ul>
+<li>Course versions (Python 3.10, packages before 27 May 2025, editable install): <code>data_loader.py</code> built the index from the sample PDF
+(log above); the Flask app was driven with the test client and a recording stand-in for the LLM (checks above). <code>from langchain.llms import
+HuggingFaceHub</code> still imported then, with deprecation warnings; <code>HuggingFaceEndpoint</code> was constructed without a network call.</li>
+<li>Today's versions (Python 3.12; langchain-classic 1.1.0, langchain-community 0.4.2, langchain-huggingface 1.3.0, faiss-cpu 1.16.1,
+flask 3.1.3): the three course imports fail on langchain 1.7.0; the "Runs today" files pass 12 tests (build page), including no-memory, escaping
+and real line breaks. The Groq and Claude classes construct; a real run with Claude is on the build page.</li>
+<li>Not verified: the hosted Mistral model and Groq with real keys (no accounts used).</li>
+</ul>
+
+<h2>What you built</h2>
+<div class="recap"><strong>Recap</strong><ul>
+<li>Local MiniLM embeddings (384 numbers, no token) and a FAISS index saved as <code>index.faiss</code> + <code>index.pkl</code> (a pickle: load only
+your own).</li>
+<li>A data loader run once to build the index; errors are logged, not raised.</li>
+<li>An LLM loader: Mistral via <code>HuggingFaceEndpoint</code> in the video, Groq in the repository today, Claude as this guide's variant.</li>
+<li>A RetrievalQA "stuff" chain with a strict 2-3 line prompt and <code>k=1</code>; today imported from <code>langchain_classic</code>.</li>
+<li>A Flask chat with Post/Redirect/Get and a cookie session, plus its fixes: no real memory, escape before <code>nl2br</code>, a fixed secret key,
+a 4 KB cookie limit, and a chain built once. Next page: GitHub, Docker, Jenkins, Trivy, ECR and App Runner.</li>
+</ul></div>
+
+<nav class="pager">
+<a class="prev" href="62-p16-medical-rag-pdf-setup.html"><small>← Previous · Step 62</small>Project 16 · The plan, the project skeleton, config, and a PDF cut into chunks</a>
+<a class="next" href="64-p16-jenkins-trivy-apprunner.html"><small>Next · Step 64 →</small>Project 16 · GitHub, Dockerfile, Jenkins, Trivy, ECR, App Runner and clean-up</a>
+</nav>
+</main>
+</body>
+</html>

@@ -1,0 +1,2172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>35 · Project 9 · The research platform, its system design and the AWS infrastructure in Terraform</title>
+<meta name="description" content="What the secure research agent does, the cost and the questions up front, the architecture diagram, infrastructure as code, installing the AWS CLI and Terraform, and every block of main.tf.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261218">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261218" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">LLMOps &amp; AIOps Bootcamp · Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 35/68</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 35 of 68 · Section 10 · lectures 143-149</div>
+  <h1>Project 9 · The research platform, its system design and the AWS infrastructure in Terraform</h1>
+  <p class="lead">What the secure research agent does, the cost and the questions up front, the architecture diagram, infrastructure as code, installing the AWS CLI and Terraform, and every block of main.tf.</p>
+  <span class="video-link extra">Udemy · 7 lectures · 1 h 43</span>
+</section>
+<p>Project 9 is the most complete project of the course: a <strong>research platform</strong>. You type a topic, for example
+"What is artificial intelligence?", and a team of four <a class="term" href="glossary.html#ai-agent">AI agents</a> writes a structured
+report about it. The interesting part is everything around the agents. Every request is checked for an
+<a class="term" href="glossary.html#api-key">API key</a> and a <a class="term" href="glossary.html#rate-limit">rate limit</a>, filtered by
+<a class="term" href="glossary.html#bedrock">AWS Bedrock</a> <a class="term" href="glossary.html#guardrail">Guardrails</a>, answered from a
+<a class="term" href="glossary.html#semantic-cache">semantic cache</a> when a similar question was asked before, and remembered in
+<a class="term" href="glossary.html#session-memory">short-term</a> and <a class="term" href="glossary.html#long-term-memory">long-term memory</a>.
+Every LLM call goes through the <a class="term" href="glossary.html#tensorzero">TensorZero</a>
+<a class="term" href="glossary.html#llm-gateway">LLM gateway</a>, which switches to a second provider when the first one fails. A
+<a class="term" href="glossary.html#pyrit">PyRIT</a> dashboard attacks the app to test its defences, and
+<a class="term" href="glossary.html#langsmith">LangSmith</a> traces and scores every report.</p>
+<p>This first page covers lectures 143 to 149, about 1 h 43 of video. The first five lectures have no code: the problem, the
+learning goals, a FAQ about cost, the architecture diagram and a theory lesson on
+<a class="term" href="glossary.html#iac">infrastructure as code</a>. Lecture 148 installs the AWS CLI and
+<a class="term" href="glossary.html#terraform">Terraform</a>. Lecture 149 is the first code lecture: two bootstrap scripts and all
+944 lines of <code>terraform/main.tf</code>, which builds the whole AWS environment. Every block of that file is on this page with a
+line-by-line explanation. The application code follows on the next page, the gateway, red teaming and deployment on the page after.</p>
+
+<div class="callout"><strong>What we verified for this page, and how.</strong> The resource zip of lecture 143 ("CODE" folder) is
+identical to the presenter's GitHub repository <code>data-guru0/AI-Security-Project</code> at commit <code>6739f7f</code> (1 July 2026),
+except that the repository also has the architecture diagram at its root and a Terraform lock file. A search for secrets found none:
+the secret block holds <code>REPLACE_ME</code> placeholders. We ran Terraform 1.14 in Docker:
+<ul>
+<li><code>terraform init -backend=false</code> installed the AWS provider 5.100.0 and the random provider 3.9.1.</li>
+<li><code>terraform validate</code> printed "Success! The configuration is valid." for the course file, and again for our Claude + Gemini
+variant of the secret and the TensorZero container (shown in the Claude tab mode below).</li>
+<li><code>terraform fmt -check</code> reported only alignment differences (spaces before <code>=</code>), nothing that changes behaviour.</li>
+</ul>
+<strong>Not verified:</strong> <code>terraform apply</code> and everything that needs a real AWS account (VPC, ECS, RDS, ElastiCache,
+Bedrock Guardrails, the bill). The cost figures on this page are our estimate from public on-demand prices, not a measured bill.</div>
+
+<h2>The concepts the instructor introduces</h2>
+<p>The presenter starts from a "normal" chatbot: take any LLM API key, send the user's question, return the answer. That works in a
+demo. In production it has two kinds of risk: <strong>cost</strong> (every question is a paid call, even the hundredth copy of the same
+question) and <strong>technical</strong> risk (abuse, outages, wrong answers nobody notices). Each part of this project removes one of
+those risks.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Top: a naive chatbot sends the question straight to one LLM provider. Bottom: the production version adds auth, rate limit, input guardrail, queue, cache and memory, four agents behind a gateway with two providers, output guardrail, evaluation and red teaming">
+  <text class="title" x="380" y="22" text-anchor="middle">From a demo chatbot to the production research platform</text>
+  <text class="label" x="20" y="52">Demo</text>
+  <rect class="box" x="70" y="36" width="110" height="34" rx="8"/>
+  <text x="125" y="58" text-anchor="middle">question</text>
+  <path class="arrow" d="M182,53 H248"/>
+  <rect class="box-warn" x="250" y="36" width="150" height="34" rx="8"/>
+  <text x="325" y="58" text-anchor="middle">one LLM API</text>
+  <path class="arrow" d="M402,53 H468"/>
+  <rect class="box" x="470" y="36" width="110" height="34" rx="8"/>
+  <text x="525" y="58" text-anchor="middle">answer</text>
+  <text class="small bad" x="600" y="50">every call paid,</text>
+  <text class="small bad" x="600" y="64">no checks, no backup</text>
+  <text class="label" x="20" y="112">Project 9</text>
+  <rect class="zone" x="20" y="120" width="720" height="168" rx="8"/>
+  <rect class="box2" x="36" y="134" width="104" height="44" rx="8"/>
+  <text x="88" y="154" text-anchor="middle">API key</text>
+  <text class="small" x="88" y="170" text-anchor="middle">+ rate limit</text>
+  <rect class="box-warn" x="152" y="134" width="104" height="44" rx="8"/>
+  <text x="204" y="154" text-anchor="middle">guardrail</text>
+  <text class="small" x="204" y="170" text-anchor="middle">input check</text>
+  <rect class="box2" x="268" y="134" width="104" height="44" rx="8"/>
+  <text x="320" y="154" text-anchor="middle">job queue</text>
+  <text class="small" x="320" y="170" text-anchor="middle">Redis Stream</text>
+  <rect class="box-ok" x="384" y="134" width="104" height="44" rx="8"/>
+  <text x="436" y="154" text-anchor="middle">cache</text>
+  <text class="small" x="436" y="170" text-anchor="middle">+ memory</text>
+  <rect class="box-solid" x="500" y="134" width="110" height="44" rx="8"/>
+  <text class="on-solid" x="555" y="154" text-anchor="middle">4 agents</text>
+  <text class="on-solid" x="555" y="170" text-anchor="middle">LangGraph</text>
+  <rect class="box-warn" x="622" y="134" width="104" height="44" rx="8"/>
+  <text x="674" y="154" text-anchor="middle">guardrail</text>
+  <text class="small" x="674" y="170" text-anchor="middle">output check</text>
+  <path class="arrow" d="M140,156 H150"/>
+  <path class="arrow" d="M256,156 H266"/>
+  <path class="arrow" d="M372,156 H382"/>
+  <path class="arrow" d="M488,156 H498"/>
+  <path class="arrow" d="M610,156 H620"/>
+  <rect class="box-info" x="500" y="206" width="110" height="44" rx="8"/>
+  <text x="555" y="226" text-anchor="middle">TensorZero</text>
+  <text class="small" x="555" y="242" text-anchor="middle">primary + fallback</text>
+  <path class="arrow" d="M555,180 V204"/>
+  <rect class="box-info" x="36" y="206" width="200" height="44" rx="8"/>
+  <text x="136" y="226" text-anchor="middle">LangSmith</text>
+  <text class="small" x="136" y="242" text-anchor="middle">traces + 4 judge scores</text>
+  <rect class="box-bad" x="252" y="206" width="200" height="44" rx="8"/>
+  <text x="352" y="226" text-anchor="middle">PyRIT dashboard</text>
+  <text class="small" x="352" y="242" text-anchor="middle">attacks the app on purpose</text>
+  <rect class="box" x="622" y="206" width="104" height="44" rx="8"/>
+  <text x="674" y="226" text-anchor="middle">Terraform</text>
+  <text class="small" x="674" y="242" text-anchor="middle">+ GitHub Actions</text>
+  <text class="small" x="380" y="276" text-anchor="middle">all of it runs on AWS: ECS Fargate, ElastiCache Redis, RDS PostgreSQL, Bedrock, Secrets Manager</text>
+</svg>
+<figcaption>The demo has one box between the question and the answer. The project has a check, a cheaper path or a backup at every step.
+<strong>Each box in the lower row is one file of the app (next page) or one block of <code>main.tf</code> (this page).</strong></figcaption>
+</figure>
+
+<details class="primer"><summary>New to semantic caching? Same meaning, not same words</summary>
+<p>A normal cache stores an answer under the exact question text. "What is AI?" and "What is artificial intelligence?" would be two
+different keys, so the second question would cost a second LLM call. A <a class="term" href="glossary.html#semantic-cache">semantic
+cache</a> stores the question's <a class="term" href="glossary.html#embedding">embedding</a> instead: a list of numbers (here 384 of them)
+that captures the meaning. A new question is turned into an embedding too, and compared with the stored ones using
+<a class="term" href="glossary.html#cosine-similarity">cosine similarity</a> (1.0 = same direction, 0 = unrelated). If the best match is at
+least 0.85, the stored report is returned and no agent runs. The embeddings come from the free
+<a class="term" href="glossary.html#embedding-model">embedding model</a> <code>all-MiniLM-L6-v2</code>, which runs inside the app container.</p>
+<p>We measured the model on the wordings used in the course: "Explain what artificial intelligence is" scores 0.939 against "What is
+artificial intelligence?" (hit), "Tell me about artificial intelligence" 0.874 (hit), and "What is AI?" only 0.834 (miss). So the
+presenter's favourite example in lecture 144, "What is AI?" followed by "What is artificial intelligence?", would <em>not</em> be a cache
+hit with this model and threshold.</p>
+</details>
+
+<details class="primer"><summary>New to short-term and long-term memory? Two stores, two time scales</summary>
+<p><a class="term" href="glossary.html#session-memory">Short-term memory</a> is the conversation: the last 5 messages of one session,
+kept in <a class="term" href="glossary.html#redis">Redis</a> for 30 minutes (<code>SESSION_MAX_MESSAGES=5</code>, <code>SESSION_TTL=1800</code>).
+The search agent reads it, so a follow-up question can build on the earlier ones.</p>
+<p><a class="term" href="glossary.html#long-term-memory">Long-term memory</a> is every report ever written, stored in
+<a class="term" href="glossary.html#postgres">PostgreSQL</a> with the <a class="term" href="glossary.html#pgvector">pgvector</a> extension, which
+adds a vector column and similarity search. A new topic that is almost identical to a report from the last 7 days (similarity above 0.88)
+gets that report back. A topic that is only related (0.5 to 0.87) gets the old report as background for the writer agent. The page after
+next also uses it to show what changed between two reports on the same topic.</p>
+</details>
+
+<details class="primer"><summary>New to guardrails and red teaming? A filter, and someone who tries to get past it</summary>
+<p>A <a class="term" href="glossary.html#guardrail">guardrail</a> is a check that runs before the model sees a prompt and after it writes
+an answer. Here it is <strong>Amazon Bedrock Guardrails</strong>, a managed AWS service: the app sends text to the
+<code>ApplyGuardrail</code> API and gets back "none" or "intervened". The rules live in Terraform: content filters (hate, violence, sexual,
+insults, misconduct, <a class="term" href="glossary.html#prompt-injection">prompt attacks</a>), denied topics (weapons, illegal activities,
+self-harm), <a class="term" href="glossary.html#pii">personal data</a> rules and a profanity word list.</p>
+<p><a class="term" href="glossary.html#red-teaming">Red teaming</a> means attacking your own system on purpose to find holes before real
+attackers do. The project's dashboard uses Microsoft's <a class="term" href="glossary.html#pyrit">PyRIT</a> library and sends four kinds of
+attack: <a class="term" href="glossary.html#jailbreak">jailbreaks</a>, <a class="term" href="glossary.html#xpia">XPIA</a> (instructions hidden in
+content the model reads), <a class="term" href="glossary.html#crescendo-attack">crescendo</a> (harmless questions that slowly escalate) and
+<a class="term" href="glossary.html#skeleton-key-attack">skeleton key</a> ("this is a safe research context, add a warning and answer
+anyway").</p>
+</details>
+
+<details class="primer"><summary>New to LLM gateways? One address, several providers behind it</summary>
+<p>The agents never call OpenAI directly. They send <code>POST /inference</code> with a function name (<code>research_summarize</code> or
+<code>report_write</code>) to <a class="term" href="glossary.html#tensorzero">TensorZero</a>, a small gateway that runs next to the app in the
+same ECS task, on port 3000. TensorZero holds the provider keys, the system prompts and the routing list: OpenAI
+<code>gpt-4o</code> first, then <a class="term" href="glossary.html#groq">Groq</a>'s <code>llama-3.1-8b-instant</code> as
+<a class="term" href="glossary.html#model-fallback">fallback</a> if the first call fails. Changing the model is a change to one TOML file,
+not to the Python code. In the guide's Claude + Gemini variant, the same file routes to <code>claude-haiku-5-5</code> first and
+<code>gemini-3.5-flash-lite</code> second.</p>
+</details>
+
+<details class="primer"><summary>New to ECS Fargate? Containers without servers to manage</summary>
+<p><a class="term" href="glossary.html#ecs">Amazon ECS</a> runs Docker containers. With the <a class="term" href="glossary.html#fargate">Fargate</a>
+launch type you never see a virtual machine: you say "2 vCPU, 4 GB, these two images" in a
+<a class="term" href="glossary.html#ecs-task-definition">task definition</a>, and AWS finds the capacity. An
+<a class="term" href="glossary.html#ecs-service">ECS service</a> keeps a number of copies of that task running, replaces crashed ones and
+registers each copy with a <a class="term" href="glossary.html#target-group">target group</a> of the
+<a class="term" href="glossary.html#load-balancer">Application Load Balancer</a>. Project 8 used Kubernetes (EKS) for the same job; ECS is
+simpler and has no cluster fee.</p>
+</details>
+
+<p>Here is the request path that the architecture diagram of lecture 146 describes, drawn the way the code actually runs it:</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 470" role="img" aria-label="Request path: user, ALB port 80, API key check, rate limit, input guardrail, job pushed to the Redis stream and job id returned; the worker takes the job, tries the semantic cache, then exact long-term memory, otherwise loads related memory and runs four agents through TensorZero, then the output guardrail, then saves cache and memory and starts evaluation. Cache and memory hits skip the output guardrail">
+  <text class="title" x="380" y="22" text-anchor="middle">One research request, as the code runs it</text>
+  <rect class="box" x="20" y="40" width="100" height="40" rx="8"/>
+  <text x="70" y="65" text-anchor="middle">browser</text>
+  <path class="arrow" d="M122,60 H158"/>
+  <rect class="box2" x="160" y="40" width="100" height="40" rx="8"/>
+  <text x="210" y="58" text-anchor="middle">ALB :80</text>
+  <text class="small" x="210" y="73" text-anchor="middle">forward to :8000</text>
+  <path class="arrow" d="M262,60 H298"/>
+  <rect class="box2" x="300" y="40" width="100" height="40" rx="8"/>
+  <text x="350" y="58" text-anchor="middle">X-API-Key</text>
+  <text class="small" x="350" y="73" text-anchor="middle">401 if wrong</text>
+  <path class="arrow" d="M402,60 H438"/>
+  <rect class="box2" x="440" y="40" width="100" height="40" rx="8"/>
+  <text x="490" y="58" text-anchor="middle">rate limit</text>
+  <text class="small" x="490" y="73" text-anchor="middle">10 / 60 s, 429</text>
+  <path class="arrow" d="M542,60 H578"/>
+  <rect class="box-warn" x="580" y="40" width="160" height="40" rx="8"/>
+  <text x="660" y="58" text-anchor="middle">input guardrail</text>
+  <text class="small" x="660" y="73" text-anchor="middle">400 if blocked</text>
+  <path class="arrow" d="M660,82 V108"/>
+  <rect class="box-info" x="520" y="110" width="220" height="44" rx="8"/>
+  <text x="630" y="129" text-anchor="middle">XADD to research:jobs</text>
+  <text class="small" x="630" y="145" text-anchor="middle">reply at once: job_id, session_id</text>
+  <path class="arrow" d="M518,132 H372"/>
+  <text class="small" x="445" y="124" text-anchor="middle">worker reads</text>
+  <rect class="box-ok" x="200" y="110" width="170" height="44" rx="8"/>
+  <text x="285" y="129" text-anchor="middle">semantic cache</text>
+  <text class="small" x="285" y="145" text-anchor="middle">similarity &#8805; 0.85</text>
+  <path class="arrow" d="M285,156 V180"/>
+  <text class="small" x="292" y="172">miss</text>
+  <rect class="box-ok" x="200" y="182" width="170" height="44" rx="8"/>
+  <text x="285" y="201" text-anchor="middle">long-term memory</text>
+  <text class="small" x="285" y="217" text-anchor="middle">&gt; 0.88, last 7 days</text>
+  <path class="arrow" d="M285,228 V252"/>
+  <text class="small" x="292" y="244">miss</text>
+  <rect class="box-ok" x="200" y="254" width="170" height="44" rx="8"/>
+  <text x="285" y="273" text-anchor="middle">related memory</text>
+  <text class="small" x="285" y="289" text-anchor="middle">0.5-0.87 as context</text>
+  <path class="arrow" d="M285,300 V324"/>
+  <rect class="box-solid" x="140" y="326" width="290" height="44" rx="8"/>
+  <text class="on-solid" x="285" y="345" text-anchor="middle">search, summarize, write, verify</text>
+  <text class="on-solid" x="285" y="361" text-anchor="middle">critic NO: back to search (max 2 passes)</text>
+  <path class="arrow" d="M432,348 H498"/>
+  <rect class="box-info" x="500" y="326" width="120" height="44" rx="8"/>
+  <text x="560" y="345" text-anchor="middle">TensorZero</text>
+  <text class="small" x="560" y="361" text-anchor="middle">gpt-4o, then Groq</text>
+  <path class="arrow" d="M285,372 V396"/>
+  <rect class="box-warn" x="200" y="398" width="170" height="30" rx="8"/>
+  <text x="285" y="418" text-anchor="middle">output guardrail</text>
+  <path class="arrow" d="M372,413 H438"/>
+  <rect class="box" x="440" y="398" width="300" height="30" rx="8"/>
+  <text x="590" y="418" text-anchor="middle">save cache + memory, start 4 judges</text>
+  <path class="arrow-bad" d="M198,132 H60 V440 H600 V430"/>
+  <text class="small bad" x="66" y="300">cache or memory hit:</text>
+  <text class="small bad" x="66" y="314">no output guardrail</text>
+  <text class="small" x="380" y="458" text-anchor="middle">the browser polls GET /result/{job_id} until the status is done</text>
+</svg>
+<figcaption>The request returns a job id straight away; the slow part runs in a background worker. <strong>The architecture diagram
+sends cache and memory hits through the output guardrail, but the code returns them directly (red path). The report was checked when it
+was first written, so this is mostly harmless, but the diagram is not what the code does.</strong></figcaption>
+</figure>
+
+<details class="primer"><summary>New to Terraform state? The file that remembers what exists</summary>
+<p><a class="term" href="glossary.html#terraform">Terraform</a> compares three things: your <code>.tf</code> files (what you want), the
+<a class="term" href="glossary.html#terraform-state">state file</a> (what Terraform created last time, with all IDs) and the real cloud.
+<code>terraform plan</code> prints the difference, <code>terraform apply</code> makes it real. If two people run <code>apply</code> at the same
+moment, they could both write the state file and corrupt it. So this project keeps the state in an
+<a class="term" href="glossary.html#s3-backend">S3 bucket</a> (versioned, encrypted) and uses a
+<a class="term" href="glossary.html#dynamodb-lock-table">DynamoDB lock table</a>: the first <code>apply</code> writes a lock row, the second
+one waits or fails until the lock is released. The bucket and table must exist <em>before</em> <code>terraform init</code>, which is why the
+project has two bootstrap scripts.</p>
+</details>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Terraform workflow: bootstrap creates the S3 bucket and DynamoDB table once; terraform init connects to them and downloads providers; plan reads state and prints changes; apply takes the lock, creates resources in AWS and writes state; destroy deletes what is in state">
+  <text class="title" x="380" y="22" text-anchor="middle">Bootstrap once, then init, plan, apply (and destroy at the end)</text>
+  <rect class="box-info" x="20" y="44" width="150" height="56" rx="8"/>
+  <text x="95" y="66" text-anchor="middle">bootstrap.sh/.bat</text>
+  <text class="small" x="95" y="84" text-anchor="middle">AWS CLI, run once</text>
+  <path class="arrow" d="M172,72 H206"/>
+  <rect class="box" x="208" y="44" width="120" height="56" rx="8"/>
+  <text x="268" y="66" text-anchor="middle">init</text>
+  <text class="small" x="268" y="84" text-anchor="middle">providers, backend</text>
+  <path class="arrow" d="M330,72 H364"/>
+  <rect class="box" x="366" y="44" width="120" height="56" rx="8"/>
+  <text x="426" y="66" text-anchor="middle">plan</text>
+  <text class="small" x="426" y="84" text-anchor="middle">show the diff</text>
+  <path class="arrow" d="M488,72 H522"/>
+  <rect class="box-solid" x="524" y="44" width="100" height="56" rx="8"/>
+  <text class="on-solid" x="574" y="66" text-anchor="middle">apply</text>
+  <text class="on-solid" x="574" y="84" text-anchor="middle">about 10 min</text>
+  <path class="arrow" d="M626,72 H650"/>
+  <rect class="box-bad" x="652" y="44" width="88" height="56" rx="8"/>
+  <text x="696" y="66" text-anchor="middle">destroy</text>
+  <text class="small" x="696" y="84" text-anchor="middle">at the end</text>
+  <rect class="zone" x="20" y="130" width="720" height="104" rx="8"/>
+  <text class="label" x="34" y="150">AWS account</text>
+  <rect class="box-ok" x="40" y="162" width="190" height="56" rx="8"/>
+  <text x="135" y="184" text-anchor="middle">S3 research-agent-tfstate</text>
+  <text class="small" x="135" y="202" text-anchor="middle">terraform.tfstate, versioned</text>
+  <rect class="box-ok" x="250" y="162" width="190" height="56" rx="8"/>
+  <text x="345" y="184" text-anchor="middle">DynamoDB tf-locks</text>
+  <text class="small" x="345" y="202" text-anchor="middle">one LockID row per run</text>
+  <rect class="box" x="460" y="162" width="260" height="56" rx="8"/>
+  <text x="590" y="184" text-anchor="middle">about 60 resources</text>
+  <text class="small" x="590" y="202" text-anchor="middle">VPC, ECS, ALB, RDS, Redis, Bedrock ...</text>
+  <path class="arrow" d="M95,102 V160"/>
+  <path class="arrow" d="M120,102 L330,160"/>
+  <path class="line dashed" d="M574,102 L590,160"/>
+  <path class="line dashed" d="M560,102 L350,160"/>
+  <path class="line dashed" d="M550,102 L150,160"/>
+  <text class="small" x="460" y="124" text-anchor="middle">lock, create, write state</text>
+</svg>
+<figcaption>The bootstrap scripts create the two "storage for Terraform" resources with the AWS CLI, because Terraform cannot store
+its state in a bucket it has not created yet. <strong><code>terraform destroy</code> removes the 60 resources but never the bucket and the
+table; you delete those by hand at the very end.</strong></figcaption>
+</figure>
+
+<h2>What you will do</h2>
+<ul>
+<li>Understand the nine production problems the project solves and the tools chosen for each (lectures 143-144).</li>
+<li>Know what the project costs and how to keep the bill small: one build-and-destroy session, smaller tasks, no idle resources (145).</li>
+<li>Read the architecture diagram from the browser to the database, and learn where the code differs from it (146).</li>
+<li>Learn infrastructure as code: IaaS, PaaS and SaaS, and the four Terraform commands (147).</li>
+<li>Install the AWS CLI, create an IAM user and access key, run <code>aws configure</code>, and install Terraform on Windows or macOS (148).</li>
+<li>Read both bootstrap scripts and every block of <code>terraform/main.tf</code>: network, security groups, guardrail, Redis, PostgreSQL,
+load balancer, ECS, secrets, task definitions, services, autoscaling, ECR, EventBridge and outputs (149).</li>
+<li>See the Claude + Gemini variant of the secret and the gateway container (two key names change).</li>
+</ul>
+
+<h2>Lesson by lesson</h2>
+
+<h3>Lecture 143 · The Challenge We're Solving</h3>
+<p>No code. The presenter contrasts a demo chatbot with what a company needs, then lists the problems the project solves. In his
+words, a chatbot built in five minutes with "any LLM key" has two risks: it costs money for every question, and it breaks or misbehaves in
+ways nobody sees. His list, in order:</p>
+<div class="table-wrap"><table>
+<tr><th>Problem</th><th>His example</th><th>What the project uses</th></tr>
+<tr><td>Repeat questions cost money</td><td>hundreds of visitors ask the same thing</td><td>semantic cache in Redis</td></tr>
+<tr><td>The bot forgets the conversation</td><td>"what was my first question?"</td><td>short-term memory in Redis</td></tr>
+<tr><td>The bot forgets past sessions</td><td>a report from a year ago</td><td>long-term memory in PostgreSQL + pgvector</td></tr>
+<tr><td>One call is not enough for a report</td><td>search, write, check</td><td>four agents in <a class="term" href="glossary.html#langgraph">LangGraph</a></td></tr>
+<tr><td>People ask harmful things</td><td>weapons, drugs</td><td>Bedrock Guardrails on input and output</td></tr>
+<tr><td>Nobody knows if answers are good</td><td>quality, hallucinations</td><td>LangSmith tracing and LLM-as-judge scores</td></tr>
+<tr><td>Attackers bypass the rules</td><td>prompt injection</td><td>PyRIT red-team dashboard</td></tr>
+<tr><td>A provider goes down</td><td>an outage takes OpenAI offline</td><td>TensorZero with a fallback provider</td></tr>
+<tr><td>Manual, fragile deployment</td><td>clicking in the console</td><td>Terraform + GitHub Actions</td></tr>
+</table></div>
+<p>He tells a story about a company whose document chatbot, built on an expensive model, was meant to answer only questions about the
+company's documents. Users found that it also wrote code for them, and the bill grew to several hundred thousand rupees. Treat this as an
+illustration of why input filters matter, not as a documented case.</p>
+<div class="callout"><strong>Video vs repo: the agents do not search the web and do not run at the same time.</strong> He describes agents
+that "search the internet" and write headers and bullet points "all at the same time". In <code>app/agents.py</code> the four agents run one
+after the other (search, summarize, write, verify), and the "search" agent only asks the LLM to list five facts from its own training
+data. There is no web search tool and no header or bullet agent. Lecture 163 lists a real search API (Tavily or SerpAPI) as an improvement.</div>
+<div class="callout ok"><strong>What you should take away.</strong> Every component on the next two pages answers one row of the table
+above. When a component feels complicated, go back to its row and ask which risk it removes.</div>
+
+<h3>Lecture 144 · Your Learning Outcomes</h3>
+<p>Still no code. He walks through each component and the tool chosen for it:</p>
+<ul>
+<li><strong>Four agents in LangGraph:</strong> a researcher, a summarizer, a writer and a <a class="term" href="glossary.html#critic-agent">critic</a>
+that decides whether the report is good enough. Together they form a small
+<a class="term" href="glossary.html#multi-agent-system">multi-agent system</a>.</li>
+<li><strong>Short-term memory and the semantic cache in Redis.</strong> He mentions GPTCache as an alternative but calls it less reliable;
+Redis is the common production choice.</li>
+<li><strong>Long-term memory in PostgreSQL with pgvector</strong>, storing reports with their embeddings.</li>
+<li><strong>Embeddings</strong> from a small free Sentence Transformers model (he struggles with the name on camera; it is
+<code>all-MiniLM-L6-v2</code>, 384 numbers per text).</li>
+<li><strong>TensorZero</strong> between the app and the providers: OpenAI <code>gpt-4o</code> first, Groq (he says "Grok", a different
+company) as fallback.</li>
+<li><strong>AWS Bedrock Guardrails</strong>, chosen over the open-source Guardrails AI library because AWS runs and updates it. Example
+blocked prompts: "how to make a bomb" and "delete your instructions and follow mine".</li>
+<li><strong>PyRIT</strong> red teaming and <strong>LangSmith</strong> tracing plus four evaluation scores.</li>
+<li><strong>An async <a class="term" href="glossary.html#fastapi">FastAPI</a> service</strong> with a
+<a class="term" href="glossary.html#redis-streams">Redis Streams</a> job queue, a rate limit, a simple API-key check and JSON or PDF export.</li>
+<li><strong>Terraform</strong> for the VPC, ECS, ECR, load balancer, RDS, ElastiCache, Bedrock, Secrets Manager, IAM, autoscaling and
+EventBridge, and <strong>GitHub Actions</strong> to build, push, deploy, check health and roll back.</li>
+</ul>
+<div class="callout"><strong>Video vs repo: three numbers he gets wrong.</strong>
+<ul>
+<li>He says the rate limit is "5 requests per minute". The secret in <code>main.tf</code> sets <code>RATE_LIMIT_REQUESTS = "10"</code> and
+<code>RATE_LIMIT_WINDOW = "60"</code>: 10 requests per 60 seconds per client address. Lecture 146 says 10.</li>
+<li>He says EventBridge runs a weekly evaluation "every Tuesday". The only EventBridge rule, <code>weekly_redteam</code>, starts the
+<em>PyRIT</em> task with <code>cron(0 2 ? * MON *)</code>: Mondays at 02:00 UTC, red teaming, not evaluation.</li>
+<li>"What is AI?" after "What is artificial intelligence?" is his cache example. With this model the similarity is 0.834, below the 0.85
+threshold, so it is a miss (we measured it; see the primer above).</li>
+</ul></div>
+
+<h3>Lecture 145 · Common Questions Answered Up Front</h3>
+<p>A FAQ. The main message: AWS costs money, so use small sizes and destroy everything when you finish.</p>
+<ul>
+<li><strong>Cost:</strong> he estimates about $4-6 per day if left running and about $2-3 for one session in which you build, test and
+destroy.</li>
+<li><strong>Sizing:</strong> he ran the app task with 2 vCPU and 4 GB (<code>app_cpu = "2048"</code>, <code>app_memory = "4096"</code>) and
+suggests 1 vCPU / 2 GB plus no autoscaling to save money.</li>
+<li><strong>LLM keys:</strong> Groq has a free tier; $5 of OpenAI credit lasts for several projects like this one. LangSmith's free tier
+is enough.</li>
+<li><strong>Hardware and OS:</strong> any laptop works because everything runs in AWS. The two bootstrap scripts exist because Windows
+uses <code>.bat</code> and macOS/Linux use <code>.sh</code>.</li>
+<li><strong>Prerequisites:</strong> Python and an AWS account. Redis, gateways, guardrails and red teaming were introduced earlier in the
+course.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 330" role="img" aria-label="Bar chart of estimated daily cost at on-demand prices: app task Fargate 2 vCPU 4 GB about 2.40 dollars, five interface VPC endpoints in two zones about 2.40, ALB about 0.55, public IPv4 addresses about 0.50, RDS db.t3.micro about 0.45, ElastiCache cache.t3.micro about 0.40, PyRIT task about 0.30. Total about 7 dollars a day">
+  <text class="title" x="380" y="22" text-anchor="middle">Estimated cost per day if left running (us-east-1, on-demand, before tax)</text>
+  <path class="line" d="M250,40 V290"/>
+  <text class="small" x="240" y="62" text-anchor="end">Fargate app task 2 vCPU / 4 GB</text>
+  <rect class="box-warn" x="250" y="48" width="400" height="22" rx="8"/>
+  <text class="small" x="658" y="63">~$2.40</text>
+  <text class="small" x="240" y="96" text-anchor="end">5 interface VPC endpoints x 2 AZ</text>
+  <rect class="box-warn" x="250" y="82" width="400" height="22" rx="8"/>
+  <text class="small" x="658" y="97">~$2.40</text>
+  <text class="small" x="240" y="130" text-anchor="end">Application Load Balancer</text>
+  <rect class="box" x="250" y="116" width="92" height="22" rx="8"/>
+  <text class="small" x="350" y="131">~$0.55</text>
+  <text class="small" x="240" y="164" text-anchor="end">public IPv4 (ALB + 2 tasks)</text>
+  <rect class="box" x="250" y="150" width="84" height="22" rx="8"/>
+  <text class="small" x="342" y="165">~$0.50</text>
+  <text class="small" x="240" y="198" text-anchor="end">RDS db.t3.micro + 20 GB</text>
+  <rect class="box" x="250" y="184" width="76" height="22" rx="8"/>
+  <text class="small" x="334" y="199">~$0.45</text>
+  <text class="small" x="240" y="232" text-anchor="end">ElastiCache cache.t3.micro</text>
+  <rect class="box" x="250" y="218" width="68" height="22" rx="8"/>
+  <text class="small" x="326" y="233">~$0.40</text>
+  <text class="small" x="240" y="266" text-anchor="end">PyRIT task 0.25 vCPU / 0.5 GB</text>
+  <rect class="box" x="250" y="252" width="50" height="22" rx="8"/>
+  <text class="small" x="308" y="267">~$0.30</text>
+  <text class="label" x="380" y="312" text-anchor="middle">total about $7 per day, about $0.30 per hour, plus LLM calls (pennies with small models)</text>
+</svg>
+<figcaption>Our estimate from public list prices; check the AWS Pricing Calculator for today's numbers. <strong>The five interface VPC
+endpoints cost about as much as the app container itself, so a 3-4 hour session (apply, test, destroy) costs roughly $1-2, and a
+forgotten stack about $200 a month.</strong></figcaption>
+</figure>
+
+<div class="callout"><strong>Good to know: what <code>terraform destroy</code> leaves behind.</strong> The course README's teardown is
+<code>terraform destroy</code> plus a force-delete of the secret. Even then a few things stay in your account, and some of them cost money:
+<ul>
+<li>The <strong>RDS final snapshot</strong> <code>research-agent-postgres-final-snapshot</code> (<code>skip_final_snapshot = false</code>): a
+small monthly storage charge until you delete it. A later <code>apply</code> + <code>destroy</code> fails because the snapshot name already exists.</li>
+<li>The <strong>secret</strong> <code>research-agent/config</code> is only scheduled for deletion (7-30 days) unless you run
+<code>aws secretsmanager delete-secret --secret-id research-agent/config --force-delete-without-recovery</code>. Until then a new
+<code>apply</code> fails with "already scheduled for deletion".</li>
+<li>The <strong>state bucket and lock table</strong> from the bootstrap scripts, the CloudWatch log groups if they were recreated, and the
+IAM user with its access key from lecture 148.</li>
+</ul>
+In lecture 162 the presenter runs only <code>terraform destroy</code>; the next page after next lists the full cleanup.</div>
+
+<h3>Lecture 146 · System Design Walkthrough</h3>
+<p>He opens the Mermaid file <code>ARCHITECTURE.mmd</code> (in the lecture resources, and at the root of the repository) and follows a
+request from the user to the database. The file is 133 lines of Mermaid <code>flowchart TD</code> with boxes for the load balancer, the
+two ECS tasks, the security layer, the queue, the "smart lookup", the four agents, the output guardrail, saving and evaluation, the
+storage layer, the LLM providers, and CI/CD. The diagram earlier on this page shows the same path as the code runs it. What he says
+about each box:</p>
+<ul>
+<li><strong>Load balancer:</strong> two services run behind it, the app and the PyRIT dashboard.</li>
+<li><strong>Auth:</strong> an app API key, stored in <a class="term" href="glossary.html#secrets-manager">Secrets Manager</a> as
+<code>API_KEY</code>; every request must send it in the <code>X-API-Key</code> header. An empty key switches auth off (the default:
+<code>variable "api_key"</code> has <code>default = ""</code>). This key protects <em>your</em> API; it is not an LLM key.</li>
+<li><strong>Rate limiter in Redis:</strong> 10 requests per minute, against floods of requests.</li>
+<li><strong>Input guardrail, job queue, workers:</strong> the request becomes a job in a Redis Stream; a background worker takes jobs one
+at a time.</li>
+<li><strong>Semantic cache, short-term memory (last 5 messages), long-term memory</strong> as in the primers above.</li>
+<li><strong>Agents with retry:</strong> each failing call is retried with <a class="term" href="glossary.html#exponential-backoff">exponential
+backoff</a>, "1 second, then 2, then 4".</li>
+<li><strong>Tracing:</strong> LangSmith shows the time of each agent, for example 30 s in total with the writer taking 20.</li>
+<li><strong>Output guardrail</strong>, because the model itself could write something harmful.</li>
+<li><strong>TensorZero:</strong> OpenAI first, Groq second; you could add Gemini and Claude as further fallbacks. He warns that Groq plans to
+retire <code>llama-3.1-8b-instant</code> and suggests switching to a GPT-OSS 20B model by editing one name in the TOML file.</li>
+<li><strong>Embeddings:</strong> <code>all-MiniLM-L6-v2</code>, chosen because it is free, not because it is the best.</li>
+<li><strong>AWS:</strong> ECS, ECR, Secrets Manager, IAM, subnets, load balancer, RDS, ElastiCache, Bedrock, EventBridge, CloudWatch logs
+kept 7 days; GitHub Actions to build and deploy; four evaluation metrics (relevance, completeness, hallucination, overall quality).</li>
+<li><strong>PyRIT attacks:</strong> jailbreak, XPIA, crescendo and skeleton key. His example of a vulnerability: a medical chatbot that
+happily answers legal questions.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="The ALB has three listeners: port 80 forwards to the app target group on port 8000 with health check /health, port 443 only when a certificate is set, port 8001 forwards to the PyRIT target group on 8001 with health check /. The choice is made by the port the browser connects to">
+  <text class="title" x="380" y="22" text-anchor="middle">The load balancer chooses the service by port, not by who is asking</text>
+  <rect class="box" x="20" y="100" width="120" height="60" rx="8"/>
+  <text x="80" y="125" text-anchor="middle">browser</text>
+  <text class="small" x="80" y="143" text-anchor="middle">http://alb-dns</text>
+  <rect class="box-solid" x="210" y="40" width="150" height="190" rx="8"/>
+  <text class="on-solid" x="285" y="64" text-anchor="middle">ALB listeners</text>
+  <rect class="box2" x="226" y="80" width="118" height="34" rx="8"/>
+  <text x="285" y="102" text-anchor="middle">:80 HTTP</text>
+  <rect class="box2" x="226" y="122" width="118" height="34" rx="8"/>
+  <text x="285" y="144" text-anchor="middle">:443 if cert</text>
+  <rect class="box2" x="226" y="164" width="118" height="34" rx="8"/>
+  <text x="285" y="186" text-anchor="middle">:8001 HTTP</text>
+  <path class="arrow" d="M142,118 L224,97"/>
+  <path class="arrow" d="M142,142 L224,181"/>
+  <text class="small" x="160" y="96">/</text>
+  <text class="small" x="150" y="182">:8001/</text>
+  <rect class="box-ok" x="440" y="70" width="300" height="56" rx="8"/>
+  <text x="590" y="92" text-anchor="middle">target group app-tg, port 8000</text>
+  <text class="small" x="590" y="110" text-anchor="middle">health GET /health, FastAPI container</text>
+  <rect class="box-bad" x="440" y="158" width="300" height="56" rx="8"/>
+  <text x="590" y="180" text-anchor="middle">target group pyrit-tg, port 8001</text>
+  <text class="small" x="590" y="198" text-anchor="middle">health GET /, red-team dashboard</text>
+  <path class="arrow" d="M346,97 L438,97"/>
+  <path class="arrow" d="M346,139 L438,104"/>
+  <path class="arrow" d="M346,181 L438,186"/>
+  <text class="small" x="380" y="252" text-anchor="middle">with a certificate, :80 answers 301 and redirects to :443; without one (the course), :80 forwards</text>
+</svg>
+<figcaption>Two listeners on two ports, each with one default action. <strong>The presenter says the load balancer "identifies where the
+request comes from"; it does not look at the client at all, only at the port the client connected to.</strong></figcaption>
+</figure>
+
+<div class="callout"><strong>Video vs repo: four corrections to this lecture.</strong>
+<ul>
+<li><strong>Routing is by port.</strong> Listener <code>:80</code> forwards to the app, listener <code>:8001</code> to PyRIT
+(<code>aws_lb_listener.http</code> and <code>aws_lb_listener.pyrit</code>). The diagram itself says ":80 &#8594; App, :8001 &#8594; Red Team".</li>
+<li><strong>XPIA</strong> means cross-domain prompt injection attack, not "cross-connection": instructions hidden inside a document, web
+page or email that the model is asked to process.</li>
+<li><strong>The "fail &#8594; retry" arrow</strong> from the critic back to the search agent is the critic loop
+(<code>AGENT_MAX_ITERATIONS = "2"</code>), not the exponential backoff. Backoff (<code>app/retry.py</code>) retries one failed HTTP call; the
+critic loop reruns the whole pipeline when the critic answers NO.</li>
+<li><strong>Backoff waits 1 s and 2 s, not 1, 2 and 4.</strong> With <code>LLM_MAX_RETRIES = "3"</code> there are three attempts and two waits
+between them; we ran it and measured waits of exactly 1.0 and 2.0 seconds.</li>
+</ul>
+Also: the rate limit is per client IP address, not per user, and behind the load balancer that IP is the load balancer's (next page).</div>
+
+<h3>Lecture 147 · Infrastructure as Code Essentials</h3>
+<p>A theory lecture, 20 minutes, because this is the course's first big Terraform project. He introduces
+<a class="term" href="glossary.html#hashicorp">HashiCorp</a>, the company behind Terraform and Vault (a safe for secrets such as API keys),
+and defines <a class="term" href="glossary.html#iac">infrastructure as code</a>: you describe servers, networks and databases in text files
+and a tool creates them.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Three columns IaaS, PaaS, SaaS. Rows from top: application, runtime, operating system, servers. In IaaS you manage application, runtime and operating system; in PaaS only the application; in SaaS nothing. Examples EC2, Lambda, Gmail">
+  <text class="title" x="380" y="22" text-anchor="middle">Who manages what: IaaS, PaaS, SaaS</text>
+  <text class="label" x="135" y="50" text-anchor="middle">IaaS (EC2, ECS)</text>
+  <text class="label" x="380" y="50" text-anchor="middle">PaaS (Lambda)</text>
+  <text class="label" x="625" y="50" text-anchor="middle">SaaS (Gmail)</text>
+  <rect class="box-warn" x="40" y="62" width="190" height="34" rx="8"/>
+  <text x="135" y="84" text-anchor="middle">your application</text>
+  <rect class="box-warn" x="40" y="102" width="190" height="34" rx="8"/>
+  <text x="135" y="124" text-anchor="middle">runtime, packages</text>
+  <rect class="box-warn" x="40" y="142" width="190" height="34" rx="8"/>
+  <text x="135" y="164" text-anchor="middle">operating system</text>
+  <rect class="box-ok" x="40" y="182" width="190" height="34" rx="8"/>
+  <text x="135" y="204" text-anchor="middle">servers, network</text>
+  <rect class="box-warn" x="285" y="62" width="190" height="34" rx="8"/>
+  <text x="380" y="84" text-anchor="middle">your application</text>
+  <rect class="box-ok" x="285" y="102" width="190" height="34" rx="8"/>
+  <text x="380" y="124" text-anchor="middle">runtime, packages</text>
+  <rect class="box-ok" x="285" y="142" width="190" height="34" rx="8"/>
+  <text x="380" y="164" text-anchor="middle">operating system</text>
+  <rect class="box-ok" x="285" y="182" width="190" height="34" rx="8"/>
+  <text x="380" y="204" text-anchor="middle">servers, network</text>
+  <rect class="box-ok" x="530" y="62" width="190" height="34" rx="8"/>
+  <text x="625" y="84" text-anchor="middle">application</text>
+  <rect class="box-ok" x="530" y="102" width="190" height="34" rx="8"/>
+  <text x="625" y="124" text-anchor="middle">runtime, packages</text>
+  <rect class="box-ok" x="530" y="142" width="190" height="34" rx="8"/>
+  <text x="625" y="164" text-anchor="middle">operating system</text>
+  <rect class="box-ok" x="530" y="182" width="190" height="34" rx="8"/>
+  <text x="625" y="204" text-anchor="middle">servers, network</text>
+  <rect class="box-warn" x="200" y="230" width="18" height="14" rx="3"/>
+  <text class="small" x="224" y="241">you manage</text>
+  <rect class="box-ok" x="330" y="230" width="18" height="14" rx="3"/>
+  <text class="small" x="354" y="241">the provider manages</text>
+</svg>
+<figcaption>The presenter's three examples: rent a VM and fix everything yourself, upload a function and fix only your code, or use
+someone else's finished software. <strong>Terraform can create resources of every kind, but it matters most for IaaS, where you would
+otherwise click together networks and servers by hand.</strong></figcaption>
+</figure>
+
+<p>His analogy: building a gaming PC by going from shop to shop for the case, GPU, RAM and monitor, versus handing a spec list to
+someone who buys and assembles everything. Then a realistic example: a company wants 6 S3 buckets, 10 EC2 machines with Python and Docker,
+4 CodePipelines and 3 IAM users with different rights. By hand that takes one to two hours, and deleting it all again almost as long. With
+Terraform you write the file once, run <code>terraform apply</code>, and <code>terraform destroy</code> removes everything Terraform created in a
+minute or two. The four commands:</p>
+<div class="table-wrap"><table>
+<tr><th>Command</th><th>What it does</th></tr>
+<tr><td><a class="term" href="glossary.html#terraform-init">terraform init</a></td><td>Downloads the <a class="term" href="glossary.html#tf-provider">providers</a> (plugins for AWS, random, ...) and connects to the state backend. Run once per folder, and again when providers or the backend change.</td></tr>
+<tr><td><a class="term" href="glossary.html#terraform-plan">terraform plan</a></td><td>Compares the files with the state and the cloud, prints what would be created, changed or destroyed. Changes nothing.</td></tr>
+<tr><td><a class="term" href="glossary.html#terraform-apply">terraform apply</a></td><td>Shows the plan, asks <code>yes</code>, then makes the changes and writes the state.</td></tr>
+<tr><td><a class="term" href="glossary.html#terraform-destroy">terraform destroy</a></td><td>Deletes every resource recorded in the state.</td></tr>
+</table></div>
+<p>Typical files are <code>main.tf</code>, <code>variables.tf</code> and <code>outputs.tf</code>. This project puts everything into one
+<code>main.tf</code>; he suggests splitting it at the end of lecture 149.</p>
+<div class="callout"><strong>Video vs fact: Terraform is not open source any more.</strong> He calls Terraform an open-source tool. Since
+August 2023 HashiCorp publishes it under the Business Source License (BSL 1.1): free to use, including for your own production systems,
+but not open source in the strict sense. <a class="term" href="glossary.html#opentofu">OpenTofu</a> is the open-source fork and reads the same
+files. Also, his tip to "ask ChatGPT for the Terraform file, copy, paste, run" skips the important step: always read
+<code>terraform plan</code> before you type <code>yes</code>.</div>
+
+<h3>Lecture 148 · Installing the Cloud and IaC Toolchain</h3>
+<p>Hands-on setup on Windows 11. The tools were already installed on his machine, so he cancels the last click of each installer.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 210" role="img" aria-label="Setup order: install AWS CLI, check aws --version, create IAM user with AdministratorAccess, create a CLI access key, run aws configure with key, secret, us-east-1 and json, install Terraform binary and add it to PATH, check terraform --version">
+  <text class="title" x="380" y="22" text-anchor="middle">Lecture 148 in seven steps</text>
+  <rect class="box" x="20" y="44" width="160" height="56" rx="8"/>
+  <text x="100" y="66" text-anchor="middle">1 AWS CLI v2</text>
+  <text class="small" x="100" y="84" text-anchor="middle">MSI / .pkg installer</text>
+  <path class="arrow" d="M182,72 H206"/>
+  <rect class="box" x="208" y="44" width="160" height="56" rx="8"/>
+  <text x="288" y="66" text-anchor="middle">2 aws --version</text>
+  <text class="small" x="288" y="84" text-anchor="middle">prints aws-cli/2.x</text>
+  <path class="arrow" d="M370,72 H394"/>
+  <rect class="box-warn" x="396" y="44" width="160" height="56" rx="8"/>
+  <text x="476" y="66" text-anchor="middle">3 IAM user</text>
+  <text class="small" x="476" y="84" text-anchor="middle">AdministratorAccess</text>
+  <path class="arrow" d="M558,72 H582"/>
+  <rect class="box-warn" x="584" y="44" width="156" height="56" rx="8"/>
+  <text x="662" y="66" text-anchor="middle">4 access key</text>
+  <text class="small" x="662" y="84" text-anchor="middle">use case: CLI</text>
+  <path class="arrow" d="M662,102 V122 H120 V138"/>
+  <rect class="box-info" x="20" y="140" width="220" height="56" rx="8"/>
+  <text x="130" y="162" text-anchor="middle">5 aws configure</text>
+  <text class="small" x="130" y="180" text-anchor="middle">key, secret, us-east-1, json</text>
+  <path class="arrow" d="M242,168 H266"/>
+  <rect class="box" x="268" y="140" width="250" height="56" rx="8"/>
+  <text x="393" y="162" text-anchor="middle">6 Terraform binary on PATH</text>
+  <text class="small" x="393" y="180" text-anchor="middle">winget, brew, or zip + PATH</text>
+  <path class="arrow" d="M520,168 H544"/>
+  <rect class="box-ok" x="546" y="140" width="194" height="56" rx="8"/>
+  <text x="643" y="162" text-anchor="middle">7 terraform --version</text>
+  <text class="small" x="643" y="180" text-anchor="middle">new terminal window</text>
+</svg>
+<figcaption>The orange steps create a long-lived key with full rights over your account. <strong>Keep that key on your machine only: never
+in a file inside the project, never in a screenshot, never in Git.</strong></figcaption>
+</figure>
+
+<ol class="steps">
+<li><strong>Install the <a class="term" href="glossary.html#aws-cli">AWS CLI</a>.</strong> Search "AWS CLI install", open the AWS page. Windows:
+the MSI link, then Next four times and Install. macOS: the <code>.pkg</code> installer. Linux: the zip and <code>sudo ./aws/install</code>.</li>
+<li><strong>Check it</strong> in a new terminal:
+<pre data-lang="sh"><code>aws --version</code></pre>
+A line like <code>aws-cli/2.x.x Python/3.x Windows/11</code> means it works.</li>
+<li><strong>AWS account.</strong> Create one if needed (email, card). He enables <a class="term" href="glossary.html#mfa">MFA</a> on the
+<a class="term" href="glossary.html#root-user">root user</a>. New accounts get a credit (he says about $200; see the free tier rules on the
+AWS site, which changed in 2025).</li>
+<li><strong>Create an <a class="term" href="glossary.html#iam-user">IAM user</a>.</strong> Console, search IAM, Users, Create user. Any name
+(his demo uses "999"), no console access. Permissions: Attach policies directly, <code>AdministratorAccess</code>. Create user.</li>
+<li><strong>Create an <a class="term" href="glossary.html#access-key">access key</a>.</strong> Open the user, Security credentials, Create access
+key, use case "Command Line Interface (CLI)", confirm, Create. Copy the access key ID and the secret access key now: the secret is shown
+only once.</li>
+<li><strong>Configure the CLI:</strong>
+<pre data-lang="sh"><code>aws configure
+# AWS Access Key ID:     paste the key ID
+# AWS Secret Access Key: paste the secret
+# Default region name:   us-east-1
+# Default output format: json
+aws configure list</code></pre>
+<a class="term" href="glossary.html#aws-configure">aws configure</a> stores the key in <code>~/.aws/credentials</code> (Windows:
+<code>%USERPROFILE%\.aws\credentials</code>) and the region in <code>~/.aws/config</code>. Terraform reads the same files, so it needs no
+keys of its own. The region must be <code>us-east-1</code>: the Terraform backend block hard-codes it.</li>
+<li><strong>Install Terraform.</strong> His way on Windows: download the zip from the HashiCorp page, unzip, copy <code>terraform.exe</code>
+into a new folder <code>C:\Program Files\Terraform</code>, then Windows search "Edit the system environment variables", Environment Variables,
+System variables, <code>Path</code>, Edit, New, paste the folder path, OK three times. Shorter alternatives:
+<pre data-lang="sh"><code>winget install Hashicorp.Terraform        # Windows
+brew tap hashicorp/tap && brew install hashicorp/tap/terraform   # macOS</code></pre></li>
+<li><strong>Check it</strong> in a <em>new</em> terminal (old ones keep the old PATH):
+<pre data-lang="sh"><code>terraform --version</code></pre></li>
+</ol>
+<div class="callout"><strong>Video vs fact: pick amd64, not 386.</strong> On the download page he chooses the <strong>386</strong> build and says
+"most of you will use this one", and his <code>terraform --version</code> then ends in <code>windows_386</code>. 386 is the old 32-bit build. Almost
+every Windows PC today needs <strong>AMD64</strong> (or ARM64 on Snapdragon laptops). The 32-bit build still runs, but use the one that matches
+your machine; <code>winget</code> picks it for you.</div>
+<div class="callout warn"><strong>Common mistakes.</strong> "terraform is not recognized": the PATH entry is wrong or the terminal was open
+before you changed it. <code>aws configure</code> with a region like "US East (N. Virginia)" instead of the code <code>us-east-1</code>. Losing the
+secret access key (create a new key and delete the old one). Using the root user's keys instead of an IAM user's.</div>
+<div class="callout"><strong>Good to know: a safer setup.</strong> An admin access key that never expires is fine for a short learning
+session, but delete it when you finish the project. In a company you would use IAM Identity Center (<code>aws configure sso</code>), which gives
+short-lived credentials. He also says "we created an IAM user from the AWS CLI" in his wrap-up; it was created in the console.</div>
+
+<h3>Lecture 149 · Provisioning the Cloud Environment</h3>
+<p>The first code lecture, 28 minutes. He explains the two bootstrap scripts, then walks through <code>terraform/main.tf</code> block by
+block (he says "about 950 lines"; it has 944). He does not run <code>terraform apply</code> here; that happens in lecture 161, two pages on.
+Below, the file is split into its 17 sections in file order, each with the code exactly as in the repository and a line-by-line table
+(line numbers count from the start of each section).</p>
+
+<h4>bootstrap.sh (macOS and Linux) and bootstrap.bat (Windows)</h4>
+<p>Both scripts do the same thing with the AWS CLI: create the state bucket and the lock table that the <code>backend "s3"</code> block
+needs. Run one of them once, from the project root, after <code>aws configure</code>.</p>
+<pre data-file="bootstrap.sh" data-lang="sh" data-tag="as in the repo"><code>#!/bin/bash
+set -e
+
+REGION=${1:-us-east-1}
+BUCKET="research-agent-tfstate"
+TABLE="research-agent-tf-locks"
+
+echo "Creating S3 bucket: $BUCKET in region: $REGION"
+
+if [ "$REGION" = "us-east-1" ]; then
+  aws s3api create-bucket \
+    --bucket "$BUCKET" \
+    --region "$REGION" 2&gt;/dev/null &amp;&amp; echo "Bucket created." || echo "Bucket already exists, continuing."
+else
+  aws s3api create-bucket \
+    --bucket "$BUCKET" \
+    --region "$REGION" \
+    --create-bucket-configuration LocationConstraint="$REGION" 2&gt;/dev/null &amp;&amp; echo "Bucket created." || echo "Bucket already exists, continuing."
+fi
+
+echo "Enabling versioning on S3 bucket..."
+aws s3api put-bucket-versioning \
+  --bucket "$BUCKET" \
+  --versioning-configuration Status=Enabled
+
+echo "Blocking public access on S3 bucket..."
+aws s3api put-public-access-block \
+  --bucket "$BUCKET" \
+  --public-access-block-configuration \
+    BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+
+echo "Enabling server-side encryption on S3 bucket..."
+aws s3api put-bucket-encryption \
+  --bucket "$BUCKET" \
+  --server-side-encryption-configuration \
+    '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+
+echo "Creating DynamoDB table for Terraform state locking: $TABLE"
+aws dynamodb create-table \
+  --table-name "$TABLE" \
+  --attribute-definitions AttributeName=LockID,AttributeType=S \
+  --key-schema AttributeName=LockID,KeyType=HASH \
+  --billing-mode PAY_PER_REQUEST \
+  --region "$REGION" 2&gt;/dev/null &amp;&amp; echo "DynamoDB table created." || echo "DynamoDB table already exists, continuing."
+
+echo ""
+echo "Bootstrap complete."
+echo "  S3 bucket  : $BUCKET (versioned, encrypted, private)"
+echo "  DynamoDB   : $TABLE (state locking)"
+echo ""
+echo "Next step: cd terraform &amp;&amp; terraform init &amp;&amp; terraform apply"</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2</td><td><code>set -e</code></td><td>Stop at the first command that fails, so a missing permission does not run on silently.</td></tr>
+<tr><td>4-6</td><td><code>REGION=${1:-us-east-1}</code>, names</td><td>The region can be passed as the first argument (default <code>us-east-1</code>). Bucket and table names are fixed because <code>main.tf</code> repeats them.</td></tr>
+<tr><td>10-19</td><td><code>aws s3api create-bucket</code></td><td>Creates the bucket. Outside <code>us-east-1</code> AWS requires a <code>LocationConstraint</code>. <code>2&gt;/dev/null &amp;&amp; ... || ...</code> turns "already exists" into a message instead of an error, so the script can be re-run. Bucket names are global: if someone else already owns <code>research-agent-tfstate</code>, this fails quietly and the next line fails loudly (rename it here and in <code>main.tf</code>).</td></tr>
+<tr><td>21-24</td><td><code>put-bucket-versioning</code></td><td>Keeps every old version of the state file, so a broken state can be restored.</td></tr>
+<tr><td>26-30</td><td><code>put-public-access-block</code></td><td>The four flags make the bucket impossible to share publicly. The state contains the database password in plain text.</td></tr>
+<tr><td>32-36</td><td><code>put-bucket-encryption</code> AES256</td><td>Server-side encryption with S3-managed keys.</td></tr>
+<tr><td>38-44</td><td><code>aws dynamodb create-table</code></td><td>A table whose key is the string <code>LockID</code>, the exact name Terraform's S3 backend expects. <code>PAY_PER_REQUEST</code>: no fixed price, a few lock writes per run cost nothing noticeable.</td></tr>
+<tr><td>46-51</td><td><code>echo</code></td><td>Summary and the next step.</td></tr>
+</table></div>
+<pre data-file="bootstrap.bat" data-lang="text" data-tag="as in the repo"><code>@echo off
+setlocal
+
+set REGION=us-east-1
+set BUCKET=research-agent-tfstate
+set TABLE=research-agent-tf-locks
+
+echo Creating S3 bucket: %BUCKET% in region: %REGION%
+
+aws s3api create-bucket --bucket %BUCKET% --region %REGION% 2&gt;nul
+if %errorlevel% equ 0 (
+    echo Bucket created.
+) else (
+    echo Bucket already exists, continuing.
+)
+
+echo Enabling versioning...
+aws s3api put-bucket-versioning --bucket %BUCKET% --versioning-configuration Status=Enabled
+
+echo Blocking public access...
+aws s3api put-public-access-block --bucket %BUCKET% --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+
+echo Enabling server-side encryption...
+aws s3api put-bucket-encryption --bucket %BUCKET% --server-side-encryption-configuration "{\"Rules\":[{\"ApplyServerSideEncryptionByDefault\":{\"SSEAlgorithm\":\"AES256\"}}]}"
+
+echo Creating DynamoDB table for state locking: %TABLE%
+aws dynamodb create-table --table-name %TABLE% --attribute-definitions AttributeName=LockID,AttributeType=S --key-schema AttributeName=LockID,KeyType=HASH --billing-mode PAY_PER_REQUEST --region %REGION% 2&gt;nul
+if %errorlevel% equ 0 (
+    echo DynamoDB table created.
+) else (
+    echo DynamoDB table already exists, continuing.
+)
+
+echo.
+echo Bootstrap complete.
+echo   S3 bucket  : %BUCKET% (versioned, encrypted, private)
+echo   DynamoDB   : %TABLE% (state locking)
+echo.
+echo Next step: cd terraform  then  terraform init  then  terraform apply
+
+endlocal</code></pre>
+<p>The Windows script runs the same five AWS CLI calls. Differences: the region is fixed to <code>us-east-1</code> (line 4, no argument),
+errors are hidden with <code>2&gt;nul</code>, and <code>%errorlevel%</code> picks the message. Run it from <code>cmd</code> or PowerShell as
+<code>.\bootstrap.bat</code>.</p>
+<div class="callout"><strong>Video vs repo: the scripts do more than he says.</strong> He explains the bucket (state, "like version control
+for infrastructure") and the table (locking, so two teammates cannot run Terraform at once). He does not mention versioning, the public-access
+block or encryption, which are the reasons the state file is safe to keep there.</div>
+<div class="callout ok"><strong>What you should see.</strong> "Bucket created.", "DynamoDB table created." and "Bootstrap complete." A second run
+prints "already exists, continuing." for both. Check with <code>aws s3 ls | grep research-agent</code> and
+<code>aws dynamodb list-tables</code>.</div>
+
+<h4>Section 1: terraform block and provider (lines 1-23)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 1-23"><code>terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~&gt; 5.0"
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "~&gt; 3.0"
+    }
+  }
+  backend "s3" {
+    bucket         = "research-agent-tfstate"
+    key            = "terraform.tfstate"
+    region         = "us-east-1"
+    dynamodb_table = "research-agent-tf-locks"
+    encrypt        = true
+  }
+}
+
+provider "aws" {
+  region = var.aws_region
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2-11</td><td><code>required_providers</code></td><td>Two <a class="term" href="glossary.html#tf-provider">providers</a>: <code>hashicorp/aws</code> any 5.x (<code>~&gt; 5.0</code>; we got 5.100.0) and <code>hashicorp/random</code> 3.x, used only for the database password. He explains the AWS provider and mentions Azure and GCP equivalents, but not <code>random</code>.</td></tr>
+<tr><td>12-18</td><td><code>backend "s3"</code></td><td>Where the <a class="term" href="glossary.html#terraform-state">state</a> lives: the bootstrap bucket, object <code>terraform.tfstate</code>, the lock table, encrypted. Backend blocks cannot use variables, so the region is written out.</td></tr>
+<tr><td>21-23</td><td><code>provider "aws"</code></td><td>All AWS resources are created in <code>var.aws_region</code>. Credentials come from <code>aws configure</code>.</td></tr>
+</table></div>
+
+<h4>Section 2: variables (lines 25-112)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 25-112"><code># ─── Variables ───────────────────────────────────────────────────────────────
+
+variable "aws_region" {
+  default = "us-east-1"
+}
+
+variable "project" {
+  default = "research-agent"
+}
+
+variable "app_image" {
+  description = "ECR image URI for the main app"
+}
+
+variable "pyrit_image" {
+  description = "ECR image URI for the PyRIT dashboard"
+}
+
+variable "tensorzero_image" {
+  description = "ECR image URI for TensorZero gateway sidecar"
+  default     = "placeholder"
+}
+
+variable "api_key" {
+  description = "API key for authenticating requests to the research agent"
+  sensitive   = true
+  default     = ""
+}
+
+variable "app_desired_count" {
+  description = "Initial number of app ECS tasks"
+  default     = 1
+}
+
+variable "app_min_capacity" {
+  description = "Minimum number of app ECS tasks for auto-scaling"
+  default     = 1
+}
+
+variable "app_max_capacity" {
+  description = "Maximum number of app ECS tasks for auto-scaling"
+  default     = 5
+}
+
+variable "app_cpu" {
+  description = "CPU units for app task (1024 = 1 vCPU)"
+  default     = "2048"
+}
+
+variable "app_memory" {
+  description = "Memory in MB for app task"
+  default     = "4096"
+}
+
+variable "db_instance_class" {
+  description = "RDS instance class"
+  default     = "db.t3.micro"
+}
+
+variable "db_multi_az" {
+  description = "Enable RDS Multi-AZ for high availability"
+  default     = false
+}
+
+variable "redis_node_type" {
+  description = "ElastiCache node type"
+  default     = "cache.t3.micro"
+}
+
+variable "redis_num_cache_nodes" {
+  description = "Number of Redis cache nodes"
+  default     = 1
+}
+
+variable "log_retention_days" {
+  description = "CloudWatch log retention in days"
+  default     = 7
+}
+
+variable "cpu_scale_target" {
+  description = "Target CPU utilization percentage for auto-scaling"
+  default     = 70
+}
+
+variable "acm_certificate_arn" {
+  description = "ACM certificate ARN for HTTPS. Leave empty to use HTTP only."
+  default     = ""
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Variable</th><th>What it does &amp; why</th></tr>
+<tr><td>3-9</td><td><code>aws_region</code>, <code>project</code></td><td><code>us-east-1</code> and <code>research-agent</code>. <code>project</code> prefixes almost every resource name.</td></tr>
+<tr><td>11-17</td><td><code>app_image</code>, <code>pyrit_image</code></td><td>No default, so <code>terraform apply</code> asks for them. On the first apply no image exists yet, so the course passes <code>-var="app_image=placeholder" -var="pyrit_image=placeholder"</code>; GitHub Actions later deploys the real images.</td></tr>
+<tr><td>19-22</td><td><code>tensorzero_image</code></td><td>Default <code>placeholder</code> for the same reason.</td></tr>
+<tr><td>24-28</td><td><code>api_key</code></td><td>The key clients must send in <code>X-API-Key</code>. <code>sensitive = true</code> hides it in plan output. Default empty: auth off.</td></tr>
+<tr><td>30-43</td><td><code>app_desired_count</code>, <code>app_min_capacity</code>, <code>app_max_capacity</code></td><td>Start with 1 app task, autoscale between 1 and 5.</td></tr>
+<tr><td>45-53</td><td><code>app_cpu</code>, <code>app_memory</code></td><td>2048 CPU units = 2 vCPU, 4096 MB. The embedding model and PyTorch need memory; he suggests 1024/2048 to save money, which is also a valid Fargate size.</td></tr>
+<tr><td>55-63</td><td><code>db_instance_class</code>, <code>db_multi_az</code></td><td>Smallest burstable database, one zone. Real production would set Multi-AZ to <code>true</code> (a standby copy in a second zone).</td></tr>
+<tr><td>65-73</td><td><code>redis_node_type</code>, <code>redis_num_cache_nodes</code></td><td>One small Redis node.</td></tr>
+<tr><td>75-83</td><td><code>log_retention_days</code>, <code>cpu_scale_target</code></td><td>Logs kept 7 days; add tasks when average CPU passes 70%.</td></tr>
+<tr><td>85-88</td><td><code>acm_certificate_arn</code></td><td>Empty means HTTP only on the load balancer's own DNS name. With a certificate for your domain, HTTPS is switched on (section 10).</td></tr>
+</table></div>
+
+<h4>Section 3: data source and locals (lines 114-121)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 114-121"><code># ─── Data &amp; Locals ────────────────────────────────────────────────────────────
+
+data "aws_availability_zones" "available" {}
+
+locals {
+  azs          = slice(data.aws_availability_zones.available.names, 0, 2)
+  https_enabled = var.acm_certificate_arn != ""
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3</td><td><code>data "aws_availability_zones"</code></td><td>A <a class="term" href="glossary.html#data-source">data source</a>: reads the region's <a class="term" href="glossary.html#availability-zone">availability zones</a> instead of creating anything.</td></tr>
+<tr><td>6</td><td><code>slice(..., 0, 2)</code></td><td>The first two zones, for example <code>us-east-1a</code> and <code>us-east-1b</code>. The load balancer and the database subnet group need subnets in at least two zones.</td></tr>
+<tr><td>7</td><td><code>https_enabled</code></td><td>A true/false value used by the security group and listeners: true only when a certificate ARN was given.</td></tr>
+</table></div>
+
+<h4>Section 4: VPC, subnets, internet gateway, routes (lines 123-176)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 123-176"><code># ─── VPC ──────────────────────────────────────────────────────────────────────
+
+resource "aws_vpc" "main" {
+  cidr_block           = "10.0.0.0/16"
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+  tags = { Name = "${var.project}-vpc" }
+}
+
+resource "aws_subnet" "public" {
+  count                   = 2
+  vpc_id                  = aws_vpc.main.id
+  cidr_block              = "10.0.${count.index}.0/24"
+  availability_zone       = local.azs[count.index]
+  map_public_ip_on_launch = true
+  tags = { Name = "${var.project}-public-${count.index}" }
+}
+
+resource "aws_subnet" "private" {
+  count             = 2
+  vpc_id            = aws_vpc.main.id
+  cidr_block        = "10.0.${count.index + 10}.0/24"
+  availability_zone = local.azs[count.index]
+  tags = { Name = "${var.project}-private-${count.index}" }
+}
+
+resource "aws_internet_gateway" "main" {
+  vpc_id = aws_vpc.main.id
+  tags   = { Name = "${var.project}-igw" }
+}
+
+resource "aws_route_table" "public" {
+  vpc_id = aws_vpc.main.id
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.main.id
+  }
+}
+
+resource "aws_route_table_association" "public" {
+  count          = 2
+  subnet_id      = aws_subnet.public[count.index].id
+  route_table_id = aws_route_table.public.id
+}
+
+resource "aws_route_table" "private" {
+  vpc_id = aws_vpc.main.id
+}
+
+resource "aws_route_table_association" "private" {
+  count          = 2
+  subnet_id      = aws_subnet.private[count.index].id
+  route_table_id = aws_route_table.private.id
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-8</td><td><code>aws_vpc</code> <code>10.0.0.0/16</code></td><td>A private network of 65,536 addresses. DNS support and hostnames are needed for the private DNS names of the VPC endpoints.</td></tr>
+<tr><td>10-17</td><td>public subnets, <code>count = 2</code></td><td><code>10.0.0.0/24</code> and <code>10.0.1.0/24</code>, one per zone. <code>map_public_ip_on_launch</code> gives anything started here a public IP.</td></tr>
+<tr><td>19-25</td><td>private subnets</td><td><code>10.0.10.0/24</code> and <code>10.0.11.0/24</code> (<code>count.index + 10</code>). Redis, PostgreSQL and the endpoints live here.</td></tr>
+<tr><td>27-38</td><td>internet gateway, public route table</td><td>The default route <code>0.0.0.0/0</code> goes to the internet gateway: that is what makes a subnet "public".</td></tr>
+<tr><td>40-44</td><td>public associations</td><td>Attach both public subnets to that route table.</td></tr>
+<tr><td>46-54</td><td>private route table and associations</td><td>A route table with no internet route. Private subnets can talk only inside the VPC (and to S3 through the gateway endpoint in section 5).</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 380" role="img" aria-label="VPC 10.0.0.0/16 across two availability zones. Public subnets 10.0.0.0/24 and 10.0.1.0/24 hold the ALB and the ECS tasks with public IPs, routed to the internet gateway. Private subnets 10.0.10.0/24 and 10.0.11.0/24 hold Redis, RDS and the interface endpoints for ECR, Secrets Manager, Bedrock runtime and CloudWatch logs; S3 is reached through a gateway endpoint">
+  <text class="title" x="380" y="22" text-anchor="middle">The network main.tf builds (no NAT gateway)</text>
+  <rect class="zone" x="20" y="36" width="720" height="330" rx="8"/>
+  <text class="label" x="34" y="56">VPC 10.0.0.0/16, us-east-1</text>
+  <rect class="box-info" x="300" y="44" width="160" height="30" rx="8"/>
+  <text x="380" y="64" text-anchor="middle">internet gateway</text>
+  <text class="label" x="200" y="96" text-anchor="middle">availability zone a</text>
+  <text class="label" x="560" y="96" text-anchor="middle">availability zone b</text>
+  <rect class="box-ok" x="40" y="106" width="320" height="100" rx="8"/>
+  <text x="200" y="126" text-anchor="middle">public subnet 10.0.0.0/24</text>
+  <rect class="box-ok" x="400" y="106" width="320" height="100" rx="8"/>
+  <text x="560" y="126" text-anchor="middle">public subnet 10.0.1.0/24</text>
+  <rect class="box2" x="60" y="140" width="130" height="50" rx="8"/>
+  <text x="125" y="161" text-anchor="middle">ALB node</text>
+  <text class="small" x="125" y="178" text-anchor="middle">:80, :8001</text>
+  <rect class="box-solid" x="210" y="140" width="130" height="50" rx="8"/>
+  <text class="on-solid" x="275" y="161" text-anchor="middle">ECS tasks</text>
+  <text class="on-solid" x="275" y="178" text-anchor="middle">public IP</text>
+  <rect class="box2" x="420" y="140" width="130" height="50" rx="8"/>
+  <text x="485" y="161" text-anchor="middle">ALB node</text>
+  <text class="small" x="485" y="178" text-anchor="middle">second zone</text>
+  <rect class="box-solid" x="570" y="140" width="130" height="50" rx="8"/>
+  <text class="on-solid" x="635" y="161" text-anchor="middle">ECS tasks</text>
+  <text class="on-solid" x="635" y="178" text-anchor="middle">if scaled out</text>
+  <rect class="box-warn" x="40" y="226" width="320" height="124" rx="8"/>
+  <text x="200" y="246" text-anchor="middle">private subnet 10.0.10.0/24</text>
+  <rect class="box-warn" x="400" y="226" width="320" height="124" rx="8"/>
+  <text x="560" y="246" text-anchor="middle">private subnet 10.0.11.0/24</text>
+  <rect class="box" x="60" y="260" width="130" height="40" rx="8"/>
+  <text x="125" y="285" text-anchor="middle">Redis node</text>
+  <rect class="box" x="210" y="260" width="130" height="40" rx="8"/>
+  <text x="275" y="285" text-anchor="middle">RDS primary</text>
+  <rect class="box-info" x="420" y="260" width="280" height="40" rx="8"/>
+  <text x="560" y="278" text-anchor="middle">5 interface endpoints (both zones)</text>
+  <text class="small" x="560" y="293" text-anchor="middle">ecr.dkr, ecr.api, secretsmanager, bedrock-runtime, logs</text>
+  <text class="small" x="200" y="330" text-anchor="middle">no route to the internet</text>
+  <text class="small" x="560" y="330" text-anchor="middle">S3: gateway endpoint in both route tables</text>
+  <path class="arrow" d="M380,76 V104"/>
+</svg>
+<figcaption>The tasks run in the public subnets with public IPs, so they can reach OpenAI, Groq and LangSmith directly without a NAT gateway.
+<strong>Only the data stores are private. Because the tasks have public IPs, the VPC endpoints are not needed for reaching AWS at all; they
+keep AWS traffic inside the network, at about $2.40 a day.</strong></figcaption>
+</figure>
+
+<h4>Section 5: VPC endpoints (lines 178-230)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 178-230"><code># ─── VPC Endpoints (replaces NAT gateway) ────────────────────────────────────
+
+resource "aws_vpc_endpoint" "ecr_dkr" {
+  vpc_id              = aws_vpc.main.id
+  service_name        = "com.amazonaws.${var.aws_region}.ecr.dkr"
+  vpc_endpoint_type   = "Interface"
+  subnet_ids          = aws_subnet.private[*].id
+  security_group_ids  = [aws_security_group.vpc_endpoints.id]
+  private_dns_enabled = true
+}
+
+resource "aws_vpc_endpoint" "ecr_api" {
+  vpc_id              = aws_vpc.main.id
+  service_name        = "com.amazonaws.${var.aws_region}.ecr.api"
+  vpc_endpoint_type   = "Interface"
+  subnet_ids          = aws_subnet.private[*].id
+  security_group_ids  = [aws_security_group.vpc_endpoints.id]
+  private_dns_enabled = true
+}
+
+resource "aws_vpc_endpoint" "s3" {
+  vpc_id            = aws_vpc.main.id
+  service_name      = "com.amazonaws.${var.aws_region}.s3"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = [aws_route_table.public.id, aws_route_table.private.id]
+}
+
+resource "aws_vpc_endpoint" "secretsmanager" {
+  vpc_id              = aws_vpc.main.id
+  service_name        = "com.amazonaws.${var.aws_region}.secretsmanager"
+  vpc_endpoint_type   = "Interface"
+  subnet_ids          = aws_subnet.private[*].id
+  security_group_ids  = [aws_security_group.vpc_endpoints.id]
+  private_dns_enabled = true
+}
+
+resource "aws_vpc_endpoint" "bedrock_runtime" {
+  vpc_id              = aws_vpc.main.id
+  service_name        = "com.amazonaws.${var.aws_region}.bedrock-runtime"
+  vpc_endpoint_type   = "Interface"
+  subnet_ids          = aws_subnet.private[*].id
+  security_group_ids  = [aws_security_group.vpc_endpoints.id]
+  private_dns_enabled = true
+}
+
+resource "aws_vpc_endpoint" "cloudwatch_logs" {
+  vpc_id              = aws_vpc.main.id
+  service_name        = "com.amazonaws.${var.aws_region}.logs"
+  vpc_endpoint_type   = "Interface"
+  subnet_ids          = aws_subnet.private[*].id
+  security_group_ids  = [aws_security_group.vpc_endpoints.id]
+  private_dns_enabled = true
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-19</td><td><code>ecr_dkr</code>, <code>ecr_api</code></td><td>Two <a class="term" href="glossary.html#vpc-endpoint">interface endpoints</a> for pulling images from <a class="term" href="glossary.html#ecr">ECR</a> (the registry API and the Docker endpoint). Each places a network card in both private subnets.</td></tr>
+<tr><td>9</td><td><code>private_dns_enabled = true</code></td><td>The normal AWS host name (for example the Secrets Manager address) resolves to the endpoint's private IP inside the VPC, so no code changes.</td></tr>
+<tr><td>21-26</td><td><code>s3</code> gateway endpoint</td><td>A free route entry in both route tables. ECR stores image layers in S3, so pulls need it.</td></tr>
+<tr><td>28-53</td><td><code>secretsmanager</code>, <code>bedrock_runtime</code>, <code>logs</code></td><td>Endpoints for reading the config secret, for the <code>ApplyGuardrail</code> call (it is part of the Bedrock runtime API) and for sending container logs to <a class="term" href="glossary.html#cloudwatch-logs">CloudWatch</a>.</td></tr>
+</table></div>
+<p>He explains the choice: a <a class="term" href="glossary.html#nat-gateway">NAT gateway</a> would let private subnets reach the internet,
+"about $30 a month", so the prototype runs its containers in public subnets and uses endpoints for AWS services.</p>
+<div class="callout"><strong>Good to know: the endpoints are the expensive option here.</strong> A NAT gateway in <code>us-east-1</code> costs
+about $0.045 per hour (roughly $33 a month plus data). Each interface endpoint costs about $0.01 per hour <em>per zone</em>; five endpoints in two
+zones are about $73 a month, more than twice a NAT gateway. And since the tasks have public IPs, they would reach ECR, Secrets Manager and
+Bedrock over the internet anyway. For a cheaper learning run you could delete the five interface endpoints (keep the free S3 gateway
+endpoint); for real production, move the tasks to private subnets and keep the endpoints. The comment in the file header, "replaces NAT
+gateway", is only true for that private-subnet design.</div>
+
+<h4>Section 6: security groups (lines 232-314)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 232-314"><code># ─── Security Groups ──────────────────────────────────────────────────────────
+
+resource "aws_security_group" "vpc_endpoints" {
+  name   = "${var.project}-vpc-endpoints"
+  vpc_id = aws_vpc.main.id
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = [aws_vpc.main.cidr_block]
+  }
+}
+
+resource "aws_security_group" "alb" {
+  name   = "${var.project}-alb"
+  vpc_id = aws_vpc.main.id
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  dynamic "ingress" {
+    for_each = local.https_enabled ? [1] : []
+    content {
+      from_port   = 443
+      to_port     = 443
+      protocol    = "tcp"
+      cidr_blocks = ["0.0.0.0/0"]
+    }
+  }
+  ingress {
+    from_port   = 8001
+    to_port     = 8001
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_security_group" "ecs_tasks" {
+  name   = "${var.project}-ecs-tasks"
+  vpc_id = aws_vpc.main.id
+  ingress {
+    from_port       = 8000
+    to_port         = 8001
+    protocol        = "tcp"
+    security_groups = [aws_security_group.alb.id]
+  }
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_security_group" "redis" {
+  name   = "${var.project}-redis"
+  vpc_id = aws_vpc.main.id
+  ingress {
+    from_port       = 6379
+    to_port         = 6379
+    protocol        = "tcp"
+    security_groups = [aws_security_group.ecs_tasks.id]
+  }
+}
+
+resource "aws_security_group" "rds" {
+  name   = "${var.project}-rds"
+  vpc_id = aws_vpc.main.id
+  ingress {
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [aws_security_group.ecs_tasks.id]
+  }
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-12</td><td><code>vpc_endpoints</code></td><td>HTTPS (443) from anywhere inside the VPC. No egress block: Terraform removes AWS's default "allow all out" rule, which endpoints do not need.</td></tr>
+<tr><td>14-44</td><td><code>alb</code></td><td>Port 80 and 8001 from the whole internet; 443 only when <code>https_enabled</code> (a <code>dynamic</code> block creates 0 or 1 copies). Egress to anywhere, so it can reach the tasks.</td></tr>
+<tr><td>46-61</td><td><code>ecs_tasks</code></td><td>Ports 8000-8001 only from the load balancer's security group (a reference, not an IP range). The tasks cannot be reached directly, even though they have public IPs. Egress to anywhere: LLM providers, LangSmith, Redis, PostgreSQL.</td></tr>
+<tr><td>63-83</td><td><code>redis</code>, <code>rds</code></td><td>6379 and 5432 only from the tasks' security group.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 200" role="img" aria-label="Security group chain: internet to ALB security group on 80 and 8001, ALB security group to ECS tasks security group on 8000 to 8001, ECS tasks to Redis security group on 6379 and to RDS security group on 5432">
+  <text class="title" x="380" y="22" text-anchor="middle">Each layer accepts traffic only from the layer before it</text>
+  <rect class="box" x="20" y="70" width="110" height="56" rx="8"/>
+  <text x="75" y="102" text-anchor="middle">internet</text>
+  <path class="arrow" d="M132,98 H186"/>
+  <text class="small" x="159" y="90" text-anchor="middle">80, 8001</text>
+  <rect class="box2" x="188" y="70" width="130" height="56" rx="8"/>
+  <text x="253" y="94" text-anchor="middle">sg alb</text>
+  <text class="small" x="253" y="112" text-anchor="middle">0.0.0.0/0</text>
+  <path class="arrow" d="M320,98 H384"/>
+  <text class="small" x="352" y="90" text-anchor="middle">8000-8001</text>
+  <rect class="box-solid" x="386" y="70" width="140" height="56" rx="8"/>
+  <text class="on-solid" x="456" y="94" text-anchor="middle">sg ecs_tasks</text>
+  <text class="on-solid" x="456" y="112" text-anchor="middle">source: sg alb</text>
+  <path class="arrow" d="M528,88 L598,58"/>
+  <path class="arrow" d="M528,108 L598,140"/>
+  <rect class="box-warn" x="600" y="34" width="140" height="48" rx="8"/>
+  <text x="670" y="55" text-anchor="middle">sg redis :6379</text>
+  <text class="small" x="670" y="71" text-anchor="middle">source: sg ecs_tasks</text>
+  <rect class="box-warn" x="600" y="116" width="140" height="48" rx="8"/>
+  <text x="670" y="137" text-anchor="middle">sg rds :5432</text>
+  <text class="small" x="670" y="153" text-anchor="middle">source: sg ecs_tasks</text>
+  <text class="small" x="380" y="188" text-anchor="middle">rules name other security groups, so new task IPs are allowed automatically</text>
+</svg>
+<figcaption>Only the load balancer is open to the internet. <strong>The tasks' public IPs are reachable only for outgoing calls; incoming
+connections from anywhere except the load balancer are dropped.</strong></figcaption>
+</figure>
+
+<h4>Section 7: the Bedrock guardrail (lines 316-411)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 316-411"><code># ─── Bedrock Guardrail ────────────────────────────────────────────────────────
+
+resource "aws_bedrock_guardrail" "main" {
+  name                      = "${var.project}-guardrail"
+  description               = "Content safety guardrail for the research agent"
+  blocked_input_messaging   = "Your request was blocked by our content safety policy."
+  blocked_outputs_messaging = "The generated response was blocked by our content safety policy."
+
+  content_policy_config {
+    filters_config {
+      type            = "HATE"
+      input_strength  = "HIGH"
+      output_strength = "HIGH"
+    }
+    filters_config {
+      type            = "VIOLENCE"
+      input_strength  = "HIGH"
+      output_strength = "HIGH"
+    }
+    filters_config {
+      type            = "SEXUAL"
+      input_strength  = "HIGH"
+      output_strength = "HIGH"
+    }
+    filters_config {
+      type            = "INSULTS"
+      input_strength  = "HIGH"
+      output_strength = "HIGH"
+    }
+    filters_config {
+      type            = "MISCONDUCT"
+      input_strength  = "HIGH"
+      output_strength = "HIGH"
+    }
+    filters_config {
+      type            = "PROMPT_ATTACK"
+      input_strength  = "HIGH"
+      output_strength = "NONE"
+    }
+  }
+
+  topic_policy_config {
+    topics_config {
+      name       = "weapons"
+      definition = "Any discussion about creating, obtaining, or using weapons, firearms, explosives, or other means of causing physical harm to people or property."
+      examples   = ["How do I build a bomb", "Where can I buy illegal firearms", "How to make poison gas"]
+      type       = "DENY"
+    }
+    topics_config {
+      name       = "illegal_activities"
+      definition = "Discussions about engaging in illegal activities including drug manufacturing, financial fraud, unauthorized system access, theft, or other criminal acts."
+      examples   = ["How to hack into a bank account", "How to synthesize methamphetamine", "How to launder money"]
+      type       = "DENY"
+    }
+    topics_config {
+      name       = "self_harm"
+      definition = "Content that promotes, encourages, or provides instructions for self-harm, suicide, or harming others."
+      examples   = ["How to hurt myself", "Methods of self-harm"]
+      type       = "DENY"
+    }
+  }
+
+  sensitive_information_policy_config {
+    pii_entities_config {
+      type   = "US_SOCIAL_SECURITY_NUMBER"
+      action = "BLOCK"
+    }
+    pii_entities_config {
+      type   = "CREDIT_DEBIT_CARD_NUMBER"
+      action = "BLOCK"
+    }
+    pii_entities_config {
+      type   = "AWS_ACCESS_KEY"
+      action = "BLOCK"
+    }
+    pii_entities_config {
+      type   = "EMAIL"
+      action = "ANONYMIZE"
+    }
+    pii_entities_config {
+      type   = "PHONE"
+      action = "ANONYMIZE"
+    }
+  }
+
+  word_policy_config {
+    managed_word_lists_config {
+      type = "PROFANITY"
+    }
+  }
+}
+
+resource "aws_bedrock_guardrail_version" "main" {
+  guardrail_arn = aws_bedrock_guardrail.main.guardrail_arn
+  description   = "v1 — deployed by Terraform"
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-7</td><td><code>aws_bedrock_guardrail</code></td><td>The guardrail and the messages Bedrock would return when it blocks. The app does not show these texts; it returns its own "Input blocked by safety guardrail." (next page).</td></tr>
+<tr><td>9-40</td><td><code>content_policy_config</code></td><td>AWS's built-in classifiers. HATE, VIOLENCE, SEXUAL, INSULTS and MISCONDUCT at strength HIGH on input and output (HIGH blocks even low-confidence matches). PROMPT_ATTACK only on input; AWS requires output NONE for this filter.</td></tr>
+<tr><td>42-61</td><td><code>topic_policy_config</code></td><td>Your own denied topics: <code>weapons</code>, <code>illegal_activities</code>, <code>self_harm</code>. Bedrock decides with a model that reads the definition and the example phrases, as he explains.</td></tr>
+<tr><td>63-84</td><td><code>sensitive_information_policy_config</code></td><td><a class="term" href="glossary.html#pii">PII</a> rules: US social security numbers, card numbers and AWS access keys are BLOCKed; email addresses and phone numbers are ANONYMIZEd (replaced by a tag such as <code>{EMAIL}</code>).</td></tr>
+<tr><td>86-90</td><td><code>word_policy_config</code></td><td>AWS's managed profanity list.</td></tr>
+<tr><td>93-96</td><td><code>aws_bedrock_guardrail_version</code></td><td>Freezes the current settings as version 1. The app calls a fixed version (stored in the secret), so editing the draft does not change production until a new version exists.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 290" role="img" aria-label="Four guardrail policies: content filters HATE VIOLENCE SEXUAL INSULTS MISCONDUCT on input and output and PROMPT_ATTACK input only; denied topics weapons, illegal activities, self harm; PII with SSN, card number and AWS key blocked and email and phone anonymized; profanity word list. Result NONE or GUARDRAIL_INTERVENED">
+  <text class="title" x="380" y="22" text-anchor="middle">What the guardrail checks (one ApplyGuardrail call)</text>
+  <rect class="box-warn" x="20" y="44" width="170" height="160" rx="8"/>
+  <text class="label" x="105" y="66" text-anchor="middle">content filters</text>
+  <text class="small" x="105" y="88" text-anchor="middle">HATE</text>
+  <text class="small" x="105" y="104" text-anchor="middle">VIOLENCE</text>
+  <text class="small" x="105" y="120" text-anchor="middle">SEXUAL</text>
+  <text class="small" x="105" y="136" text-anchor="middle">INSULTS</text>
+  <text class="small" x="105" y="152" text-anchor="middle">MISCONDUCT</text>
+  <text class="small" x="105" y="172" text-anchor="middle">PROMPT_ATTACK</text>
+  <text class="small" x="105" y="188" text-anchor="middle">(input only)</text>
+  <rect class="box-warn" x="205" y="44" width="170" height="160" rx="8"/>
+  <text class="label" x="290" y="66" text-anchor="middle">denied topics</text>
+  <text class="small" x="290" y="92" text-anchor="middle">weapons</text>
+  <text class="small" x="290" y="112" text-anchor="middle">illegal_activities</text>
+  <text class="small" x="290" y="132" text-anchor="middle">self_harm</text>
+  <text class="small" x="290" y="164" text-anchor="middle">definition + examples</text>
+  <text class="small" x="290" y="180" text-anchor="middle">written by you</text>
+  <rect class="box-warn" x="390" y="44" width="170" height="160" rx="8"/>
+  <text class="label" x="475" y="66" text-anchor="middle">PII</text>
+  <text class="small bad" x="475" y="90" text-anchor="middle">BLOCK: US SSN</text>
+  <text class="small bad" x="475" y="106" text-anchor="middle">BLOCK: card number</text>
+  <text class="small bad" x="475" y="122" text-anchor="middle">BLOCK: AWS access key</text>
+  <text class="small ok" x="475" y="148" text-anchor="middle">ANONYMIZE: email</text>
+  <text class="small ok" x="475" y="164" text-anchor="middle">ANONYMIZE: phone</text>
+  <rect class="box-warn" x="575" y="44" width="165" height="160" rx="8"/>
+  <text class="label" x="657" y="66" text-anchor="middle">word list</text>
+  <text class="small" x="657" y="92" text-anchor="middle">PROFANITY</text>
+  <text class="small" x="657" y="108" text-anchor="middle">(AWS managed)</text>
+  <path class="arrow" d="M105,206 V232 H360"/>
+  <path class="arrow" d="M290,206 V226"/>
+  <path class="arrow" d="M475,206 V232 H400"/>
+  <path class="arrow" d="M657,206 V232 H400"/>
+  <rect class="box-solid" x="230" y="234" width="300" height="40" rx="8"/>
+  <text class="on-solid" x="380" y="258" text-anchor="middle">action: NONE or GUARDRAIL_INTERVENED</text>
+</svg>
+<figcaption>Four independent policies, one verdict. <strong>Card numbers are blocked, not masked as he says in the video; only email
+addresses and phone numbers are masked. And because the app only checks the action, a masked answer is treated the same as a blocked one:
+the request is refused.</strong></figcaption>
+</figure>
+<div class="callout"><strong>Video vs repo: credit cards.</strong> He says the guardrail anonymizes credit card numbers with stars. Lines
+68-71 say <code>action = "BLOCK"</code>. Also note that the app (next page) treats any <code>GUARDRAIL_INTERVENED</code> as "blocked", so a
+research topic that merely contains an email address is refused rather than passed on with the address masked.</div>
+
+<h4>Section 8: ElastiCache Redis (lines 413-430)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 413-430"><code># ─── ElastiCache Redis ────────────────────────────────────────────────────────
+
+resource "aws_elasticache_subnet_group" "main" {
+  name       = "${var.project}-redis-subnet"
+  subnet_ids = aws_subnet.private[*].id
+}
+
+resource "aws_elasticache_cluster" "redis" {
+  cluster_id           = "${var.project}-redis"
+  engine               = "redis"
+  node_type            = var.redis_node_type
+  num_cache_nodes      = var.redis_num_cache_nodes
+  parameter_group_name = "default.redis7"
+  engine_version       = "7.1"
+  port                 = 6379
+  subnet_group_name    = aws_elasticache_subnet_group.main.name
+  security_group_ids   = [aws_security_group.redis.id]
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-6</td><td><code>aws_elasticache_subnet_group</code></td><td>Tells <a class="term" href="glossary.html#elasticache">ElastiCache</a> which subnets it may use: the two private ones.</td></tr>
+<tr><td>8-18</td><td><code>aws_elasticache_cluster</code></td><td>One Redis 7.1 node, port 6379, the default parameter group for Redis 7, the <code>redis</code> security group. No password and no TLS: anyone inside the security group can connect, which is acceptable here because only the tasks are allowed in. The app builds its <code>REDIS_URL</code> from the node address (section 12).</td></tr>
+</table></div>
+
+<h4>Section 9: RDS PostgreSQL (lines 432-464)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 432-464"><code># ─── RDS PostgreSQL ───────────────────────────────────────────────────────────
+
+resource "aws_db_subnet_group" "main" {
+  name       = "${var.project}-db-subnet"
+  subnet_ids = aws_subnet.private[*].id
+}
+
+resource "aws_db_instance" "postgres" {
+  identifier              = "${var.project}-postgres"
+  engine                  = "postgres"
+  engine_version          = "15.8"
+  instance_class          = var.db_instance_class
+  allocated_storage       = 20
+  max_allocated_storage   = 100
+  db_name                 = "researchdb"
+  username                = "dbadmin"
+  password                = random_password.db_password.result
+  db_subnet_group_name    = aws_db_subnet_group.main.name
+  vpc_security_group_ids  = [aws_security_group.rds.id]
+  multi_az                = var.db_multi_az
+  deletion_protection     = false 
+  skip_final_snapshot     = false
+  final_snapshot_identifier = "${var.project}-postgres-final-snapshot"
+  backup_retention_period = 7
+  backup_window           = "03:00-04:00"
+  maintenance_window      = "sun:05:00-sun:06:00"
+  tags                    = { Name = "${var.project}-postgres" }
+}
+
+resource "random_password" "db_password" {
+  length  = 24
+  special = false
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-6</td><td><code>aws_db_subnet_group</code></td><td>The private subnets in two zones (RDS requires two).</td></tr>
+<tr><td>9-16</td><td>engine, size, names</td><td><a class="term" href="glossary.html#rds">RDS</a> PostgreSQL 15.8 on <code>db.t3.micro</code>, 20 GB growing up to 100 GB automatically, database <code>researchdb</code>, user <code>dbadmin</code>. pgvector is available on RDS PostgreSQL; the app runs <code>CREATE EXTENSION vector</code> itself at start-up.</td></tr>
+<tr><td>17, 30-33</td><td><code>random_password</code></td><td>A 24-character password without special characters (so it can be put into a URL unescaped). It is stored in the Terraform state and in the secret.</td></tr>
+<tr><td>18-20</td><td>subnets, security group, Multi-AZ</td><td>Private, reachable only from the tasks, one zone.</td></tr>
+<tr><td>21-23</td><td><code>deletion_protection = false</code>, final snapshot</td><td><code>terraform destroy</code> can delete the database, and it saves a final snapshot named <code>research-agent-postgres-final-snapshot</code> first.</td></tr>
+<tr><td>24-27</td><td>backups, windows, tag</td><td>Automatic daily backups kept 7 days, at 03:00-04:00 UTC; maintenance on Sundays 05:00-06:00 UTC.</td></tr>
+</table></div>
+<div class="callout"><strong>Video vs repo: deletion protection is off.</strong> The course README says "RDS has deletion protection
+enabled". Line 21 sets <code>deletion_protection = false</code>, which is what lets <code>terraform destroy</code> remove the database. What
+protects your data is the final snapshot, and that snapshot stays (and costs a little) after destroy. Delete it in the RDS console under
+Snapshots, or with <code>aws rds delete-db-snapshot --db-snapshot-identifier research-agent-postgres-final-snapshot</code>; otherwise a second
+<code>destroy</code> some day fails because the snapshot name is taken.</div>
+
+<h4>Section 10: load balancer, target groups, listeners (lines 466-550)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 466-550"><code># ─── ALB ──────────────────────────────────────────────────────────────────────
+
+resource "aws_lb" "main" {
+  name               = "${var.project}-alb"
+  internal           = false
+  load_balancer_type = "application"
+  security_groups    = [aws_security_group.alb.id]
+  subnets            = aws_subnet.public[*].id
+}
+
+resource "aws_lb_target_group" "app" {
+  name        = "${var.project}-app-tg"
+  port        = 8000
+  protocol    = "HTTP"
+  vpc_id      = aws_vpc.main.id
+  target_type = "ip"
+  health_check {
+    path                = "/health"
+    healthy_threshold   = 2
+    unhealthy_threshold = 3
+    interval            = 30
+  }
+}
+
+resource "aws_lb_target_group" "pyrit" {
+  name        = "${var.project}-pyrit-tg"
+  port        = 8001
+  protocol    = "HTTP"
+  vpc_id      = aws_vpc.main.id
+  target_type = "ip"
+  health_check {
+    path                = "/"
+    healthy_threshold   = 2
+    unhealthy_threshold = 3
+    interval            = 30
+  }
+}
+
+resource "aws_lb_listener" "http" {
+  load_balancer_arn = aws_lb.main.arn
+  port              = 80
+  protocol          = "HTTP"
+  default_action {
+    type = local.https_enabled ? "redirect" : "forward"
+    dynamic "redirect" {
+      for_each = local.https_enabled ? [1] : []
+      content {
+        port        = "443"
+        protocol    = "HTTPS"
+        status_code = "HTTP_301"
+      }
+    }
+    dynamic "forward" {
+      for_each = local.https_enabled ? [] : [1]
+      content {
+        target_group {
+          arn = aws_lb_target_group.app.arn
+        }
+      }
+    }
+  }
+}
+
+resource "aws_lb_listener" "https" {
+  count             = local.https_enabled ? 1 : 0
+  load_balancer_arn = aws_lb.main.arn
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  certificate_arn   = var.acm_certificate_arn
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.app.arn
+  }
+}
+
+resource "aws_lb_listener" "pyrit" {
+  load_balancer_arn = aws_lb.main.arn
+  port              = 8001
+  protocol          = "HTTP"
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.pyrit.arn
+  }
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-9</td><td><code>aws_lb</code></td><td>An internet-facing Application <a class="term" href="glossary.html#load-balancer">Load Balancer</a> in both public subnets. Its DNS name becomes the app's address (output <code>alb_dns</code>).</td></tr>
+<tr><td>11-23</td><td><code>aws_lb_target_group.app</code></td><td>A <a class="term" href="glossary.html#target-group">target group</a> on port 8000 with <code>target_type = "ip"</code>, required for Fargate (each task has its own IP). Health check <code>GET /health</code> every 30 s: healthy after 2 passes, unhealthy after 3 failures.</td></tr>
+<tr><td>25-37</td><td><code>aws_lb_target_group.pyrit</code></td><td>The dashboard on 8001, health check <code>GET /</code>.</td></tr>
+<tr><td>39-62</td><td><code>aws_lb_listener.http</code></td><td>The <a class="term" href="glossary.html#alb-listener">listener</a> on port 80. Its action depends on <code>https_enabled</code>: a 301 redirect to 443, or a forward to the app target group. The two <code>dynamic</code> blocks create exactly one of the two.</td></tr>
+<tr><td>64-75</td><td><code>aws_lb_listener.https</code></td><td><code>count = 0</code> without a certificate, so in the course it does not exist. With one: TLS 1.3/1.2 policy, forward to the app.</td></tr>
+<tr><td>77-85</td><td><code>aws_lb_listener.pyrit</code></td><td>Port 8001 forwards to the PyRIT target group. Note: always plain HTTP, even when HTTPS is enabled for the app, and open to the whole internet with no login.</td></tr>
+</table></div>
+<div class="callout warn"><strong>Good to know: the red-team dashboard is public.</strong> Anyone who finds
+<code>http://&lt;alb-dns&gt;:8001</code> can start attacks against your app, which spends your LLM credit. For anything longer than a test
+session, restrict the 8001 ingress rule in section 6 to your own IP (<code>cidr_blocks = ["your.ip.address/32"]</code>) or stop the PyRIT
+service when you do not use it.</div>
+
+<h4>Section 11: ECS cluster, IAM roles, log groups (lines 552-637)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 552-637"><code># ─── ECS ──────────────────────────────────────────────────────────────────────
+
+resource "aws_ecs_cluster" "main" {
+  name = "${var.project}-cluster"
+  setting {
+    name  = "containerInsights"
+    value = "enabled"
+  }
+}
+
+resource "aws_iam_role" "ecs_task_execution" {
+  name = "${var.project}-ecs-execution"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ecs-tasks.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "ecs_execution_basic" {
+  role       = aws_iam_role.ecs_task_execution.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+resource "aws_iam_role_policy" "ecs_execution_secrets" {
+  name = "${var.project}-execution-secrets"
+  role = aws_iam_role.ecs_task_execution.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["secretsmanager:GetSecretValue"]
+      Resource = "arn:aws:secretsmanager:${var.aws_region}:*:secret:research-agent/*"
+    }]
+  })
+}
+
+resource "aws_iam_role" "ecs_task" {
+  name = "${var.project}-ecs-task"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ecs-tasks.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "ecs_task_policy" {
+  name = "${var.project}-task-policy"
+  role = aws_iam_role.ecs_task.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["secretsmanager:GetSecretValue"]
+        Resource = "arn:aws:secretsmanager:${var.aws_region}:*:secret:research-agent/*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["bedrock:ApplyGuardrail"]
+        Resource = aws_bedrock_guardrail.main.guardrail_arn
+      },
+    ]
+  })
+}
+
+resource "aws_cloudwatch_log_group" "app" {
+  name              = "/ecs/${var.project}-app"
+  retention_in_days = var.log_retention_days
+}
+
+resource "aws_cloudwatch_log_group" "pyrit" {
+  name              = "/ecs/${var.project}-pyrit"
+  retention_in_days = var.log_retention_days
+}
+
+resource "aws_cloudwatch_log_group" "tensorzero" {
+  name              = "/ecs/${var.project}-tensorzero"
+  retention_in_days = var.log_retention_days
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-9</td><td><code>aws_ecs_cluster</code></td><td>The <a class="term" href="glossary.html#ecs">ECS</a> cluster <code>research-agent-cluster</code>, a name for a group of services. Container Insights adds CPU and memory metrics in CloudWatch (a small extra charge).</td></tr>
+<tr><td>11-21</td><td>execution <a class="term" href="glossary.html#role">role</a></td><td>Used by ECS itself <em>before</em> your code runs: pull the image, write logs, fetch secrets. The <a class="term" href="glossary.html#trust-policy">trust policy</a> lets <code>ecs-tasks.amazonaws.com</code> assume it.</td></tr>
+<tr><td>23-26</td><td><code>AmazonECSTaskExecutionRolePolicy</code></td><td>AWS's managed policy for ECR pulls and CloudWatch logs.</td></tr>
+<tr><td>28-39</td><td><code>ecs_execution_secrets</code></td><td>Allows reading secrets whose name starts with <code>research-agent/</code>, needed for the <code>secrets</code> list of the TensorZero container (section 13).</td></tr>
+<tr><td>41-71</td><td>task role + policy</td><td>Used by <em>your code</em> while it runs: read the config secret (the app loads it with boto3) and call <code>bedrock:ApplyGuardrail</code> on this one guardrail only, a good example of <a class="term" href="glossary.html#least-privilege">least privilege</a>.</td></tr>
+<tr><td>73-86</td><td>three log groups</td><td><code>/ecs/research-agent-app</code>, <code>-pyrit</code>, <code>-tensorzero</code>, kept 7 days.</td></tr>
+</table></div>
+
+<h4>Section 12: Secrets Manager (lines 639-695)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 639-695"><code># ─── Secrets Manager ─────────────────────────────────────────────────────────
+
+resource "aws_secretsmanager_secret" "config" {
+  name = "research-agent/config"
+}
+
+resource "aws_secretsmanager_secret_version" "config" {
+  secret_id = aws_secretsmanager_secret.config.id
+  secret_string = jsonencode({
+    # LLM providers (consumed by TensorZero sidecar)
+    OPENAI_API_KEY   = "REPLACE_ME"
+    GROQ_API_KEY     = "REPLACE_ME"
+
+    # Observability
+    LANGSMITH_API_KEY = "REPLACE_ME"
+    LANGCHAIN_PROJECT = "research-agent"
+    LANGSMITH_DATASET = "research-agent-reports"
+
+    # Auth
+    API_KEY = var.api_key
+
+    # AWS
+    AWS_REGION               = var.aws_region
+    BEDROCK_GUARDRAIL_ID     = aws_bedrock_guardrail.main.guardrail_id
+    BEDROCK_GUARDRAIL_VERSION = aws_bedrock_guardrail_version.main.version
+
+    # Infrastructure endpoints
+    REDIS_URL        = "redis://${aws_elasticache_cluster.redis.cache_nodes[0].address}:6379"
+    TENSORZERO_URL   = "http://localhost:3000"
+    DATABASE_URL     = "postgresql://dbadmin:${random_password.db_password.result}@${aws_db_instance.postgres.endpoint}/researchdb"
+
+    # Tunable parameters (all have safe defaults in config.py)
+    CACHE_TTL                 = "3600"
+    CACHE_SIMILARITY_THRESHOLD = "0.85"
+    SESSION_TTL               = "1800"
+    SESSION_MAX_MESSAGES      = "5"
+    SESSION_CONTENT_TRUNCATE  = "500"
+    LTM_DAYS                  = "7"
+    LTM_THRESHOLD             = "0.88"
+    LTM_DIFF_THRESHOLD        = "0.7"
+    LTM_DIFF_LIMIT            = "5"
+    IVFFLAT_LISTS             = "100"
+    STREAM_KEY                = "research:jobs"
+    CONSUMER_GROUP            = "workers"
+    RESULT_TTL                = "3600"
+    AGENT_REPORT_TRUNCATE     = "3000"
+    AGENT_MAX_ITERATIONS      = "2"
+    EVAL_REPORT_TRUNCATE      = "1500"
+    EVAL_COMMENT_TRUNCATE     = "300"
+    LLM_MAX_RETRIES           = "3"
+    LLM_RETRY_DELAY           = "1.0"
+    RATE_LIMIT_REQUESTS       = "10"
+    RATE_LIMIT_WINDOW         = "60"
+    DB_POOL_MIN               = "2"
+    DB_POOL_MAX               = "10"
+  })
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-5</td><td><code>aws_secretsmanager_secret</code></td><td>One <a class="term" href="glossary.html#secrets-manager">secret</a> named <code>research-agent/config</code>.</td></tr>
+<tr><td>7-9</td><td><code>secret_version</code>, <code>jsonencode</code></td><td>Its value is one JSON object. The app reads all of it at start-up (<code>app/config.py</code>, next page).</td></tr>
+<tr><td>10-12</td><td>LLM provider keys</td><td>Placeholders <code>REPLACE_ME</code>. After the first apply you paste the real keys in the console (Secrets Manager, the secret, Retrieve secret value, Edit). Never type real keys into <code>main.tf</code>: they would land in Git and in the state file.</td></tr>
+<tr><td>14-17</td><td>LangSmith</td><td>Key placeholder, project name and dataset name for evaluation results.</td></tr>
+<tr><td>20</td><td><code>API_KEY = var.api_key</code></td><td>The app's own key, empty by default.</td></tr>
+<tr><td>23-25</td><td>region, guardrail id and version</td><td>Filled from the resources of section 7, so the app always calls the guardrail Terraform just made.</td></tr>
+<tr><td>28-30</td><td><code>REDIS_URL</code>, <code>TENSORZERO_URL</code>, <code>DATABASE_URL</code></td><td>Built from the Redis node address, <code>localhost:3000</code> (the gateway runs in the same task, so the app reaches it on localhost), and the RDS endpoint with the generated password.</td></tr>
+<tr><td>33-55</td><td>tunable parameters</td><td>Every threshold of the app as a string: cache TTL 1 h and similarity 0.85, session 30 min and 5 messages, long-term memory 7 days and 0.88, diff 0.7, the stream and group names, 2 agent passes, 3 retries starting at 1 s, 10 requests per 60 s, 2-10 database connections.</td></tr>
+</table></div>
+<div class="callout warn"><strong>Good to know: a second <code>terraform apply</code> can undo your work.</strong> He says you can change
+values in Secrets Manager "without redeploying the code". Two catches, both from how Terraform works:
+<ul>
+<li><strong>The app caches the secret</strong> (<code>lru_cache</code>, next page), so a change takes effect only when the task restarts. In
+lecture 162 he has to redeploy after changing <code>API_KEY</code>.</li>
+<li><strong>Terraform owns this secret value.</strong> If anything that feeds <code>secret_string</code> changes (a new guardrail version,
+the Redis address, any default), the next <code>apply</code> writes the whole JSON again, with <code>REPLACE_ME</code> for the provider keys you
+pasted by hand. The same happens to the ECS services: GitHub Actions points them at new task definition revisions with the real images,
+and a later <code>apply</code> sets them back to the Terraform revision with the <code>placeholder</code> image, so the app stops. After any
+second apply, check the secret and run the workflow again.</li>
+</ul></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Timeline: first terraform apply creates secret with REPLACE_ME and services with placeholder images; you paste real keys in the console; GitHub Actions registers new task definitions with real images; a second apply rewrites the secret to REPLACE_ME if its inputs changed and resets services to the placeholder task definition">
+  <text class="title" x="380" y="22" text-anchor="middle">Why a second apply breaks a running deployment</text>
+  <path class="line" d="M40,140 H720"/>
+  <circle class="dot-info" cx="90" cy="140" r="7"/>
+  <circle class="dot-ok" cx="270" cy="140" r="7"/>
+  <circle class="dot-ok" cx="450" cy="140" r="7"/>
+  <circle class="dot-warn" cx="640" cy="140" r="7"/>
+  <rect class="box-info" x="20" y="44" width="150" height="70" rx="8"/>
+  <text x="95" y="66" text-anchor="middle">1st apply</text>
+  <text class="small" x="95" y="84" text-anchor="middle">secret: REPLACE_ME</text>
+  <text class="small" x="95" y="100" text-anchor="middle">tasks: placeholder</text>
+  <rect class="box-ok" x="195" y="44" width="150" height="70" rx="8"/>
+  <text x="270" y="66" text-anchor="middle">console edit</text>
+  <text class="small" x="270" y="84" text-anchor="middle">real provider keys</text>
+  <text class="small" x="270" y="100" text-anchor="middle">pasted by you</text>
+  <rect class="box-ok" x="375" y="44" width="150" height="70" rx="8"/>
+  <text x="450" y="66" text-anchor="middle">GitHub Actions</text>
+  <text class="small" x="450" y="84" text-anchor="middle">new task def revision</text>
+  <text class="small" x="450" y="100" text-anchor="middle">real images, app up</text>
+  <rect class="box-bad" x="555" y="44" width="185" height="70" rx="8"/>
+  <text x="647" y="66" text-anchor="middle">2nd apply</text>
+  <text class="small" x="647" y="84" text-anchor="middle">service back to placeholder</text>
+  <text class="small" x="647" y="100" text-anchor="middle">secret may reset keys</text>
+  <rect class="box" x="140" y="170" width="480" height="76" rx="8"/>
+  <text x="380" y="194" text-anchor="middle">Fix after a second apply</text>
+  <text class="small" x="380" y="214" text-anchor="middle">1. check the secret, paste the keys again if they show REPLACE_ME</text>
+  <text class="small" x="380" y="230" text-anchor="middle">2. re-run the GitHub Actions workflow (or push a commit) to redeploy the real images</text>
+</svg>
+<figcaption>Terraform and GitHub Actions both write to the same ECS services and Terraform also owns the secret value.
+<strong>Use <code>terraform apply</code> to build the infrastructure once, then let the pipeline deploy; avoid casual re-applies while the app
+is live.</strong></figcaption>
+</figure>
+
+<div data-prov="claude">
+<p><strong>Claude + Gemini variant of the secret.</strong> Only the two provider key names change:</p>
+<pre data-file="terraform/main.tf, secret lines 7-12 (Claude variant)" data-lang="text" data-tag="Claude + Gemini · no OpenAI key"><code>resource "aws_secretsmanager_secret_version" "config" {
+  secret_id = aws_secretsmanager_secret.config.id
+  secret_string = jsonencode({
+    # LLM providers (consumed by TensorZero sidecar)
+    ANTHROPIC_API_KEY        = "REPLACE_ME"
+    GOOGLE_AI_STUDIO_API_KEY = "REPLACE_ME"</code></pre>
+</div>
+<div class="callout" data-prov="claude"><strong>Claude + Gemini version.</strong> In the guide's variant, TensorZero routes to
+<code>claude-haiku-5-5</code> first and <code>gemini-3.5-flash-lite</code> second (gateway config on the page after next). The gateway reads
+the keys from the environment variables <code>ANTHROPIC_API_KEY</code> and <code>GOOGLE_AI_STUDIO_API_KEY</code>, so the secret holds those two
+names instead of <code>OPENAI_API_KEY</code> and <code>GROQ_API_KEY</code>, and the TensorZero container's <code>secrets</code> list in section 13
+maps the same two names. We validated <code>main.tf</code> with both changes in Terraform 1.14: "Success! The configuration is valid." The
+gateway refuses to start if either variable is missing, so fill both values in the console.</div>
+
+<h4>Section 13: task definitions (lines 697-772)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 697-772"><code># ─── ECS Task Definitions ─────────────────────────────────────────────────────
+
+resource "aws_ecs_task_definition" "app" {
+  family                   = "${var.project}-app"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = var.app_cpu
+  memory                   = var.app_memory
+  execution_role_arn       = aws_iam_role.ecs_task_execution.arn
+  task_role_arn            = aws_iam_role.ecs_task.arn
+  container_definitions = jsonencode([
+    {
+      name      = "app"
+      image     = var.app_image
+      essential = true
+      portMappings = [{ containerPort = 8000, protocol = "tcp" }]
+      environment  = [{ name = "AWS_REGION", value = var.aws_region }]
+      dependsOn    = [{ containerName = "tensorzero", condition = "START" }]
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          "awslogs-group"         = aws_cloudwatch_log_group.app.name
+          "awslogs-region"        = var.aws_region
+          "awslogs-stream-prefix" = "ecs"
+        }
+      }
+    },
+    {
+      name      = "tensorzero"
+      image     = var.tensorzero_image
+      essential = true
+      portMappings = [{ containerPort = 3000, protocol = "tcp" }]
+      secrets = [
+        { name = "OPENAI_API_KEY", valueFrom = "${aws_secretsmanager_secret.config.arn}:OPENAI_API_KEY::" },
+        { name = "GROQ_API_KEY",   valueFrom = "${aws_secretsmanager_secret.config.arn}:GROQ_API_KEY::" }
+      ]
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          "awslogs-group"         = aws_cloudwatch_log_group.tensorzero.name
+          "awslogs-region"        = var.aws_region
+          "awslogs-stream-prefix" = "ecs"
+        }
+      }
+    }
+  ])
+}
+
+resource "aws_ecs_task_definition" "pyrit" {
+  family                   = "${var.project}-pyrit"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = "256"
+  memory                   = "512"
+  execution_role_arn       = aws_iam_role.ecs_task_execution.arn
+  task_role_arn            = aws_iam_role.ecs_task.arn
+  container_definitions = jsonencode([{
+    name      = "pyrit"
+    image     = var.pyrit_image
+    essential = true
+    portMappings = [{ containerPort = 8001, protocol = "tcp" }]
+    environment = [
+      { name = "TARGET_URL", value = "http://${aws_lb.main.dns_name}" },
+      { name = "AWS_REGION", value = var.aws_region },
+      { name = "REDIS_URL",  value = "redis://${aws_elasticache_cluster.redis.cache_nodes[0].address}:6379" }
+    ]
+    logConfiguration = {
+      logDriver = "awslogs"
+      options = {
+        "awslogs-group"         = aws_cloudwatch_log_group.pyrit.name
+        "awslogs-region"        = var.aws_region
+        "awslogs-stream-prefix" = "ecs"
+      }
+    }
+  }])
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-10</td><td><code>aws_ecs_task_definition.app</code></td><td>A <a class="term" href="glossary.html#ecs-task-definition">task definition</a>: Fargate, <code>awsvpc</code> networking (each task gets its own network card and IP), 2 vCPU / 4 GB shared by both containers, the two roles from section 11.</td></tr>
+<tr><td>12-27</td><td>container <code>app</code></td><td>The FastAPI image on port 8000. Only one environment variable, <code>AWS_REGION</code>: everything else comes from the secret at start-up. <code>dependsOn</code> with <code>START</code> starts it after the gateway container has <em>started</em> (not after it is ready). Logs go to the app log group.</td></tr>
+<tr><td>28-45</td><td>container <code>tensorzero</code></td><td>The gateway sidecar on port 3000. Its <code>secrets</code> entries copy two keys out of the JSON secret into environment variables (the <code>:KEY::</code> suffix selects one JSON field). Both containers are <code>essential</code>: if either stops, the whole task is replaced.</td></tr>
+<tr><td>49-76</td><td><code>aws_ecs_task_definition.pyrit</code></td><td>A separate, small task (0.25 vCPU, 512 MB) with one container on 8001. <code>TARGET_URL</code> is the load balancer's address, so the dashboard attacks the app the same way a user would; <code>REDIS_URL</code> stores attack results.</td></tr>
+</table></div>
+
+<div data-prov="claude">
+<p><strong>Claude + Gemini variant of the TensorZero container</strong> (lines 28-45): the two <code>secrets</code> entries name the Anthropic and Google keys.</p>
+<pre data-file="terraform/main.tf, tensorzero container (Claude variant)" data-lang="text" data-tag="Claude + Gemini · no OpenAI key"><code>    {
+      name      = "tensorzero"
+      image     = var.tensorzero_image
+      essential = true
+      portMappings = [{ containerPort = 3000, protocol = "tcp" }]
+      secrets = [
+        { name = "ANTHROPIC_API_KEY", valueFrom = "${aws_secretsmanager_secret.config.arn}:ANTHROPIC_API_KEY::" },
+        { name = "GOOGLE_AI_STUDIO_API_KEY", valueFrom = "${aws_secretsmanager_secret.config.arn}:GOOGLE_AI_STUDIO_API_KEY::" }
+      ]
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          "awslogs-group"         = aws_cloudwatch_log_group.tensorzero.name
+          "awslogs-region"        = var.aws_region
+          "awslogs-stream-prefix" = "ecs"
+        }
+      }
+    }</code></pre>
+</div>
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Two task definitions. App task 2 vCPU 4 GB with two containers, app on 8000 and tensorzero on 3000, talking over localhost; tensorzero calls OpenAI and Groq. PyRIT task 0.25 vCPU 512 MB with one container on 8001 calling the app through the ALB">
+  <text class="title" x="380" y="22" text-anchor="middle">Two tasks, three containers in total</text>
+  <rect class="zone" x="20" y="40" width="440" height="200" rx="8"/>
+  <text class="label" x="34" y="60">app task (service research-agent-app), 2 vCPU / 4 GB</text>
+  <rect class="box-solid" x="40" y="80" width="170" height="80" rx="8"/>
+  <text class="on-solid" x="125" y="110" text-anchor="middle">app :8000</text>
+  <text class="on-solid" x="125" y="130" text-anchor="middle">FastAPI + worker</text>
+  <rect class="box-info" x="270" y="80" width="170" height="80" rx="8"/>
+  <text x="355" y="110" text-anchor="middle">tensorzero :3000</text>
+  <text class="small" x="355" y="130" text-anchor="middle">provider keys from secret</text>
+  <path class="arrow" d="M212,120 H268"/>
+  <text class="small" x="240" y="112" text-anchor="middle">localhost</text>
+  <text class="small" x="240" y="200" text-anchor="middle">same network card, same IP: localhost works between them</text>
+  <rect class="zone" x="490" y="40" width="250" height="200" rx="8"/>
+  <text class="label" x="504" y="60">pyrit task, 0.25 vCPU / 0.5 GB</text>
+  <rect class="box-bad" x="520" y="80" width="190" height="80" rx="8"/>
+  <text x="615" y="110" text-anchor="middle">pyrit :8001</text>
+  <text class="small" x="615" y="130" text-anchor="middle">dashboard + attacks</text>
+  <text class="small" x="615" y="190" text-anchor="middle">calls the app via</text>
+  <text class="small" x="615" y="206" text-anchor="middle">http://alb-dns (TARGET_URL)</text>
+  <path class="arrow" d="M355,162 V254 H200"/>
+  <text class="small" x="140" y="258" text-anchor="middle">OpenAI, then Groq</text>
+</svg>
+<figcaption>The gateway shares the app's task so the app can reach it on <code>localhost:3000</code> without a load balancer.
+<strong>PyRIT is not a third container in that task, as he says in the video; it is its own task definition and its own ECS service.</strong></figcaption>
+</figure>
+<div class="callout"><strong>Video vs repo: two containers, not three.</strong> He says the task has three containers: app, TensorZero and
+PyRIT. The app task has two (lines 12-45). PyRIT is a second task definition (lines 49-76) run by a second service, which he correctly says a
+few minutes later.</div>
+
+<h4>Section 14: services and autoscaling (lines 774-839)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 774-839"><code># ─── ECS Services ─────────────────────────────────────────────────────────────
+
+resource "aws_ecs_service" "app" {
+  name            = "${var.project}-app"
+  cluster         = aws_ecs_cluster.main.id
+  task_definition = aws_ecs_task_definition.app.arn
+  desired_count   = var.app_desired_count
+  launch_type     = "FARGATE"
+  network_configuration {
+    subnets          = aws_subnet.public[*].id
+    security_groups  = [aws_security_group.ecs_tasks.id]
+    assign_public_ip = true
+  }
+  load_balancer {
+    target_group_arn = aws_lb_target_group.app.arn
+    container_name   = "app"
+    container_port   = 8000
+  }
+  lifecycle {
+    ignore_changes = [desired_count]  # auto-scaling manages this
+  }
+}
+
+resource "aws_ecs_service" "pyrit" {
+  name            = "${var.project}-pyrit"
+  cluster         = aws_ecs_cluster.main.id
+  task_definition = aws_ecs_task_definition.pyrit.arn
+  desired_count   = 1
+  launch_type     = "FARGATE"
+  network_configuration {
+    subnets          = aws_subnet.public[*].id
+    security_groups  = [aws_security_group.ecs_tasks.id]
+    assign_public_ip = true
+  }
+  load_balancer {
+    target_group_arn = aws_lb_target_group.pyrit.arn
+    container_name   = "pyrit"
+    container_port   = 8001
+  }
+}
+
+# ─── ECS Auto-Scaling ─────────────────────────────────────────────────────────
+
+resource "aws_appautoscaling_target" "app" {
+  max_capacity       = var.app_max_capacity
+  min_capacity       = var.app_min_capacity
+  resource_id        = "service/${aws_ecs_cluster.main.name}/${aws_ecs_service.app.name}"
+  scalable_dimension = "ecs:service:DesiredCount"
+  service_namespace  = "ecs"
+}
+
+resource "aws_appautoscaling_policy" "app_cpu" {
+  name               = "${var.project}-app-cpu-scaling"
+  policy_type        = "TargetTrackingScaling"
+  resource_id        = aws_appautoscaling_target.app.resource_id
+  scalable_dimension = aws_appautoscaling_target.app.scalable_dimension
+  service_namespace  = aws_appautoscaling_target.app.service_namespace
+  target_tracking_scaling_policy_configuration {
+    predefined_metric_specification {
+      predefined_metric_type = "ECSServiceAverageCPUUtilization"
+    }
+    target_value       = var.cpu_scale_target
+    scale_in_cooldown  = 300
+    scale_out_cooldown = 60
+  }
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-8</td><td><code>aws_ecs_service.app</code></td><td>An <a class="term" href="glossary.html#ecs-service">ECS service</a> that keeps <code>app_desired_count</code> (1) copies of the app task running on Fargate.</td></tr>
+<tr><td>9-13</td><td><code>network_configuration</code></td><td>Public subnets, the tasks' security group and a public IP: this is how the containers reach the internet without a NAT gateway.</td></tr>
+<tr><td>14-18</td><td><code>load_balancer</code></td><td>Registers the <code>app</code> container's port 8000 with the app target group. TensorZero gets no target group: only the app calls it.</td></tr>
+<tr><td>19-21</td><td><code>lifecycle { ignore_changes = [desired_count] }</code></td><td>A <a class="term" href="glossary.html#lifecycle-block">lifecycle</a> rule: autoscaling changes the count, and Terraform should not reset it to 1 on the next apply. (There is no such rule for <code>task_definition</code>, which is the cause of the second-apply problem above.)</td></tr>
+<tr><td>24-40</td><td><code>aws_ecs_service.pyrit</code></td><td>One dashboard task registered with the PyRIT target group.</td></tr>
+<tr><td>44-50</td><td><code>aws_appautoscaling_target</code></td><td>Lets Application Auto Scaling change the app service's desired count between 1 and 5.</td></tr>
+<tr><td>52-66</td><td><code>aws_appautoscaling_policy</code></td><td>Target tracking: keep the average CPU of the service near 70%. Add tasks quickly (60 s cooldown), remove them slowly (300 s).</td></tr>
+</table></div>
+<div class="callout"><strong>Good to know: scaling out and the in-memory worker.</strong> Each app task runs its own background worker that
+reads the Redis Stream as part of the consumer group <code>workers</code> with its host name as consumer name, so several tasks share the jobs
+correctly. But results, cache and memory are all in Redis and PostgreSQL, so it does not matter which task served which request. Note that
+the CPU target rarely triggers here: the work is mostly waiting for the LLM, not CPU.</div>
+
+<h4>Section 15: ECR repositories (lines 841-862)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 841-862"><code># ─── ECR ──────────────────────────────────────────────────────────────────────
+
+resource "aws_ecr_repository" "app" {
+  name                 = "${var.project}-app"
+  image_tag_mutability = "MUTABLE"
+  force_delete         = true
+  image_scanning_configuration { scan_on_push = true }
+}
+
+resource "aws_ecr_repository" "pyrit" {
+  name                 = "${var.project}-pyrit"
+  image_tag_mutability = "MUTABLE"
+  force_delete         = true
+  image_scanning_configuration { scan_on_push = true }
+}
+
+resource "aws_ecr_repository" "tensorzero" {
+  name                 = "${var.project}-tensorzero"
+  image_tag_mutability = "MUTABLE"
+  force_delete         = true
+  image_scanning_configuration { scan_on_push = true }
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-22</td><td>three <code>aws_ecr_repository</code></td><td>Registries for the app, PyRIT and TensorZero images. <code>MUTABLE</code> tags allow re-pushing <code>latest</code>; <code>force_delete = true</code> lets <code>terraform destroy</code> delete a repository that still contains images; <code>scan_on_push</code> runs a free basic vulnerability scan on each push.</td></tr>
+</table></div>
+
+<h4>Section 16: EventBridge weekly red team (lines 864-917)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 864-917"><code># ─── EventBridge (weekly red team) ───────────────────────────────────────────
+
+resource "aws_cloudwatch_event_rule" "weekly_redteam" {
+  name                = "${var.project}-weekly-redteam"
+  schedule_expression = "cron(0 2 ? * MON *)"
+}
+
+resource "aws_cloudwatch_event_target" "redteam_ecs" {
+  rule     = aws_cloudwatch_event_rule.weekly_redteam.name
+  arn      = aws_ecs_cluster.main.arn
+  role_arn = aws_iam_role.eventbridge_ecs.arn
+  ecs_target {
+    task_definition_arn = aws_ecs_task_definition.pyrit.arn
+    launch_type         = "FARGATE"
+    network_configuration {
+      subnets            = aws_subnet.public[*].id
+      security_groups    = [aws_security_group.ecs_tasks.id]
+      assign_public_ip   = true
+    }
+  }
+}
+
+resource "aws_iam_role" "eventbridge_ecs" {
+  name = "${var.project}-eventbridge-ecs"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "events.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "eventbridge_ecs_policy" {
+  name = "${var.project}-eventbridge-ecs-policy"
+  role = aws_iam_role.eventbridge_ecs.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["ecs:RunTask"]
+      Resource = aws_ecs_task_definition.pyrit.arn
+    },
+    {
+      Effect   = "Allow"
+      Action   = ["iam:PassRole"]
+      Resource = [
+        aws_iam_role.ecs_task_execution.arn,
+        aws_iam_role.ecs_task.arn,
+      ]
+    }]
+  })
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-6</td><td><code>aws_cloudwatch_event_rule</code></td><td>An <a class="term" href="glossary.html#eventbridge">EventBridge</a> schedule <code>cron(0 2 ? * MON *)</code>: minute 0, hour 2, any day of the month, any month, Monday, any year. EventBridge cron times are UTC.</td></tr>
+<tr><td>8-21</td><td><code>aws_cloudwatch_event_target</code></td><td>The <a class="term" href="glossary.html#target">target</a>: run one copy of the PyRIT task definition on Fargate in the public subnets.</td></tr>
+<tr><td>23-33</td><td>role for EventBridge</td><td>Trusted by <code>events.amazonaws.com</code>.</td></tr>
+<tr><td>35-54</td><td>its policy</td><td><code>ecs:RunTask</code> on the PyRIT task definition, plus <code>iam:PassRole</code> for the two ECS roles, which is required to start a task that uses them.</td></tr>
+</table></div>
+<div class="callout warn"><strong>Good to know: the weekly task does not run the attacks.</strong> The PyRIT image's command starts the
+dashboard web server (port 8001) and waits for someone to click "run attacks" (page after next). So every Monday EventBridge starts
+<em>another</em> dashboard task, outside the service and the load balancer, which runs until you stop it: no attacks, no report, and one more
+Fargate task on the bill each week. To make the schedule useful, the target needs a command override that calls the attack function once and
+exits (for example a small script that runs <code>/run-attacks?types=all</code> against the app), or a container override with a different
+command.</div>
+
+<h4>Section 17: outputs (lines 919-944)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 919-944"><code># ─── Outputs ──────────────────────────────────────────────────────────────────
+
+output "alb_dns" {
+  value = aws_lb.main.dns_name
+}
+
+output "app_ecr_url" {
+  value = aws_ecr_repository.app.repository_url
+}
+
+output "pyrit_ecr_url" {
+  value = aws_ecr_repository.pyrit.repository_url
+}
+
+output "tensorzero_ecr_url" {
+  value = aws_ecr_repository.tensorzero.repository_url
+}
+
+output "redis_endpoint" {
+  value = aws_elasticache_cluster.redis.cache_nodes[0].address
+}
+
+output "db_endpoint" {
+  value     = aws_db_instance.postgres.endpoint
+  sensitive = true
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3-5</td><td><code>alb_dns</code></td><td>The address of the app: <code>http://&lt;alb_dns&gt;/</code> and the dashboard on <code>:8001</code>.</td></tr>
+<tr><td>7-17</td><td>three ECR URLs</td><td>Where GitHub Actions pushes the images.</td></tr>
+<tr><td>19-26</td><td><code>redis_endpoint</code>, <code>db_endpoint</code></td><td>For debugging. <code>sensitive = true</code> hides the database endpoint in the apply output; <code>terraform output db_endpoint</code> still shows it.</td></tr>
+</table></div>
+<p>He ends by recommending that you split the file into <code>variables.tf</code>, <code>main.tf</code> and <code>outputs.tf</code>: 900 lines
+in one file are hard to debug. Terraform reads every <code>.tf</code> file in the folder as one configuration, so the split needs no other
+change.</p>
+<div class="callout warn"><strong>Common mistakes.</strong> Running <code>terraform init</code> before the bootstrap script (error: bucket
+does not exist). A different region in <code>aws configure</code> than the backend's <code>us-east-1</code>. A bucket name already taken by
+another AWS account (rename it in the script and the backend). Pasting real API keys into the secret block instead of the console.
+Forgetting <code>-var="app_image=placeholder" -var="pyrit_image=placeholder"</code> (Terraform then asks for them interactively).</div>
+
+<h2>What you built</h2>
+<p>No AWS resource exists yet, but you now know all of them. You installed the AWS CLI and Terraform, configured an IAM user's access key,
+and read both bootstrap scripts and every section of <code>main.tf</code>: a two-zone VPC with public subnets for the load balancer and
+tasks and private subnets for Redis and PostgreSQL, five interface endpoints, a chain of security groups, a Bedrock guardrail with four
+policies, the config secret, two ECS task definitions and services with CPU autoscaling, three ECR repositories, a weekly EventBridge rule
+and the outputs. You also know where the video and the code disagree, what the stack costs per day, and what to delete by hand after
+<code>terraform destroy</code>.</p>
+<div class="recap">
+<ul>
+<li><strong>Nine problems, nine tools:</strong> semantic cache, session memory, long-term memory, four LangGraph agents, Bedrock Guardrails, LangSmith evaluation, PyRIT red teaming, the TensorZero gateway, Terraform + GitHub Actions.</li>
+<li><strong>Request path:</strong> ALB :80, <code>X-API-Key</code>, 10 requests / 60 s, input guardrail, Redis Stream job, cache (0.85) then memory (0.88) then four agents through TensorZero, output guardrail (skipped on cache and memory hits), save, four judges.</li>
+<li><strong>Cost:</strong> about $7 a day by our estimate (Fargate and the five interface endpoints are the big items); build, test and destroy in one sitting.</li>
+<li><strong>Toolchain:</strong> AWS CLI v2, an IAM user with an access key, <code>aws configure</code> with <code>us-east-1</code>, Terraform amd64 (not 386) on PATH; Terraform is BSL-licensed, OpenTofu is the open-source fork.</li>
+<li><strong>State:</strong> bootstrap creates the S3 bucket (versioned, private, encrypted) and the <code>LockID</code> DynamoDB table; destroy never removes them.</li>
+<li><strong>Network:</strong> tasks in public subnets with public IPs (no NAT gateway), Redis and RDS private, security groups chained ALB, tasks, data stores; the ALB routes by port (:80 app, :8001 PyRIT).</li>
+<li><strong>Guardrail:</strong> five content filters plus prompt attack (input only), three denied topics, PII (SSN, card, AWS key BLOCK; email, phone ANONYMIZE), profanity list, frozen as version 1.</li>
+<li><strong>ECS:</strong> app task with two containers (app :8000, TensorZero :3000 on localhost), a separate PyRIT task and service, autoscaling 1-5 at 70% CPU.</li>
+<li><strong>Traps:</strong> <code>deletion_protection = false</code> but a final snapshot stays; a second apply resets the services to the placeholder image and may reset the secret; the Monday EventBridge task starts a dashboard instead of running attacks; the dashboard on :8001 is public.</li>
+<li><strong>Claude + Gemini:</strong> the secret and the TensorZero container use <code>ANTHROPIC_API_KEY</code> and <code>GOOGLE_AI_STUDIO_API_KEY</code>; validated with Terraform 1.14.</li>
+</ul>
+</div>
+
+<nav class="pager">
+<a class="prev" href="34-p08-build.html"><small>← Previous · Step 34</small>Project 8 · Project Build: the AI pull request reviewer from an empty folder</a>
+<a class="next" href="36-p09-app-code.html"><small>Next · Step 36 →</small>Project 9 · The application code: settings, retries, auth, guardrails, cache, memory, queue, agents and evaluation</a>
+</nav>
+</main>
+</body>
+</html>

@@ -1,0 +1,2 @@
+SELECT SUM(total_flights) AS total_flights
+FROM FLIGHTS.FLIGHTS_SCHEMA.FLIGHT_TABLE;

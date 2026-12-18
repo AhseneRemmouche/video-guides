@@ -1,0 +1,47 @@
+image: google/cloud-sdk:latest
+
+stages:
+  - checkout
+  - build
+  - deploy
+
+variables:
+  PROJECT_ID: "your-gcp-project-id"
+  REGION: "us-central1"
+  REPO: "llmops-repo"
+  REGISTRY: "us-central1-docker.pkg.dev"
+  CLUSTER: "llmops"
+  IMAGE: "llmops-app"
+
+checkout_code:
+  stage: checkout
+  script:
+    - echo "Code Checked out.."
+
+build_docker_image:
+  stage: build
+  services:
+    - name: docker:dind
+      command: ["--tls=false"]
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  before_script:
+    - echo "$GCP_SA_KEY" | base64 -d > gcp-key.json
+    - gcloud auth activate-service-account --key-file=gcp-key.json
+    - gcloud auth configure-docker $REGISTRY --quiet
+  script:
+    - docker build -t $REGISTRY/$PROJECT_ID/$REPO/$IMAGE:$CI_COMMIT_SHORT_SHA -t $REGISTRY/$PROJECT_ID/$REPO/$IMAGE:latest .
+    - docker push $REGISTRY/$PROJECT_ID/$REPO/$IMAGE:$CI_COMMIT_SHORT_SHA
+    - docker push $REGISTRY/$PROJECT_ID/$REPO/$IMAGE:latest
+
+deploy_to_gke:
+  stage: deploy
+  before_script:
+    - echo "$GCP_SA_KEY" | base64 -d > gcp-key.json
+    - gcloud auth activate-service-account --key-file=gcp-key.json
+  script:
+    - gcloud container clusters get-credentials $CLUSTER --region $REGION --project $PROJECT_ID
+    - sed -i "s#/$IMAGE:latest#/$IMAGE:$CI_COMMIT_SHORT_SHA#" kubernetes-deployment.yaml
+    - kubectl apply -f kubernetes-deployment.yaml
+    - kubectl rollout status deployment/$IMAGE --timeout=10m

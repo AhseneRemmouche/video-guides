@@ -1,0 +1,67 @@
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION = 'us-east-1'
+        ECR_REPO = 'my-repo'
+        IMAGE_TAG = 'latest'
+        SERVICE_NAME = 'llmops-medical-service'
+        TRIVY_EXIT_CODE = '0'      // set to '1' to fail the build on CRITICAL findings
+    }
+
+    stages {
+        stage('Clone GitHub Repo') {
+            steps {
+                script {
+                    echo 'Cloning GitHub repo to Jenkins...'
+                    checkout scmGit(branches: [[name: '*/main']], extensions: [], userRemoteConfigs: [[credentialsId: 'github-token', url: 'https://github.com/YOUR_GITHUB_USER/RAG-MEDICAL-CHATBOT.git']])
+                }
+            }
+        }
+
+        stage('Build, Scan, and Push Docker Image to ECR') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-token']]) {
+                    script {
+                        def accountId = sh(script: "aws sts get-caller-identity --query Account --output text", returnStdout: true).trim()
+                        def ecrUrl = "${accountId}.dkr.ecr.${env.AWS_REGION}.amazonaws.com/${env.ECR_REPO}"
+
+                        sh """
+                        aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${ecrUrl}
+                        docker build -t ${env.ECR_REPO}:${IMAGE_TAG} .
+                        trivy image --severity HIGH,CRITICAL --format json -o trivy-report.json ${env.ECR_REPO}:${IMAGE_TAG} || true
+                        trivy image --severity CRITICAL --exit-code ${TRIVY_EXIT_CODE} ${env.ECR_REPO}:${IMAGE_TAG}
+                        docker tag ${env.ECR_REPO}:${IMAGE_TAG} ${ecrUrl}:${IMAGE_TAG}
+                        docker tag ${env.ECR_REPO}:${IMAGE_TAG} ${ecrUrl}:build-${BUILD_NUMBER}
+                        docker push ${ecrUrl}:${IMAGE_TAG}
+                        docker push ${ecrUrl}:build-${BUILD_NUMBER}
+                        """
+                    }
+                }
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'trivy-report.json', allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Deploy to AWS App Runner') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'aws-token']]) {
+                    script {
+                        echo "Triggering deployment to AWS App Runner..."
+
+                        sh """
+                        SERVICE_ARN=\$(aws apprunner list-services --query "ServiceSummaryList[?ServiceName=='${SERVICE_NAME}'].ServiceArn" --output text --region ${AWS_REGION})
+                        echo "Found App Runner Service ARN: \$SERVICE_ARN"
+                        test -n "\$SERVICE_ARN"
+
+                        aws apprunner start-deployment --service-arn \$SERVICE_ARN --region ${AWS_REGION}
+                        """
+                    }
+                }
+            }
+        }
+    }
+}

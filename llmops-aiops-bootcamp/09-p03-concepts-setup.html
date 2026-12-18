@@ -1,0 +1,747 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>09 · Project 3 · Concepts and setup: medallion layers, OpenSky and Airflow in Docker</title>
+<meta name="description" content="The flight data pipeline, Airflow 2.9.3 and Postgres started with Docker Compose, the bronze-silver-gold idea and the OpenSky state vector.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261218">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261218" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">LLMOps &amp; AIOps Bootcamp · Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 09/68</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 09 of 68 · Section 4 · lectures 23-26</div>
+  <h1>Project 3 · Concepts and setup: medallion layers, OpenSky and Airflow in Docker</h1>
+  <p class="lead">The flight data pipeline, Airflow 2.9.3 and Postgres started with Docker Compose, the bronze-silver-gold idea and the OpenSky state vector.</p>
+  <span class="video-link extra">Udemy · 4 lectures · 52 min</span>
+</section>
+<p>Project 3 is the course's data engineering project. Every 30 minutes a pipeline downloads the live position of
+every aircraft the <a class="term" href="glossary.html#opensky">OpenSky Network</a> can see (several thousand at a
+time), keeps the useful columns, turns them into one row per country (how many aircraft, their average speed, how many
+are on the ground) and loads those rows into a <a class="term" href="glossary.html#snowflake">Snowflake</a> table. A
+Snowflake dashboard then shows the top countries, the fastest flights and the totals, and refreshes itself as new data
+arrives. The scheduling and the steps are run by <a class="term" href="glossary.html#apache-airflow">Apache Airflow</a>,
+which runs on your own computer inside <a class="term" href="glossary.html#docker">Docker</a>.</p>
+
+<p>Why is a data project in an LLMOps course? The presenter's answer in the overview lecture: an AI engineer must know
+<a class="term" href="glossary.html#data-engineering">data engineering</a>, because every model, chatbot and dashboard
+is only as good as the data pipeline behind it. This page covers the four introduction and setup lectures (23 to 26):
+the plan, Airflow in Docker, the bronze-silver-gold idea and the data source. The next page writes the four pipeline
+steps, connects Snowflake and builds the dashboard.</p>
+
+<div class="callout"><strong>What was verified for this page.</strong> We read all four lectures (subtitles), the
+section's resource zip (architecture picture, <code>DOCUMENTATION.md</code> and the code) and the GitHub repo
+<code>data-guru0/AIRFLOW-SNOWFLAKE-PROJECT</code> (commit <code>2b457b5</code>, identical to the zip's
+<code>CODE/</code> folder). The course's <code>docker-compose.yml</code> was started with Docker Desktop on Windows on
+2026-12-15: Airflow 2.9.3 came up, created the admin user and parsed the finished DAG with no errors. One real call to
+the OpenSky API was made to check the data format. Where the video and the documentation disagree you will find a
+<strong>Video vs docs</strong> callout. The <code>.env</code> values in <code>DOCUMENTATION.md</code> contain the
+presenter's demo passwords; this guide shows placeholders instead.</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Architecture: OpenSky API feeds Airflow in Docker, which writes bronze, silver and gold files and loads the gold rows into a Snowflake table read by a Snowflake dashboard">
+  <rect class="box" x="10" y="115" width="120" height="70" rx="8"/>
+  <text class="title" x="70" y="145" text-anchor="middle">OpenSky API</text>
+  <text class="small" x="70" y="165" text-anchor="middle">live flights, JSON</text>
+  <rect class="zone" x="150" y="10" width="330" height="280" rx="8"/>
+  <text class="small" x="315" y="30" text-anchor="middle">Your computer: Docker Compose</text>
+  <rect class="box-solid" x="165" y="115" width="110" height="70" rx="8"/>
+  <text class="title on-solid" x="220" y="145" text-anchor="middle">Airflow</text>
+  <text class="small on-solid" x="220" y="165" text-anchor="middle">DAG every 30 min</text>
+  <rect class="box-warn" x="305" y="45" width="160" height="56" rx="8"/>
+  <text class="title" x="385" y="68" text-anchor="middle">Bronze</text>
+  <text class="small" x="385" y="87" text-anchor="middle">raw JSON  data/bronze</text>
+  <rect class="box2" x="305" y="122" width="160" height="56" rx="8"/>
+  <text class="title" x="385" y="145" text-anchor="middle">Silver</text>
+  <text class="small" x="385" y="164" text-anchor="middle">clean CSV  data/silver</text>
+  <rect class="box-ok" x="305" y="199" width="160" height="56" rx="8"/>
+  <text class="title" x="385" y="222" text-anchor="middle">Gold</text>
+  <text class="small" x="385" y="241" text-anchor="middle">per country  data/gold</text>
+  <rect class="zone" x="500" y="10" width="250" height="280" rx="8"/>
+  <text class="small" x="625" y="30" text-anchor="middle">Snowflake (cloud)</text>
+  <rect class="box-info" x="520" y="122" width="210" height="56" rx="8"/>
+  <text class="title" x="625" y="145" text-anchor="middle">FLIGHT_TABLE</text>
+  <text class="small" x="625" y="164" text-anchor="middle">FLIGHTS.FLIGHTS_SCHEMA</text>
+  <rect class="box" x="520" y="210" width="210" height="56" rx="8"/>
+  <text class="title" x="625" y="233" text-anchor="middle">Dashboard</text>
+  <text class="small" x="625" y="252" text-anchor="middle">top 5, fastest, totals</text>
+  <path class="arrow" d="M130,150 H163"/>
+  <path class="arrow-accent" d="M275,140 C290,110 290,80 303,75"/>
+  <path class="arrow-accent" d="M275,150 H303"/>
+  <path class="arrow-accent" d="M275,160 C290,190 290,222 303,226"/>
+  <path class="arrow-accent" d="M465,226 C495,220 495,170 518,160"/>
+  <path class="arrow" d="M625,178 V208"/>
+</svg>
+<figcaption>The whole project on one picture, redrawn from the course's architecture image. Airflow runs four tasks
+in order; the first three write files on your disk, the fourth merges the gold rows into a Snowflake table.
+<strong>Only the last box lives in the cloud; everything else runs on your computer.</strong></figcaption>
+</figure>
+
+<h2>The concepts the instructor introduces</h2>
+
+<p>Four ideas carry the project. A <a class="term" href="glossary.html#data-pipeline">data pipeline</a> is a chain
+of steps that moves data from a source to a destination without anyone clicking. The steps follow the
+<a class="term" href="glossary.html#medallion-architecture">medallion architecture</a>: raw data first, then cleaned
+data, then business-ready data. An <em>orchestrator</em>, Airflow, runs the steps in the right order on a schedule and
+records every run. And a <a class="term" href="glossary.html#data-warehouse">data warehouse</a>, Snowflake, stores
+the results so that <a class="term" href="glossary.html#sql">SQL</a> queries and dashboards can read them.</p>
+
+<details class="primer"><summary>New to ETL? Extract, transform, load in one picture</summary>
+<p><a class="term" href="glossary.html#etl">ETL</a> is the oldest pattern in data work. <em>Extract</em>: fetch the
+data from where it lives (an API, a file, another database). <em>Transform</em>: change it into the shape you need
+(drop columns, fix formats, group and count). <em>Load</em>: write the result where people will use it. The presenter
+says it plainly in Lecture 23: Airflow does the ETL, Snowflake holds the result and draws the dashboard.</p>
+<figure class="diagram">
+<svg viewBox="0 0 760 150" role="img" aria-label="ETL: extract from the OpenSky API, transform in the bronze silver and gold scripts, load into Snowflake">
+  <rect class="box" x="20" y="40" width="200" height="70" rx="8"/>
+  <text class="title" x="120" y="68" text-anchor="middle">Extract</text>
+  <text class="small" x="120" y="88" text-anchor="middle">bronze_layer.py: GET API</text>
+  <rect class="box2" x="280" y="40" width="200" height="70" rx="8"/>
+  <text class="title" x="380" y="68" text-anchor="middle">Transform</text>
+  <text class="small" x="380" y="88" text-anchor="middle">silver + gold: pandas</text>
+  <rect class="box-ok" x="540" y="40" width="200" height="70" rx="8"/>
+  <text class="title" x="640" y="68" text-anchor="middle">Load</text>
+  <text class="small" x="640" y="88" text-anchor="middle">snowflake_implement.py</text>
+  <path class="arrow" d="M220,75 H278"/>
+  <path class="arrow" d="M480,75 H538"/>
+  <text class="small" x="380" y="135" text-anchor="middle">Each box is one Airflow task, written as one Python file in scripts/</text>
+</svg>
+<figcaption>The three ETL steps mapped to the project's files. <strong>Transform is split in two (silver and gold)
+because that is what the medallion layers ask for.</strong></figcaption>
+</figure>
+</details>
+
+<details class="primer"><summary>New to Apache Airflow? What it is and its moving parts</summary>
+<p><a class="term" href="glossary.html#apache-airflow">Airflow</a> is a Python tool that runs pipelines on a
+schedule. You describe a pipeline as a <a class="term" href="glossary.html#dag">DAG</a> (a Python file in
+<code>dags/</code>): a list of <a class="term" href="glossary.html#airflow-task">tasks</a> and the arrows between them.
+Airflow then takes care of the rest: starting a run every 30 minutes, running the tasks in order, keeping each task's
+log, retrying failures if you ask it to, and showing all of it in a web page.</p>
+<p>Airflow is several programs working together. The <a class="term" href="glossary.html#airflow-scheduler">scheduler</a>
+reads your DAG files and starts tasks when they are due. The <a class="term" href="glossary.html#airflow-webserver">webserver</a>
+is the web page (the presenter: "just a UI"). Both keep their records in a
+<a class="term" href="glossary.html#metadata-database">metadata database</a>: which DAGs exist, which runs happened,
+which tasks failed, the users and the stored passwords. The course uses <a class="term" href="glossary.html#postgres">PostgreSQL</a>
+for that database.</p>
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Airflow parts: the scheduler reads the dags folder and runs tasks, the webserver shows the UI on port 8080, both read and write the Postgres metadata database">
+  <rect class="box" x="20" y="80" width="150" height="70" rx="8"/>
+  <text class="title" x="95" y="108" text-anchor="middle">dags/ folder</text>
+  <text class="small" x="95" y="128" text-anchor="middle">flight-pipeline.py</text>
+  <rect class="box-solid" x="240" y="30" width="180" height="70" rx="8"/>
+  <text class="title on-solid" x="330" y="58" text-anchor="middle">Scheduler</text>
+  <text class="small on-solid" x="330" y="78" text-anchor="middle">decides and runs tasks</text>
+  <rect class="box-info" x="240" y="140" width="180" height="70" rx="8"/>
+  <text class="title" x="330" y="168" text-anchor="middle">Webserver</text>
+  <text class="small" x="330" y="188" text-anchor="middle">UI on port 8080</text>
+  <rect class="box2" x="510" y="80" width="230" height="70" rx="8"/>
+  <text class="title" x="625" y="108" text-anchor="middle">Postgres (metadata)</text>
+  <text class="small" x="625" y="128" text-anchor="middle">runs, task states, XComs, users</text>
+  <path class="arrow" d="M170,105 C200,90 210,70 238,66"/>
+  <text class="small" x="196" y="78" text-anchor="middle">reads</text>
+  <path class="arrow" d="M420,72 C460,80 480,95 508,105"/>
+  <path class="arrow" d="M420,178 C460,170 480,140 508,128"/>
+  <text class="small" x="470" y="200" text-anchor="middle">you click here</text>
+</svg>
+<figcaption>Airflow's three parts in this project. <strong>If the scheduler is down, nothing runs, even though the
+web page still opens.</strong></figcaption>
+</figure>
+</details>
+
+<details class="primer"><summary>New to Docker Compose? Several containers from one file</summary>
+<p>A <a class="term" href="glossary.html#container">container</a> is a small isolated Linux system that runs one
+program, started from an <a class="term" href="glossary.html#docker-image">image</a> (a ready-made package such as
+<code>apache/airflow:2.9.3</code>, downloaded from <a class="term" href="glossary.html#docker-hub">Docker Hub</a>).
+Airflow needs four of them, and typing four long <code>docker run</code> commands would be painful.
+<a class="term" href="glossary.html#docker-compose">Docker Compose</a> reads one <a class="term" href="glossary.html#yaml">YAML</a>
+file that lists every container, its image, settings, ports and shared folders, and starts them all with one command.
+On Windows and macOS you need <a class="term" href="glossary.html#docker-desktop">Docker Desktop</a> running
+in the background for any of this to work.</p>
+</details>
+
+<details class="primer"><summary>Why run Airflow in Docker at all?</summary>
+<p>Airflow is made for Linux and macOS. Its own startup message says so, and on Windows it does not run directly: when
+we installed Airflow 2.9.3 with uv on Windows for this guide, <code>import airflow</code> printed that warning and then
+crashed. Docker gives every student the same Linux machine with Airflow and all its libraries already installed, which
+is why the course uses it. A second benefit the presenter mentions: it runs locally, so there is no virtual machine or
+server to pay for.</p>
+</details>
+
+<h2>What you will do</h2>
+
+<ol class="steps">
+<li><span class="eyebrow">Install</span> Docker Desktop (and start it), and have VS Code ready.</li>
+<li><span class="eyebrow">Folder</span> Create an empty project folder and open it in VS Code.</li>
+<li><span class="eyebrow">Compose</span> Create <code>docker-compose.yml</code> and <code>.env</code>, then run
+<code>docker-compose up -d</code>.</li>
+<li><span class="eyebrow">Check</span> See four containers in Docker Desktop (three running, the init one finished)
+and log in to Airflow at <code>http://localhost:8080</code>.</li>
+<li><span class="eyebrow">Understand</span> Learn the bronze, silver and gold layers and read the OpenSky data
+format, so the scripts on the next page make sense.</li>
+</ol>
+
+<h2>Lesson by lesson</h2>
+
+<h3>Lecture 23 · What We're Building and How the Data Flows</h3>
+
+<p>A five-minute tour. The presenter lists what you learn (Airflow and Snowflake working together), what you need
+(Docker Desktop installed, plus basic Python and SQL: the DAG and scripts are Python, the dashboard queries are SQL,
+and neither language is taught from scratch), and walks through the architecture picture shown above.</p>
+
+<p>The data source is the OpenSky Network API: real, live flight data rather than a made-up dataset, free and with no
+account needed. Airflow pulls it and stores it in three layers (bronze, silver, gold) that the next lectures explain.
+Snowflake receives the final numbers and shows them on a dashboard that answers questions such as: which five
+countries have the most aircraft in the air right now, which have the fastest, how many aircraft are flying worldwide,
+how many are on the ground, and how many countries are active. Once switched on, the pipeline repeats every 30
+minutes, so the dashboard keeps updating without you doing anything.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 210" role="img" aria-label="The dashboard questions from lecture 23 and the gold column each one needs">
+  <text class="label" x="190" y="24" text-anchor="middle">Dashboard question</text>
+  <text class="label" x="570" y="24" text-anchor="middle">Gold column that answers it</text>
+  <rect class="box" x="20" y="36" width="340" height="32" rx="8"/>
+  <text x="190" y="57" text-anchor="middle">Top 5 countries by number of flights</text>
+  <rect class="box" x="20" y="78" width="340" height="32" rx="8"/>
+  <text x="190" y="99" text-anchor="middle">Countries with the fastest flights</text>
+  <rect class="box" x="20" y="120" width="340" height="32" rx="8"/>
+  <text x="190" y="141" text-anchor="middle">How many aircraft are on the ground</text>
+  <rect class="box" x="20" y="162" width="340" height="32" rx="8"/>
+  <text x="190" y="183" text-anchor="middle">How many countries are active</text>
+  <rect class="box-ok" x="430" y="36" width="280" height="32" rx="8"/>
+  <text class="mono" x="570" y="57" text-anchor="middle">total_flights</text>
+  <rect class="box-ok" x="430" y="78" width="280" height="32" rx="8"/>
+  <text class="mono" x="570" y="99" text-anchor="middle">avg_velocity</text>
+  <rect class="box-ok" x="430" y="120" width="280" height="32" rx="8"/>
+  <text class="mono" x="570" y="141" text-anchor="middle">on_ground</text>
+  <rect class="box-ok" x="430" y="162" width="280" height="32" rx="8"/>
+  <text class="mono" x="570" y="183" text-anchor="middle">origin_country (count distinct)</text>
+  <path class="arrow" d="M360,52 H428"/>
+  <path class="arrow" d="M360,94 H428"/>
+  <path class="arrow" d="M360,136 H428"/>
+  <path class="arrow" d="M360,178 H428"/>
+</svg>
+<figcaption>Work backwards from the dashboard: each question needs one column of the gold table.
+<strong>That is why the pipeline keeps only four columns of the 17 the API sends.</strong></figcaption>
+</figure>
+
+<div class="callout warn"><strong>Video vs docs: "updated every 30 minutes".</strong> The presenter says the OpenSky
+API refreshes its data every 30 minutes, and that is why the DAG runs every 30 minutes. OpenSky's REST documentation
+says something different: anonymous users always get the <em>most recent</em> positions, at a time resolution of 10
+seconds (5 seconds with an account). The data changes all the time; 30 minutes is simply the schedule the course
+chose. It is a sensible one, because anonymous users get 400 API credits a day and one worldwide request costs 4:
+48 runs a day use 192 credits.</div>
+
+<h3>Lecture 24 · Getting Started: Environment and Orchestrator Setup</h3>
+
+<p>The setup lecture. The presenter creates a folder (his is called "Airflow Snowflake Project"; any name works),
+opens it in VS Code, and makes one file, <code>docker-compose.yml</code> (he says ".yaml"; both extensions work, the
+repo uses <code>.yml</code>). Before going further he points at the bottom-left corner of Docker Desktop: it must say
+the engine is running, or every Docker command fails. He chose a local setup on purpose so nobody pays for a virtual
+machine.</p>
+
+<p>He pastes the file from the resources and explains it line by line. Here it is, exactly as in the repo:</p>
+
+<pre data-file="docker-compose.yml" data-lang="yaml" data-tag="complete file, as in the video"><code>services:
+  postgres:
+    image: postgres:15
+    container_name: airflow-postgres
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  airflow-init:
+    image: apache/airflow:2.9.3
+    container_name: airflow-init
+    depends_on:
+      - postgres
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    entrypoint: /bin/bash
+    command: &gt;
+      -c "
+      echo 'Waiting for PostgreSQL...' &amp;&amp;
+      sleep 10 &amp;&amp;
+      airflow db init &amp;&amp;
+      airflow db migrate &amp;&amp;
+      airflow users create --username ${AIRFLOW_ADMIN_USER} --firstname ${AIRFLOW_ADMIN_FIRSTNAME} --lastname ${AIRFLOW_ADMIN_LASTNAME} --role Admin --email ${AIRFLOW_ADMIN_EMAIL} --password ${AIRFLOW_ADMIN_PASSWORD} &amp;&amp;
+      echo '✅ Airflow DB initialized successfully.'"
+
+  airflow-webserver:
+    image: apache/airflow:2.9.3
+    container_name: airflow-webserver
+    restart: always
+    depends_on:
+      - airflow-init
+      - airflow-scheduler
+      - postgres
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./scripts:/opt/airflow/scripts
+      - ./logs:/opt/airflow/logs
+      - ./plugins:/opt/airflow/plugins
+      - ./data:/opt/airflow/data
+    ports:
+      - "8080:8080"
+    command: webserver
+
+  airflow-scheduler:
+    image: apache/airflow:2.9.3
+    container_name: airflow-scheduler
+    restart: always
+    depends_on:
+      - airflow-init
+      - postgres
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./scripts:/opt/airflow/scripts
+      - ./logs:/opt/airflow/logs
+      - ./plugins:/opt/airflow/plugins
+      - ./data:/opt/airflow/data
+    command: scheduler
+
+volumes:
+  postgres_data:</code></pre>
+
+<h4>Line by line</h4>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>services:</code></td><td>Everything indented below is one container. There are four: <code>postgres</code>, <code>airflow-init</code>, <code>airflow-webserver</code>, <code>airflow-scheduler</code>.</td></tr>
+<tr><td>2-3</td><td><code>postgres:</code> / <code>image: postgres:15</code></td><td>The service name (also the host name other containers use to reach it) and the image: PostgreSQL version 15 from Docker Hub. Airflow needs a database for its own records; this is it.</td></tr>
+<tr><td>4</td><td><code>container_name: airflow-postgres</code></td><td>A fixed, readable name shown in Docker Desktop. Without it Compose would invent one such as <code>myproject-postgres-1</code>. A fixed name also means you cannot run two copies of this project at once.</td></tr>
+<tr><td>5</td><td><code>restart: always</code></td><td>If the container stops or crashes, Docker starts it again by itself.</td></tr>
+<tr><td>6-9</td><td><code>POSTGRES_USER: ${POSTGRES_USER}</code> …</td><td>The Postgres image creates a user, a password and a database from these three variables on first start. <code>${...}</code> means "take the value from the <code>.env</code> file", so no password is written in this file.</td></tr>
+<tr><td>10-11</td><td><code>volumes: - postgres_data:/var/lib/postgresql/data</code></td><td>Stores the database files in a Docker <a class="term" href="glossary.html#docker-volume">volume</a> named <code>postgres_data</code> instead of inside the container. Delete the container and your Airflow history survives; only <code>docker-compose down -v</code> deletes the volume.</td></tr>
+<tr><td>12-13</td><td><code>ports: - "5432:5432"</code></td><td>A <a class="term" href="glossary.html#port-mapping">port mapping</a>: port 5432 on your computer leads to Postgres inside the container. Airflow does not need it (containers talk to each other directly); it lets you connect with a database tool if you want.</td></tr>
+<tr><td>15-17</td><td><code>airflow-init:</code> / <code>image: apache/airflow:2.9.3</code></td><td>A one-time helper container from the official Airflow image, pinned to version 2.9.3. It prepares the database and creates the admin user, then exits.</td></tr>
+<tr><td>18-19</td><td><code>depends_on: - postgres</code></td><td>Start Postgres before this container. Note: it only orders the <em>start</em>; it does not wait until Postgres is ready to accept connections. That is what the <code>sleep 10</code> below is for.</td></tr>
+<tr><td>21</td><td><code>AIRFLOW__CORE__LOAD_EXAMPLES: "False"</code></td><td>Airflow settings can be given as environment variables named <code>AIRFLOW__SECTION__KEY</code>. This one stops Airflow loading its few dozen example DAGs, so the UI shows only yours.</td></tr>
+<tr><td>22</td><td><code>AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://...@postgres:5432/${POSTGRES_DB}</code></td><td>The connection string to the metadata database: driver (<code>psycopg2</code>, the Python Postgres driver), user, password, host <code>postgres</code> (the service name from line 2), port and database name.</td></tr>
+<tr><td>23</td><td><code>entrypoint: /bin/bash</code></td><td>Replaces the image's normal start program with the bash shell, so the next lines can run a series of shell commands.</td></tr>
+<tr><td>24-25</td><td><code>command: &gt;</code> / <code>-c "</code></td><td><code>&gt;</code> is YAML's "folded" block: the following lines are joined into one line. <code>-c "..."</code> tells bash to run that line as a command.</td></tr>
+<tr><td>26-27</td><td><code>echo 'Waiting for PostgreSQL...' &amp;&amp;</code> / <code>sleep 10 &amp;&amp;</code></td><td>Print a message, then wait 10 seconds for Postgres to be ready. <code>&amp;&amp;</code> means "run the next command only if this one succeeded".</td></tr>
+<tr><td>28-29</td><td><code>airflow db init &amp;&amp;</code> / <code>airflow db migrate &amp;&amp;</code></td><td>Create Airflow's tables in Postgres, then bring them to the latest schema. In Airflow 2.9 <code>db init</code> is deprecated and <code>db migrate</code> alone would do both jobs (our run printed a <em>DeprecationWarning</em>); running both is harmless.</td></tr>
+<tr><td>30</td><td><code>airflow users create --username ${AIRFLOW_ADMIN_USER} ... --role Admin ...</code></td><td>Creates the account you log in with, with full rights, from the five <code>AIRFLOW_ADMIN_*</code> values in <code>.env</code>.</td></tr>
+<tr><td>31</td><td><code>echo '... Airflow DB initialized successfully.'"</code></td><td>A success message (the presenter: optional, like a print). The closing <code>"</code> ends the <code>-c</code> string.</td></tr>
+<tr><td>33-40</td><td><code>airflow-webserver:</code> … <code>depends_on: airflow-init, airflow-scheduler, postgres</code></td><td>The web UI container, same image, restarted automatically. It starts after the other three.</td></tr>
+<tr><td>41-43</td><td><code>environment:</code> (same two variables)</td><td>Every Airflow container must point at the same metadata database and share the same settings.</td></tr>
+<tr><td>44-49</td><td><code>- ./dags:/opt/airflow/dags</code> … <code>- ./data:/opt/airflow/data</code></td><td>Bind mounts: each folder of your project appears inside the container at <code>/opt/airflow/...</code>. Edit <code>dags/flight-pipeline.py</code> in VS Code and Airflow sees the change. Docker creates missing folders, which is why <code>dags</code>, <code>scripts</code>, <code>logs</code>, <code>plugins</code> and <code>data</code> appear on their own. Only <code>dags</code>, <code>scripts</code> and <code>data</code> matter in this project.</td></tr>
+<tr><td>50-51</td><td><code>ports: - "8080:8080"</code></td><td>Open the Airflow UI at <code>http://localhost:8080</code>.</td></tr>
+<tr><td>52</td><td><code>command: webserver</code></td><td>Tells the image which Airflow program to run in this container.</td></tr>
+<tr><td>54-70</td><td><code>airflow-scheduler:</code> … <code>command: scheduler</code></td><td>The scheduler: same image, settings and folders, no port. It parses the DAG files, decides which runs are due and runs the tasks. It must see the same <code>dags</code>, <code>scripts</code> and <code>data</code> folders as the webserver, because the tasks run here.</td></tr>
+<tr><td>72-73</td><td><code>volumes:</code> / <code>postgres_data:</code></td><td>Declares the named volume used on line 11.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 210" role="img" aria-label="Start order of the four services: postgres, then airflow-init which runs once and exits, the scheduler, then the webserver">
+  <path class="line" d="M30,188 H740"/>
+  <text class="small" x="740" y="204" text-anchor="end">time</text>
+  <rect class="box2" x="30" y="30" width="700" height="34" rx="8"/>
+  <text class="label" x="380" y="52" text-anchor="middle">postgres (keeps running)</text>
+  <rect class="box-warn" x="110" y="74" width="230" height="34" rx="8"/>
+  <text class="label" x="225" y="96" text-anchor="middle">airflow-init: sleep, db, user</text>
+  <text class="small" x="350" y="96">exits with code 0</text>
+  <rect class="box-solid" x="110" y="118" width="620" height="34" rx="8"/>
+  <text class="label on-solid" x="420" y="140" text-anchor="middle">airflow-scheduler (keeps running)</text>
+  <rect class="box-info" x="190" y="160" width="540" height="16" rx="6"/>
+  <text class="small" x="460" y="173" text-anchor="middle">airflow-webserver (keeps running, port 8080)</text>
+</svg>
+<figcaption>What <code>depends_on</code> produces. <strong>The init container is the only one that stops, and that
+is correct</strong>: in Docker Desktop it shows as exited while the other three stay green.</figcaption>
+</figure>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Bind mounts: project folders dags, scripts, logs, plugins and data on your computer map to the same names under /opt/airflow in the webserver and scheduler containers">
+  <rect class="zone" x="10" y="10" width="280" height="230" rx="8"/>
+  <text class="small" x="150" y="30" text-anchor="middle">Your project folder (VS Code)</text>
+  <rect class="zone" x="470" y="10" width="280" height="230" rx="8"/>
+  <text class="small" x="610" y="30" text-anchor="middle">Inside the Airflow containers</text>
+  <rect class="box-ok" x="40" y="45" width="220" height="30" rx="6"/>
+  <text class="mono" x="150" y="65" text-anchor="middle">./dags</text>
+  <rect class="box-ok" x="40" y="85" width="220" height="30" rx="6"/>
+  <text class="mono" x="150" y="105" text-anchor="middle">./scripts</text>
+  <rect class="box-ok" x="40" y="125" width="220" height="30" rx="6"/>
+  <text class="mono" x="150" y="145" text-anchor="middle">./data</text>
+  <rect class="box" x="40" y="165" width="220" height="30" rx="6"/>
+  <text class="mono" x="150" y="185" text-anchor="middle">./logs</text>
+  <rect class="box" x="40" y="205" width="220" height="26" rx="6"/>
+  <text class="mono" x="150" y="223" text-anchor="middle">./plugins</text>
+  <rect class="box-ok" x="500" y="45" width="220" height="30" rx="6"/>
+  <text class="mono" x="610" y="65" text-anchor="middle">/opt/airflow/dags</text>
+  <rect class="box-ok" x="500" y="85" width="220" height="30" rx="6"/>
+  <text class="mono" x="610" y="105" text-anchor="middle">/opt/airflow/scripts</text>
+  <rect class="box-ok" x="500" y="125" width="220" height="30" rx="6"/>
+  <text class="mono" x="610" y="145" text-anchor="middle">/opt/airflow/data</text>
+  <rect class="box" x="500" y="165" width="220" height="30" rx="6"/>
+  <text class="mono" x="610" y="185" text-anchor="middle">/opt/airflow/logs</text>
+  <rect class="box" x="500" y="205" width="220" height="26" rx="6"/>
+  <text class="mono" x="610" y="223" text-anchor="middle">/opt/airflow/plugins</text>
+  <path class="arrow-ok" d="M262,60 H498"/>
+  <path class="arrow-ok" d="M262,100 H498"/>
+  <path class="arrow-ok" d="M262,140 H498"/>
+  <path class="arrow" d="M262,180 H498"/>
+  <path class="arrow" d="M262,218 H498"/>
+  <text class="small" x="380" y="52" text-anchor="middle">same files, two names</text>
+</svg>
+<figcaption>Each mount is one folder seen from two sides. <strong>The highlighted three are the ones this project
+uses</strong>: you write code in <code>dags</code> and <code>scripts</code>, and the pipeline's output appears in
+<code>data</code> on your disk.</figcaption>
+</figure>
+
+<p>Next the presenter creates a file named <code>.env</code> next to the compose file and pastes the block from
+<code>DOCUMENTATION.md</code>: three Postgres values and five Airflow admin values. Compose reads this file
+automatically and puts each value wherever <code>${NAME}</code> appears. The file below has the same names with
+placeholder values; choose your own.</p>
+
+<pre data-file=".env" data-lang="env" data-tag="same names as DOCUMENTATION.md; your own values"><code># ---------- POSTGRES ----------
+POSTGRES_USER="airflow"
+POSTGRES_PASSWORD="choose-a-password"
+POSTGRES_DB="flightsdb"
+
+
+# ---------- AIRFLOW ADMIN ----------
+AIRFLOW_ADMIN_USER="admin"
+AIRFLOW_ADMIN_FIRSTNAME="your-first-name"
+AIRFLOW_ADMIN_LASTNAME="your-last-name"
+AIRFLOW_ADMIN_EMAIL="admin@example.com"
+AIRFLOW_ADMIN_PASSWORD="choose-another-password"</code></pre>
+
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2-4</td><td><code>POSTGRES_USER</code>, <code>POSTGRES_PASSWORD</code>, <code>POSTGRES_DB</code></td><td>Used by the <code>postgres</code> service to create its user and database, and by the three Airflow services in the connection string. Pick any values; they only exist on your computer.</td></tr>
+<tr><td>8-12</td><td><code>AIRFLOW_ADMIN_USER</code> … <code>AIRFLOW_ADMIN_PASSWORD</code></td><td>Used by <code>airflow users create</code> on line 30 of the compose file. The user name and password are what you type on the Airflow login page.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 170" role="img" aria-label="Variable substitution: the value of AIRFLOW_ADMIN_FIRSTNAME in .env replaces the placeholder in docker-compose.yml before the container starts">
+  <rect class="box" x="20" y="30" width="250" height="60" rx="8"/>
+  <text class="label" x="145" y="55" text-anchor="middle">.env</text>
+  <text class="mono" x="145" y="76" text-anchor="middle">AIRFLOW_ADMIN_FIRSTNAME="Ada"</text>
+  <rect class="box" x="300" y="30" width="440" height="60" rx="8"/>
+  <text class="label" x="520" y="55" text-anchor="middle">docker-compose.yml, line 30</text>
+  <text class="mono" x="520" y="76" text-anchor="middle">--firstname ${AIRFLOW_ADMIN_FIRSTNAME}</text>
+  <rect class="box-ok" x="300" y="115" width="440" height="40" rx="8"/>
+  <text class="mono" x="520" y="140" text-anchor="middle">--firstname Ada   (what the container runs)</text>
+  <path class="arrow-accent" d="M145,90 C145,130 200,135 298,135"/>
+  <path class="arrow" d="M520,90 V113"/>
+</svg>
+<figcaption>Illustration with a made-up name. Compose swaps every <code>${NAME}</code> for the value in
+<code>.env</code>. <strong>Never commit <code>.env</code></strong>: the course's <code>.gitignore</code> already lists it.</figcaption>
+</figure>
+
+<p>Then he opens the VS Code terminal (a Command Prompt) and starts everything:</p>
+
+<pre data-file="terminal" data-lang="sh" data-tag="commands from the video, with two extra checks"><code># in the VS Code terminal, inside the project folder (Docker Desktop must be running)
+docker-compose up -d        # pull the images (first time), create and start the 4 containers
+docker-compose ps           # list them: postgres, scheduler, webserver Up; airflow-init exited (0)
+docker-compose logs airflow-init    # read the init container's output
+docker-compose down         # stop and remove the containers (the postgres_data volume stays)</code></pre>
+
+<p><code>-d</code> means <a class="term" href="glossary.html#detached-mode">detached</a>: the containers run in the
+background and your terminal is free again (the presenter describes it as "each container runs separately").
+<code>docker-compose down</code> removes them again. The first <code>up</code> downloads the images, which took him
+5-10 minutes on a 100 Mbps line. When it finishes, the folders <code>dags</code>, <code>data</code>, <code>logs</code>,
+<code>plugins</code> and <code>scripts</code> have appeared in VS Code without anyone creating them.</p>
+
+<ol class="steps">
+<li>Open Docker Desktop and expand the project's group: you see four containers.</li>
+<li>Postgres, the scheduler and the webserver are green (running). <code>airflow-init</code> is not, and that is
+expected: it ran once, prepared the database and created the admin user.</li>
+<li>Click the <code>8080:8080</code> link of the webserver, or open <code>http://localhost:8080</code>.</li>
+<li>Log in with <code>AIRFLOW_ADMIN_USER</code> and <code>AIRFLOW_ADMIN_PASSWORD</code> from your <code>.env</code>.
+The DAG list is empty for now; the next lectures add the DAG.</li>
+</ol>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Simplified Docker Desktop containers list: airflow-postgres running, airflow-init exited, airflow-scheduler running, airflow-webserver running with port 8080">
+  <rect class="ui-window" x="20" y="10" width="720" height="210" rx="8"/>
+  <rect class="ui-chrome" x="20" y="10" width="720" height="32" rx="8"/>
+  <text class="label" x="40" y="31">Containers</text>
+  <text class="small" x="60" y="62">Name</text>
+  <text class="small" x="330" y="62">Image</text>
+  <text class="small" x="520" y="62">Status</text>
+  <text class="small" x="640" y="62">Port(s)</text>
+  <circle class="dot-ok" cx="45" cy="88" r="6"/>
+  <text class="mono" x="60" y="92">airflow-postgres</text>
+  <text class="small" x="330" y="92">postgres:15</text>
+  <text class="small ok" x="520" y="92">Running</text>
+  <text class="small" x="640" y="92">5432:5432</text>
+  <circle class="dot" cx="45" cy="122" r="6"/>
+  <text class="mono" x="60" y="126">airflow-init</text>
+  <text class="small" x="330" y="126">apache/airflow:2.9.3</text>
+  <text class="small" x="520" y="126">Exited (0)</text>
+  <circle class="dot-ok" cx="45" cy="156" r="6"/>
+  <text class="mono" x="60" y="160">airflow-scheduler</text>
+  <text class="small" x="330" y="160">apache/airflow:2.9.3</text>
+  <text class="small ok" x="520" y="160">Running</text>
+  <circle class="dot-ok" cx="45" cy="190" r="6"/>
+  <text class="mono" x="60" y="194">airflow-webserver</text>
+  <text class="small" x="330" y="194">apache/airflow:2.9.3</text>
+  <text class="small ok" x="520" y="194">Running</text>
+  <text class="small accent" x="640" y="194">8080:8080</text>
+</svg>
+<figcaption>Illustration (simplified). <strong>Three green and one exited is the healthy state</strong>; Exited (0)
+means "finished without error".</figcaption>
+</figure>
+
+<div class="callout ok"><strong>What you should see.</strong> <code>docker-compose logs airflow-init</code> ends with
+<code>User "admin" created with role "Admin"</code> (your user name) and the success message. The Airflow login page
+opens at port 8080. In our run on Windows the webserver needed a little over two minutes the first time: it logged
+"No response from gunicorn master within 120 seconds", was restarted by <code>restart: always</code>, and then
+answered. If the page does not open at once, wait a minute and refresh.</div>
+
+<div class="callout warn"><strong>Common mistakes.</strong>
+<ul>
+<li><strong>Docker Desktop not running</strong>: commands fail with an error about the Docker daemon or a pipe such as
+<code>dockerDesktopLinuxEngine</code>. Start Docker Desktop and wait for "Engine running".</li>
+<li><strong>"port is already allocated"</strong>: another program already uses 8080 or 5432 (a local Postgres, another
+web app). Change the left number, for example <code>"18080:8080"</code>, and open <code>http://localhost:18080</code>.
+We had to do exactly this on our test machine.</li>
+<li><strong><code>.env</code> saved as <code>.env.txt</code></strong> (Notepad does this): Compose warns that variables
+are not set and Postgres refuses to start without a password. Rename the file.</li>
+<li><strong>Running the command in the wrong folder</strong>: <code>no configuration file provided: not found</code>.
+<code>cd</code> into the folder that holds <code>docker-compose.yml</code>.</li>
+<li><strong>Linux hosts</strong>: the folders Docker creates belong to <code>root</code>, but Airflow runs as user
+<code>airflow</code> (uid 50000) inside the image, so writing to <code>data/</code> can fail with "Permission denied".
+Create the folders yourself first, or give them to uid 50000 (Airflow's own docs use an <code>AIRFLOW_UID</code>
+setting for this). Docker Desktop on Windows and macOS does not have this problem.</li>
+</ul></div>
+
+<div class="callout"><strong>Good to know.</strong>
+<ul>
+<li><code>docker-compose</code> (with a hyphen) is the original Compose program; current Docker Desktop ships
+<code>docker compose</code> (a space) and still accepts the hyphen form. Both read the same file.</li>
+<li>The compose file sets no <em>executor</em>, so Airflow uses the SequentialExecutor: one task at a time. That is
+enough for this pipeline, whose four tasks run one after another anyway.</li>
+<li>The compose file sets no <a class="term" href="glossary.html#fernet-key">Fernet key</a>, so passwords you save in
+Airflow's Connections page (the Snowflake one on the next page) are stored unencrypted in Postgres. Airflow warned
+about it in our run. Fine on your own laptop; set <code>AIRFLOW__CORE__FERNET_KEY</code> anywhere else.</li>
+<li>The image is about 2 GB on disk once unpacked (the presenter quotes 406 MB, which is closer to one download layer).</li>
+</ul></div>
+
+<h3>Lecture 25 · Layered Data Design: Raw, Refined and Business-Ready</h3>
+
+<p>A theory lecture about the <a class="term" href="glossary.html#medallion-architecture">medallion architecture</a>,
+the most common way to organise data in data engineering today, used in warehouses and data lakes alike. Data passes
+through three layers, each cleaner and more useful than the last: raw data, processed data, analytics-ready data. They
+are called bronze, silver and gold; the presenter adds that the names don't matter much, the idea does.</p>
+
+<p>His everyday picture: gold jewellery. Ore dug out of a mine is the bronze layer; the purified metal is silver; the
+finished piece of jewellery, the thing someone actually wants, is gold.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 170" role="img" aria-label="Analogy: ore from the mine is bronze, purified metal is silver, the finished jewellery is gold">
+  <rect class="box-warn" x="20" y="40" width="200" height="80" rx="8"/>
+  <text class="title" x="120" y="70" text-anchor="middle">Ore from the mine</text>
+  <text class="small" x="120" y="92" text-anchor="middle">bronze: as found</text>
+  <rect class="box2" x="280" y="40" width="200" height="80" rx="8"/>
+  <text class="title" x="380" y="70" text-anchor="middle">Purified metal</text>
+  <text class="small" x="380" y="92" text-anchor="middle">silver: impurities removed</text>
+  <rect class="box-ok" x="540" y="40" width="200" height="80" rx="8"/>
+  <text class="title" x="640" y="70" text-anchor="middle">Jewellery</text>
+  <text class="small" x="640" y="92" text-anchor="middle">gold: what people want</text>
+  <path class="arrow" d="M220,80 H278"/>
+  <path class="arrow" d="M480,80 H538"/>
+  <text class="small" x="249" y="70" text-anchor="middle">refine</text>
+  <text class="small" x="509" y="70" text-anchor="middle">craft</text>
+</svg>
+<figcaption>The presenter's analogy. <strong>Each step makes the material more valuable, and you can always go back
+to the earlier stage and start again.</strong></figcaption>
+</figure>
+
+<p>Then the technical version, with a made-up flight booking company that pulls booking records from an API:</p>
+<ul>
+<li><a class="term" href="glossary.html#bronze-layer"><strong>Bronze</strong></a>: the records are copied into your
+system exactly as the source sends them. Raw data is messy: inconsistent formats, duplicates, columns nobody needs (the
+booking number, for this analysis) and missing values. The source could just as well be a CSV file or a streaming
+system such as Kafka.</li>
+<li><a class="term" href="glossary.html#silver-layer"><strong>Silver</strong></a>: the cleaning happens here. Remove
+missing values and duplicates, drop unneeded columns, join datasets, and reshape: his example merges first, middle and
+last name into one "full name" column. The result is consistent and trustworthy.</li>
+<li><a class="term" href="glossary.html#gold-layer"><strong>Gold</strong></a>: clean data is not yet an answer. Gold
+turns it into business figures: the average fare per date, the average age of customers, ready to go straight onto a
+dashboard.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="The booking example: bronze has many messy columns with a duplicate and a missing value, silver has clean columns and a full name, gold has average fare per date">
+  <text class="title" x="125" y="24" text-anchor="middle">Bronze</text>
+  <text class="title" x="380" y="24" text-anchor="middle">Silver</text>
+  <text class="title" x="635" y="24" text-anchor="middle">Gold</text>
+  <rect class="box-warn" x="10" y="36" width="230" height="210" rx="8"/>
+  <text class="mono small" x="22" y="58">booking_no first middle last</text>
+  <text class="mono small" x="22" y="78">age fare date country ...</text>
+  <text class="small" x="22" y="110">B1 Ram Singh Choudhary 34 ...</text>
+  <text class="small" x="22" y="130">B1 Ram Singh Choudhary 34 ...</text>
+  <text class="small bad" x="22" y="150">duplicate row</text>
+  <text class="small" x="22" y="175">B2 Asha - Rao (age missing)</text>
+  <text class="small bad" x="22" y="195">missing value</text>
+  <text class="small" x="22" y="225">booking_no not needed</text>
+  <rect class="box2" x="265" y="36" width="230" height="210" rx="8"/>
+  <text class="mono small" x="277" y="58">full_name age fare date</text>
+  <text class="small" x="277" y="110">Ram Singh Choudhary 34 ...</text>
+  <text class="small" x="277" y="135">Asha Rao ...</text>
+  <text class="small ok" x="277" y="175">no duplicates</text>
+  <text class="small ok" x="277" y="195">3 names merged into 1</text>
+  <text class="small ok" x="277" y="215">unneeded columns gone</text>
+  <rect class="box-ok" x="520" y="36" width="230" height="210" rx="8"/>
+  <text class="mono small" x="532" y="58">date  avg_fare</text>
+  <text class="small" x="532" y="110">one row per date</text>
+  <text class="mono small" x="532" y="135">avg_age (one number)</text>
+  <text class="small ok" x="532" y="175">ready for a chart</text>
+  <path class="arrow" d="M240,140 H263"/>
+  <path class="arrow" d="M495,140 H518"/>
+</svg>
+<figcaption>The lecture's booking example drawn out (names from the video; rows are illustrative).
+<strong>Bronze keeps everything, silver fixes it, gold summarises it.</strong></figcaption>
+</figure>
+
+<p>The presenter ends by announcing that the scripts will be named after the layers, and that first you need to know
+your data source, which is the next lecture. In this project the silver step turns out to be light (the API is tidy),
+and the gold step is a group-by per country.</p>
+
+<h3>Lecture 26 · Exploring the Live Flight Data Source</h3>
+
+<p>The presenter opens two links from <code>DOCUMENTATION.md</code> in the browser: the API itself,
+<code>https://opensky-network.org/api/states/all</code>, and its documentation,
+<code>https://openskynetwork.github.io/opensky-api/rest.html</code>. The API needs no account and costs nothing.
+The raw response is one huge line; the browser's <em>pretty print</em> option makes it readable. It has two keys:
+<code>time</code> (when the data was produced, in Unix seconds) and <code>states</code>, a list with one entry per
+aircraft. Each entry, a <a class="term" href="glossary.html#state-vector">state vector</a>, is a plain list of 17
+values in a fixed order, and the documentation tells you what each position means.</p>
+
+<pre data-file="GET /api/states/all (shortened)" data-lang="json" data-tag="real values from one call on 2026-12-15, pretty-printed and shortened"><code>{
+  "time": 1797389627,
+  "states": [
+    ["80162c", "AXB335  ", "India", 1797389589, 1797389617, 66.6696, 23.0212,
+     11582.4, false, 192.97, 271.37, 0, null, 12237.72, "6564", false, 0],
+    ["a4b228", "...", "United States", ...],
+    ... 7,066 more aircraft ...
+  ]
+}</code></pre>
+
+<p>He walks through the first aircraft using the documentation's table. Here are all 17 fields, with the values of
+the aircraft above:</p>
+
+<div class="table-wrap"><table>
+<tr><th>Index</th><th>Name</th><th>Example</th><th>Meaning</th></tr>
+<tr><td>0</td><td><code>icao24</code></td><td><code>80162c</code></td><td>Unique 24-bit transponder address of the aircraft, in hex (<a class="term" href="glossary.html#icao24">icao24</a>). Kept by the pipeline.</td></tr>
+<tr><td>1</td><td><code>callsign</code></td><td><code>"AXB335  "</code></td><td>Call sign, 8 characters, padded with spaces; can be null.</td></tr>
+<tr><td>2</td><td><code>origin_country</code></td><td><code>India</code></td><td>The country the aircraft is registered in (worked out from its address). Kept. The presenter reads it as the country the flight departs from; strictly it is the country of registration.</td></tr>
+<tr><td>3-4</td><td><code>time_position</code>, <code>last_contact</code></td><td>Unix seconds</td><td>When the position was last updated, and when any message was last received.</td></tr>
+<tr><td>5-6</td><td><code>longitude</code>, <code>latitude</code></td><td><code>66.67</code>, <code>23.02</code></td><td>Position in decimal degrees.</td></tr>
+<tr><td>7</td><td><code>baro_altitude</code></td><td><code>11582.4</code></td><td>Barometric altitude in metres.</td></tr>
+<tr><td>8</td><td><code>on_ground</code></td><td><code>false</code></td><td>True if the aircraft reports being on the ground (parked or taxiing), false if flying. Kept.</td></tr>
+<tr><td>9</td><td><code>velocity</code></td><td><code>192.97</code></td><td>Ground speed in metres per second. Kept. Multiply by 3.6 for km/h: 192.97 m/s is about 695 km/h. (The presenter's example was 138.33 m/s, about 498 km/h; he had forgotten the factor.)</td></tr>
+<tr><td>10</td><td><code>true_track</code></td><td><code>271.37</code></td><td>Direction of travel in degrees clockwise from north (271 is roughly west).</td></tr>
+<tr><td>11</td><td><code>vertical_rate</code></td><td><code>0</code></td><td>Climb (positive) or descent (negative) in m/s.</td></tr>
+<tr><td>12</td><td><code>sensors</code></td><td><code>null</code></td><td>IDs of the receivers that saw it. Always null unless you filter by sensor in the request; the presenter guessed "free API".</td></tr>
+<tr><td>13</td><td><code>geo_altitude</code></td><td><code>12237.72</code></td><td>Geometric (GPS) altitude in metres, different from the barometric one.</td></tr>
+<tr><td>14</td><td><code>squawk</code></td><td><code>"6564"</code></td><td>The transponder code set by the pilot; can be null.</td></tr>
+<tr><td>15</td><td><code>spi</code></td><td><code>false</code></td><td>"Special purpose indicator", a flag the pilot can switch on when air traffic control asks to identify the aircraft (not military or cargo, as guessed in the video).</td></tr>
+<tr><td>16</td><td><code>position_source</code></td><td><code>0</code></td><td>Where the position came from: 0 ADS-B, 1 ASTERIX, 2 MLAT, 3 FLARM.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 170" role="img" aria-label="A state vector as 17 slots numbered 0 to 16; slots 0, 2, 8 and 9 are highlighted as the ones the pipeline keeps">
+  <text class="label" x="20" y="28">One state vector = 17 values, read by position</text>
+  <rect class="box-ok" x="20" y="45" width="40" height="40" rx="6"/><text class="small" x="40" y="70" text-anchor="middle">0</text>
+  <rect class="box" x="62" y="45" width="40" height="40" rx="6"/><text class="small" x="82" y="70" text-anchor="middle">1</text>
+  <rect class="box-ok" x="104" y="45" width="40" height="40" rx="6"/><text class="small" x="124" y="70" text-anchor="middle">2</text>
+  <rect class="box" x="146" y="45" width="40" height="40" rx="6"/><text class="small" x="166" y="70" text-anchor="middle">3</text>
+  <rect class="box" x="188" y="45" width="40" height="40" rx="6"/><text class="small" x="208" y="70" text-anchor="middle">4</text>
+  <rect class="box" x="230" y="45" width="40" height="40" rx="6"/><text class="small" x="250" y="70" text-anchor="middle">5</text>
+  <rect class="box" x="272" y="45" width="40" height="40" rx="6"/><text class="small" x="292" y="70" text-anchor="middle">6</text>
+  <rect class="box" x="314" y="45" width="40" height="40" rx="6"/><text class="small" x="334" y="70" text-anchor="middle">7</text>
+  <rect class="box-ok" x="356" y="45" width="40" height="40" rx="6"/><text class="small" x="376" y="70" text-anchor="middle">8</text>
+  <rect class="box-ok" x="398" y="45" width="40" height="40" rx="6"/><text class="small" x="418" y="70" text-anchor="middle">9</text>
+  <rect class="box" x="440" y="45" width="40" height="40" rx="6"/><text class="small" x="460" y="70" text-anchor="middle">10</text>
+  <rect class="box" x="482" y="45" width="40" height="40" rx="6"/><text class="small" x="502" y="70" text-anchor="middle">11</text>
+  <rect class="box" x="524" y="45" width="40" height="40" rx="6"/><text class="small" x="544" y="70" text-anchor="middle">12</text>
+  <rect class="box" x="566" y="45" width="40" height="40" rx="6"/><text class="small" x="586" y="70" text-anchor="middle">13</text>
+  <rect class="box" x="608" y="45" width="40" height="40" rx="6"/><text class="small" x="628" y="70" text-anchor="middle">14</text>
+  <rect class="box" x="650" y="45" width="40" height="40" rx="6"/><text class="small" x="670" y="70" text-anchor="middle">15</text>
+  <rect class="box" x="692" y="45" width="40" height="40" rx="6"/><text class="small" x="712" y="70" text-anchor="middle">16</text>
+  <path class="line" d="M40,87 V115"/><text class="mono small" x="40" y="130" text-anchor="middle">icao24</text>
+  <path class="line" d="M124,87 V145"/><text class="mono small" x="124" y="160" text-anchor="middle">origin_country</text>
+  <path class="line" d="M376,87 V115"/><text class="mono small" x="376" y="130" text-anchor="middle">on_ground</text>
+  <path class="line" d="M418,87 V145"/><text class="mono small" x="418" y="160" text-anchor="middle">velocity</text>
+</svg>
+<figcaption>The four highlighted positions are the ones the presenter picks for the project.
+<strong>Because the values have no names, the silver script must give all 17 columns their names in this exact order.</strong></figcaption>
+</figure>
+
+<p>His choice for the project: <code>icao24</code> as a unique identifier (he compares it to a primary key in SQL),
+<code>origin_country</code> to compare countries, <code>on_ground</code> to count aircraft on the ground versus in
+the air, and <code>velocity</code> for the average speed per country. Fields such as last contact or track change all
+the time and are not useful on a summary dashboard.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 150" role="img" aria-label="OpenSky anonymous credit budget: 400 credits a day, each worldwide call costs 4, the course's 48 runs a day use 192">
+  <text class="label" x="20" y="28">Anonymous OpenSky budget per day (from the REST docs)</text>
+  <rect class="box" x="20" y="45" width="720" height="34" rx="6"/>
+  <rect class="box-ok" x="20" y="45" width="346" height="34" rx="6"/>
+  <text class="label" x="193" y="67" text-anchor="middle">48 runs x 4 credits = 192</text>
+  <text class="label" x="553" y="67" text-anchor="middle">208 left for testing</text>
+  <text class="small" x="20" y="100">0</text>
+  <text class="small" x="740" y="100" text-anchor="end">400 credits</text>
+  <text class="small" x="20" y="130">Run out and the API answers 429 Too Many Requests until the next day; a free account raises the limit to 4,000.</text>
+</svg>
+<figcaption>Why every 30 minutes is a safe schedule for anonymous use. <strong>Clicking Trigger many times while
+testing also spends credits</strong>, 4 per run.</figcaption>
+</figure>
+
+<div class="callout"><strong>Good to know.</strong> OpenSky stopped accepting user name and password logins: accounts
+now use OAuth2 client credentials. The course never logs in, and anonymous access still works: our call on 2026-12-15
+returned HTTP 200 with 7,068 aircraft, each with exactly 17 values, which is what the silver script expects. (A request
+with <code>extended=1</code> adds an 18th value, <code>category</code>; the course does not use it.)</div>
+
+<h2>What you built</h2>
+
+<p>An empty folder became a running Airflow installation: Postgres for Airflow's records, a one-time init container
+that prepared the database and the admin user, the scheduler that will run your tasks and the web UI on port 8080.
+You also know the plan for the data: raw OpenSky JSON in bronze, four named columns in silver, per-country figures in
+gold, and why only four of the 17 values matter.</p>
+
+<div class="recap"><strong>Recap</strong><ul>
+<li>The pipeline is ETL: extract from OpenSky, transform in two steps (silver, gold), load into Snowflake.</li>
+<li><code>docker-compose.yml</code> starts four containers; <code>airflow-init</code> exits on purpose, the other three keep running.</li>
+<li><code>.env</code> holds the Postgres and Airflow admin values; Compose substitutes them for <code>${...}</code>. Never commit it.</li>
+<li>Bind mounts make <code>dags</code>, <code>scripts</code> and <code>data</code> the same folders on your disk and in the containers.</li>
+<li>Medallion layers: bronze = raw, silver = clean, gold = business-ready.</li>
+<li>An OpenSky state vector has 17 values by position; the project keeps icao24, origin_country, on_ground and velocity (m/s).</li>
+<li>The data is fresh every few seconds, not every 30 minutes; 30 minutes is the course's schedule and fits the anonymous credit limit.</li>
+</ul></div>
+
+<nav class="pager">
+<a class="prev" href="08-p02-build.html"><small>← Previous · Step 08</small>Project 2 · Project Build: the AI image analyzer from an empty folder</a>
+<a class="next" href="10-p03-pipeline-snowflake.html"><small>Next · Step 10 →</small>Project 3 · Build: bronze, silver, gold, the Snowflake load and the dashboard</a>
+</nav>
+</main>
+</body>
+</html>

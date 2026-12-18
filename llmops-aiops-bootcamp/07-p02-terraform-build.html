@@ -1,0 +1,2693 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>07 · Project 2 · Build: variables, main.tf, outputs, the Lambda and going live</title>
+<meta name="description" content="Every Terraform block and every line of the Lambda explained, then init, plan, apply, a live test and destroy.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261218">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261218" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">LLMOps &amp; AIOps Bootcamp · Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 07/68</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 07 of 68 · Section 3 · lectures 18-22</div>
+  <h1>Project 2 · Build: variables, main.tf, outputs, the Lambda and going live</h1>
+  <p class="lead">Every Terraform block and every line of the Lambda explained, then init, plan, apply, a live test and destroy.</p>
+  <span class="video-link extra">Udemy · 5 lectures · 1 h 50</span>
+</section>
+<p>This page is the hands-on half of Project 2. In five lectures the presenter creates the project folder, pastes and
+explains the three Terraform files (<code>variables.tf</code>, <code>main.tf</code>, <code>outputs.tf</code>), the
+Lambda function <code>image_analyzer.py</code> and the web page <code>index.html</code>, then deploys everything with
+<code>terraform apply</code>, tests it with a lion and a dog photo, and deletes it all with <code>terraform destroy</code>.
+He does not type the code: at the audience's request he pastes each file from the course resources and explains it line
+by line. Every file is on this page, taken from the resource zip.</p>
+
+<div class="callout"><strong>What was verified for this page.</strong> The code is the section's resource zip, identical to
+the GitHub repo <code>data-guru0/Terraform-AWS-Rekognition-Bedrock-Project</code> (commit <code>651bea9</code>). The only
+change: the presenter's live API address in <code>index.html</code> is replaced by the placeholder
+<code>YOUR_API_GATEWAY_INVOKE_URL</code>. We ran <code>terraform fmt -check</code> and <code>terraform validate</code>
+(Terraform 1.14, AWS provider 5.100.0): the video's files are valid. We ran the Lambda locally with fake Rekognition and
+Bedrock answers (Python 3.14, boto3 1.45.1, botocore Stubber): six cases, outputs below. We did not run
+<code>terraform apply</code> (that needs an AWS account and creates billable resources).</div>
+
+<div class="callout warn"><strong>The one change you need today.</strong> The video's <code>main.tf</code> creates the
+function with the <code>python3.9</code> runtime. AWS has retired Python 3.9 on Lambda: it is no longer in the list of
+supported runtimes, and creating new functions with it is blocked. Lecture 19 below shows the "Runs today" version
+(runtime <code>python3.14</code> and AWS provider 6.x, plus two small robustness fixes) and why each line changed.</div>
+
+<h2>The concepts the instructor introduces</h2>
+
+<details class="primer"><summary>New to HCL? How to read a .tf file</summary>
+<p>Terraform files are written in <a class="term" href="glossary.html#hcl">HCL</a>. Everything is a <em>block</em>: a
+keyword, one or two labels in quotes, and a body in braces with <code>name = value</code> lines:</p>
+<pre data-lang="text" data-tag="illustrative"><code>resource "aws_lambda_function" "image_analyzer_lambda" {   # keyword, TYPE, NAME
+  function_name = "${var.project_name}-function"             # argument = expression
+  role          = aws_iam_role.lambda_exec_role.arn          # reference to another block
+}</code></pre>
+<p><code>resource</code> blocks create things, <code>data</code> blocks read or compute things,
+<code>variable</code> blocks are inputs, <code>output</code> blocks are results. A reference such as
+<code>aws_iam_role.lambda_exec_role.arn</code> means "the <code>arn</code> attribute of the <code>aws_iam_role</code> named
+<code>lambda_exec_role</code>". References also tell Terraform the order: the role must exist before the function that uses
+its ARN. <code>"${…}"</code> inserts a value into a string. Terraform reads all <code>.tf</code> files of a folder
+together, so splitting into <code>variables.tf</code>, <code>main.tf</code> and <code>outputs.tf</code> is only for
+readability.</p>
+</details>
+
+<details class="primer"><summary>New to IAM roles? Users for people, roles for services</summary>
+<p>In Lecture 17 you created an <a class="term" href="glossary.html#iam-user">IAM user</a> with long-term keys, for a
+person at a keyboard. A Lambda function cannot type keys, so AWS uses a <a class="term" href="glossary.html#role">role</a>:
+an identity with permissions but no password or keys. A service that is allowed to <em>assume</em> the role receives
+short-lived credentials automatically. A role has two kinds of policy: the
+<a class="term" href="glossary.html#trust-policy">trust policy</a> (who may assume it: here the Lambda service) and
+permission <a class="term" href="glossary.html#policy">policies</a> (what it may do: write logs, call Rekognition and
+Bedrock).</p>
+</details>
+
+<details class="primer"><summary>New to CORS? Why the browser needs extra headers</summary>
+<p>The page comes from the S3 website address and calls the API at a different address. Browsers only let a page read a
+response from another origin when the server says so with <code>Access-Control-Allow-…</code> headers; this rule is
+<a class="term" href="glossary.html#cors">CORS</a>. Because the page sends JSON
+(<code>Content-Type: application/json</code>), the browser first sends an automatic OPTIONS
+<a class="term" href="glossary.html#preflight">preflight</a> request asking for permission. The project answers it with
+an OPTIONS method in API Gateway, and also adds the headers to the Lambda's real answers.</p>
+</details>
+
+<h2>What you will do</h2>
+<ul>
+<li>Create the folders <code>frontend</code>, <code>lambda</code>, <code>terraform</code> and the input variables
+(Lecture 18).</li>
+<li>Read all 253 lines of <code>main.tf</code>: provider, IAM role and policies, the zipped Lambda, the REST API with
+CORS, the deployment and stage, and the public S3 website bucket (Lecture 19).</li>
+<li>Declare the outputs printed after deployment (Lecture 20).</li>
+<li>Read the Lambda function line by line and run it locally with fake AWS answers (Lecture 21).</li>
+<li>Add the web page, run <code>terraform init</code>, <code>plan</code>, <code>apply</code>, upload the page, test it,
+and run <code>terraform destroy</code> (Lecture 22).</li>
+</ul>
+
+<h2>Lesson by lesson</h2>
+
+<h3>Lecture 18 · Organizing the Project and Defining Inputs</h3>
+<p>The presenter creates a folder (he calls it "Terraform AWS Project"), opens it in VS Code and creates three folders in
+the Explorer pane, one per part of the app:</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Project folder tree: frontend with index.html, lambda with image_analyzer.py, terraform with main.tf, variables.tf and outputs.tf">
+  <rect class="zone" x="15" y="15" width="380" height="230" rx="8"/>
+  <text class="mono" x="30" y="40">Terraform AWS Project/</text>
+  <text class="mono" x="50" y="70">frontend/</text>
+  <text class="mono" x="80" y="92">index.html</text>
+  <text class="mono" x="50" y="122">lambda/</text>
+  <text class="mono" x="80" y="144">image_analyzer.py</text>
+  <text class="mono" x="50" y="174">terraform/</text>
+  <text class="mono accent" x="80" y="196">variables.tf</text>
+  <text class="mono accent" x="80" y="216">main.tf</text>
+  <text class="mono accent" x="80" y="236">outputs.tf</text>
+  <rect class="box" x="420" y="58" width="325" height="44" rx="8"/>
+  <text class="label" x="582" y="78" text-anchor="middle">the look of the app: HTML, CSS, JavaScript</text>
+  <text class="small" x="582" y="94" text-anchor="middle">uploaded to the S3 bucket (Lecture 22)</text>
+  <rect class="box-solid" x="420" y="112" width="325" height="44" rx="8"/>
+  <text class="label on-solid" x="582" y="132" text-anchor="middle">the brain: Python for the Lambda</text>
+  <text class="small on-solid" x="582" y="148" text-anchor="middle">zipped by Terraform (Lecture 19)</text>
+  <rect class="box-info" x="420" y="166" width="325" height="70" rx="8"/>
+  <text class="label" x="582" y="190" text-anchor="middle">the infrastructure code</text>
+  <text class="small" x="582" y="208" text-anchor="middle">run every terraform command in this folder</text>
+  <text class="small" x="582" y="224" text-anchor="middle">inputs, resources, results</text>
+  <path class="line dashed" d="M200,86 H418"/><path class="line dashed" d="M220,138 H418"/><path class="line dashed" d="M200,200 H418"/>
+</svg>
+<figcaption>The folder layout used through the rest of the project. <strong>The names matter</strong>: <code>main.tf</code>
+zips <code>../lambda</code>, and the handler setting expects a file called <code>image_analyzer.py</code>.</figcaption>
+</figure>
+
+<p>He explains the role of each Terraform file: <code>variables.tf</code> holds settings such as the region, the
+environment and the project name; <code>main.tf</code> holds the resources to create (buckets, functions…);
+<code>outputs.tf</code> lists the values to print after deployment, such as the API Gateway URL the web page needs. He
+adds that <code>variables.tf</code> was generated with ChatGPT. Then he pastes it:</p>
+
+<pre data-file="terraform/variables.tf" data-lang="text" data-tag="complete file · as in the video"><code>variable "aws_region" {
+  description = "The AWS region to deploy resources in."
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "project_name" {
+  description = "A unique name for the project to prefix resources."
+  type        = string
+  default     = "ai-image-analyzer"
+}
+
+variable "environment" {
+  description = "Deployment environment (e.g., dev, staging, prod)"
+  type        = string
+  default     = "dev"
+}</code></pre>
+
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>variable "aws_region" {</code></td><td>Declares an <a class="term" href="glossary.html#tf-variable">input
+variable</a> named <code>aws_region</code>. Elsewhere it is read as <code>var.aws_region</code>.</td></tr>
+<tr><td>2</td><td><code>description = "…"</code></td><td>Free text for humans; Terraform shows it if it ever has to ask
+you for a value. Optional.</td></tr>
+<tr><td>3</td><td><code>type = string</code></td><td>The value must be text. Terraform rejects a number or a list here,
+catching mistakes early.</td></tr>
+<tr><td>4</td><td><code>default = "us-east-1"</code></td><td>The value used when you do not supply one. Because every
+variable has a default, <code>terraform apply</code> never asks you questions.</td></tr>
+<tr><td>7-11</td><td><code>variable "project_name"</code>, default <code>"ai-image-analyzer"</code></td><td>A prefix for the
+names of the AWS resources (<code>ai-image-analyzer-function</code>, <code>ai-image-analyzer-api</code>…). His argument: in
+an account with hundreds of buckets and functions, the prefix tells you which ones belong to this project.</td></tr>
+<tr><td>13-17</td><td><code>variable "environment"</code>, default <code>"dev"</code></td><td>Which environment this
+deployment is: <code>dev</code> (development and testing), <code>staging</code> (a pre-production copy, he compares it to a
+beta test) or <code>prod</code> (real users). A common DevOps convention.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Variables: the value of aws_region can come from the default, a tfvars file, a -var flag or an environment variable; main.tf reads it as var.aws_region in every place">
+  <text class="title" x="20" y="25">Where the value comes from (later wins)</text>
+  <rect class="box" x="20" y="40" width="230" height="34" rx="8"/><text class="small" x="135" y="62" text-anchor="middle">default in variables.tf</text>
+  <rect class="box" x="20" y="82" width="230" height="34" rx="8"/><text class="small" x="135" y="104" text-anchor="middle">TF_VAR_aws_region env variable</text>
+  <rect class="box" x="20" y="124" width="230" height="34" rx="8"/><text class="small" x="135" y="146" text-anchor="middle">terraform.tfvars file</text>
+  <rect class="box" x="20" y="166" width="230" height="34" rx="8"/><text class="small" x="135" y="188" text-anchor="middle">-var="aws_region=eu-west-1"</text>
+  <path class="arrow" d="M250,57 C290,57 290,120 318,120"/><path class="arrow" d="M250,99 C280,99 290,118 318,120"/>
+  <path class="arrow" d="M250,141 C280,141 290,124 318,122"/><path class="arrow" d="M250,183 C290,183 290,124 318,124"/>
+  <rect class="box-solid" x="320" y="95" width="150" height="56" rx="8"/>
+  <text class="mono on-solid" x="395" y="120" text-anchor="middle">var.aws_region</text>
+  <text class="small on-solid" x="395" y="138" text-anchor="middle">one value</text>
+  <path class="arrow-accent" d="M470,110 H538"/><path class="arrow-accent" d="M470,136 H538"/>
+  <rect class="box-info" x="540" y="80" width="200" height="34" rx="8"/><text class="small" x="640" y="102" text-anchor="middle">provider "aws" region</text>
+  <rect class="box-info" x="540" y="124" width="200" height="34" rx="8"/><text class="small" x="640" y="146" text-anchor="middle">any other use in main.tf</text>
+  <text class="small" x="20" y="232">Change the value once and every place that reads var.aws_region follows.</text>
+</svg>
+<figcaption>How a variable is used. The presenter explains the "change it in one place" idea with region examples.
+<strong>A variable has one value per run; you change it from outside, not per resource.</strong></figcaption>
+</figure>
+
+<div class="callout"><strong>Good to know: overriding a variable, and the unused one.</strong> The presenter's
+explanation of overriding a value "for one resource" is unclear. In Terraform a variable has a single value for the whole
+run; you change it from outside the files, for example <code>terraform apply -var="project_name=my-analyzer"</code>, a
+<code>terraform.tfvars</code> file containing <code>project_name = "my-analyzer"</code>, or an environment variable
+<code>TF_VAR_project_name</code>. If one resource needs a different region you would use a second provider block, which
+this project does not need. Also note that <code>environment</code> is declared but <code>main.tf</code> never reads it:
+it changes nothing in this project (a common next step is to put it into names, such as
+<code>"${var.project_name}-${var.environment}-function"</code>).</div>
+
+<div class="callout warn"><strong>Common mistakes.</strong> Bucket names must be lowercase letters, digits, dots and
+hyphens, so if you change <code>project_name</code>, keep it lowercase with hyphens (<code>My Analyzer</code> would make
+<code>apply</code> fail when it reaches the bucket). Keep it short too: IAM role names are limited to 64 characters and
+<code>-lambda-exec-role</code> is appended.</div>
+
+<h3>Lecture 19 · Declaring the Cloud Resources</h3>
+<p>The longest lecture (51 minutes). The presenter pastes <code>main.tf</code> ("254 lines"; the file has 253) and
+walks through it top to bottom, recapping with a hand-drawn diagram at the end. He also wishes VS Code coloured Terraform
+code better: install HashiCorp's <em>Terraform</em> extension (<code>hashicorp.terraform</code>) for syntax colours,
+completion and formatting. Here is the whole file first, then each part with its explanation.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 330" role="img" aria-label="Map of main.tf by line ranges: terraform and provider 1-12, IAM 15-77, Lambda 80-94, API 97-122, CORS 125-169, permission 171-177, deployment and stage 179-209, S3 212-248, output 251-253">
+  <text class="title" x="20" y="22">main.tf, part by part (line numbers)</text>
+  <rect class="box" x="20" y="35" width="330" height="28" rx="6"/><text class="small" x="30" y="54">1-12  terraform block + provider "aws"</text>
+  <rect class="box-warn" x="20" y="68" width="330" height="56" rx="6"/><text class="small" x="30" y="88">15-77  IAM: role, 2 policies, 2 attachments</text><text class="small" x="30" y="106">who Lambda is and what it may do</text>
+  <rect class="box-solid" x="20" y="129" width="330" height="28" rx="6"/><text class="small on-solid" x="30" y="148">80-94  zip the code + aws_lambda_function</text>
+  <rect class="box-info" x="20" y="162" width="330" height="28" rx="6"/><text class="small" x="30" y="181">97-122  REST API, /analyze, POST, proxy</text>
+  <rect class="box-info" x="20" y="195" width="330" height="28" rx="6"/><text class="small" x="30" y="214">125-169  OPTIONS + MOCK = CORS preflight</text>
+  <rect class="box-warn" x="20" y="228" width="330" height="20" rx="6"/><text class="small" x="30" y="243">171-177  permission: API may invoke Lambda</text>
+  <rect class="box-info" x="20" y="253" width="330" height="28" rx="6"/><text class="small" x="30" y="272">179-209  deployment + stage v1</text>
+  <rect class="box-ok" x="20" y="286" width="330" height="28" rx="6"/><text class="small" x="30" y="305">212-248  random suffix + public S3 website</text>
+  <text class="small" x="370" y="54">Lambda, its role and its policies are one unit:</text>
+  <text class="small" x="370" y="70">the function cannot run without the role.</text>
+  <text class="small" x="370" y="181">The API needs four blocks for POST and</text>
+  <text class="small" x="370" y="197">four more for OPTIONS (browser rules).</text>
+  <text class="small" x="370" y="272">Nothing is callable until a deployment</text>
+  <text class="small" x="370" y="288">exists and a stage points to it.</text>
+  <text class="small" x="370" y="320">251-253: one output, repeated in outputs.tf</text>
+</svg>
+<figcaption>Use this map while reading the file. <strong>The order in the file does not matter to Terraform</strong>; it
+works out the creation order from the references between blocks.</figcaption>
+</figure>
+
+<p>The complete file as in the video, and the version that runs today (the differences are explained after the line-by-line
+parts):</p>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="As in the video"><code>terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~&gt; 5.0"
+    }
+  }
+}
+
+provider "aws" {
+  region = var.aws_region
+}
+
+
+resource "aws_iam_role" "lambda_exec_role" {
+  name = "${var.project_name}-lambda-exec-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [{
+      Action = "sts:AssumeRole",
+      Effect = "Allow",
+      Principal = {
+        Service = "lambda.amazonaws.com"
+      }
+    }]
+  })
+}
+
+resource "aws_iam_policy" "lambda_logging_policy" {
+  name        = "${var.project_name}-lambda-logging-policy"
+  description = "IAM policy for Lambda logs"
+
+  policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [{
+      Action = [
+        "logs:CreateLogGroup",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      Effect   = "Allow",
+      Resource = "arn:aws:logs:*:*:*"
+    }]
+  })
+}
+
+resource "aws_iam_policy" "lambda_ai_services_policy" {
+  name        = "${var.project_name}-ai-services-policy"
+  description = "IAM policy for Rekognition + Bedrock"
+
+  policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [
+      {
+        Action   = "rekognition:DetectLabels",
+        Effect   = "Allow",
+        Resource = "*"
+      },
+      {
+        Action   = "bedrock:InvokeModel",
+        Effect   = "Allow",
+        Resource = "*"
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_logs_attach" {
+  role       = aws_iam_role.lambda_exec_role.name
+  policy_arn = aws_iam_policy.lambda_logging_policy.arn
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_ai_services_attach" {
+  role       = aws_iam_role.lambda_exec_role.name
+  policy_arn = aws_iam_policy.lambda_ai_services_policy.arn
+}
+
+
+data "archive_file" "lambda_zip" {
+  type        = "zip"
+  source_dir  = "../lambda/"
+  output_path = "${path.module}/image_analyzer.zip"
+}
+
+resource "aws_lambda_function" "image_analyzer_lambda" {
+  filename         = data.archive_file.lambda_zip.output_path
+  function_name    = "${var.project_name}-function"
+  role             = aws_iam_role.lambda_exec_role.arn
+  handler          = "image_analyzer.lambda_handler"
+  runtime          = "python3.9"
+  timeout          = 30
+  source_code_hash = data.archive_file.lambda_zip.output_base64sha256
+}
+
+
+resource "aws_api_gateway_rest_api" "api" {
+  name        = "${var.project_name}-api"
+  description = "API for Image Analyzer"
+}
+
+resource "aws_api_gateway_resource" "resource" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  parent_id   = aws_api_gateway_rest_api.api.root_resource_id
+  path_part   = "analyze"
+}
+
+resource "aws_api_gateway_method" "method" {
+  rest_api_id   = aws_api_gateway_rest_api.api.id
+  resource_id   = aws_api_gateway_resource.resource.id
+  http_method   = "POST"
+  authorization = "NONE"
+}
+
+resource "aws_api_gateway_integration" "integration" {
+  rest_api_id             = aws_api_gateway_rest_api.api.id
+  resource_id             = aws_api_gateway_resource.resource.id
+  http_method             = aws_api_gateway_method.method.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = aws_lambda_function.image_analyzer_lambda.invoke_arn
+}
+
+
+resource "aws_api_gateway_method" "options_method" {
+  rest_api_id   = aws_api_gateway_rest_api.api.id
+  resource_id   = aws_api_gateway_resource.resource.id
+  http_method   = "OPTIONS"
+  authorization = "NONE"
+}
+
+resource "aws_api_gateway_integration" "options_integration" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  resource_id = aws_api_gateway_resource.resource.id
+  http_method = aws_api_gateway_method.options_method.http_method
+  type        = "MOCK"
+
+  request_templates = {
+    "application/json" = "{\"statusCode\": 200}"
+  }
+}
+
+resource "aws_api_gateway_method_response" "options_response" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  resource_id = aws_api_gateway_resource.resource.id
+  http_method = aws_api_gateway_method.options_method.http_method
+  status_code = "200"
+
+  response_parameters = {
+    "method.response.header.Access-Control-Allow-Headers" = true,
+    "method.response.header.Access-Control-Allow-Methods" = true,
+    "method.response.header.Access-Control-Allow-Origin"  = true
+  }
+}
+
+resource "aws_api_gateway_integration_response" "options_integration_response" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  resource_id = aws_api_gateway_resource.resource.id
+  http_method = aws_api_gateway_method.options_method.http_method
+  status_code = aws_api_gateway_method_response.options_response.status_code
+
+  response_parameters = {
+    "method.response.header.Access-Control-Allow-Headers" = "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+    "method.response.header.Access-Control-Allow-Methods" = "'OPTIONS,POST'"
+    "method.response.header.Access-Control-Allow-Origin"  = "'*'"
+  }
+
+  depends_on = [aws_api_gateway_integration.options_integration]
+}
+
+resource "aws_lambda_permission" "api_gateway_permission" {
+  statement_id  = "AllowAPIGatewayInvoke"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.image_analyzer_lambda.function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.api.execution_arn}/*/*"
+}
+
+resource "aws_api_gateway_deployment" "deployment" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+
+  depends_on = [
+    aws_api_gateway_method.method,
+    aws_api_gateway_integration.integration,
+    aws_api_gateway_method.options_method,
+    aws_api_gateway_integration.options_integration,
+    aws_api_gateway_method_response.options_response,
+    aws_api_gateway_integration_response.options_integration_response
+  ]
+
+  triggers = {
+    redeployment = sha1(jsonencode([
+      aws_api_gateway_method.method.id,
+      aws_api_gateway_integration.integration.id,
+      aws_api_gateway_method.options_method.id,
+      aws_api_gateway_integration.options_integration.id
+    ]))
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_api_gateway_stage" "stage" {
+  deployment_id = aws_api_gateway_deployment.deployment.id
+  rest_api_id   = aws_api_gateway_rest_api.api.id
+  stage_name    = "v1"
+}
+
+
+resource "random_id" "bucket_suffix" {
+  byte_length = 8
+}
+
+resource "aws_s3_bucket" "frontend_bucket" {
+  bucket        = "${var.project_name}-frontend-${random_id.bucket_suffix.hex}"
+  force_destroy = true
+}
+
+resource "aws_s3_bucket_website_configuration" "frontend_website" {
+  bucket = aws_s3_bucket.frontend_bucket.id
+
+  index_document { suffix = "index.html" }
+  error_document { key = "index.html" }
+}
+
+resource "aws_s3_bucket_public_access_block" "frontend_public_access" {
+  bucket                  = aws_s3_bucket.frontend_bucket.id
+  block_public_acls       = false
+  block_public_policy     = false
+  ignore_public_acls      = false
+  restrict_public_buckets = false
+}
+
+resource "aws_s3_bucket_policy" "frontend_policy" {
+  bucket = aws_s3_bucket.frontend_bucket.id
+
+  policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [{
+      Effect    = "Allow",
+      Principal = "*",
+      Action    = "s3:GetObject",
+      Resource  = "${aws_s3_bucket.frontend_bucket.arn}/*"
+    }]
+  })
+}
+
+
+output "frontend_website_url" {
+  value = aws_s3_bucket_website_configuration.frontend_website.website_endpoint
+}</code></pre>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="Runs today"><code>terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~&gt; 6.0"
+    }
+  }
+}
+
+provider "aws" {
+  region = var.aws_region
+}
+
+
+resource "aws_iam_role" "lambda_exec_role" {
+  name = "${var.project_name}-lambda-exec-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [{
+      Action = "sts:AssumeRole",
+      Effect = "Allow",
+      Principal = {
+        Service = "lambda.amazonaws.com"
+      }
+    }]
+  })
+}
+
+resource "aws_iam_policy" "lambda_logging_policy" {
+  name        = "${var.project_name}-lambda-logging-policy"
+  description = "IAM policy for Lambda logs"
+
+  policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [{
+      Action = [
+        "logs:CreateLogGroup",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      Effect   = "Allow",
+      Resource = "arn:aws:logs:*:*:*"
+    }]
+  })
+}
+
+resource "aws_iam_policy" "lambda_ai_services_policy" {
+  name        = "${var.project_name}-ai-services-policy"
+  description = "IAM policy for Rekognition + Bedrock"
+
+  policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [
+      {
+        Action   = "rekognition:DetectLabels",
+        Effect   = "Allow",
+        Resource = "*"
+      },
+      {
+        Action   = "bedrock:InvokeModel",
+        Effect   = "Allow",
+        Resource = "*"
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_logs_attach" {
+  role       = aws_iam_role.lambda_exec_role.name
+  policy_arn = aws_iam_policy.lambda_logging_policy.arn
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_ai_services_attach" {
+  role       = aws_iam_role.lambda_exec_role.name
+  policy_arn = aws_iam_policy.lambda_ai_services_policy.arn
+}
+
+
+data "archive_file" "lambda_zip" {
+  type        = "zip"
+  source_dir  = "${path.module}/../lambda"
+  output_path = "${path.module}/image_analyzer.zip"
+}
+
+resource "aws_lambda_function" "image_analyzer_lambda" {
+  filename         = data.archive_file.lambda_zip.output_path
+  function_name    = "${var.project_name}-function"
+  role             = aws_iam_role.lambda_exec_role.arn
+  handler          = "image_analyzer.lambda_handler"
+  runtime          = "python3.14"
+  timeout          = 30
+  source_code_hash = data.archive_file.lambda_zip.output_base64sha256
+}
+
+
+resource "aws_api_gateway_rest_api" "api" {
+  name        = "${var.project_name}-api"
+  description = "API for Image Analyzer"
+}
+
+resource "aws_api_gateway_resource" "resource" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  parent_id   = aws_api_gateway_rest_api.api.root_resource_id
+  path_part   = "analyze"
+}
+
+resource "aws_api_gateway_method" "method" {
+  rest_api_id   = aws_api_gateway_rest_api.api.id
+  resource_id   = aws_api_gateway_resource.resource.id
+  http_method   = "POST"
+  authorization = "NONE"
+}
+
+resource "aws_api_gateway_integration" "integration" {
+  rest_api_id             = aws_api_gateway_rest_api.api.id
+  resource_id             = aws_api_gateway_resource.resource.id
+  http_method             = aws_api_gateway_method.method.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = aws_lambda_function.image_analyzer_lambda.invoke_arn
+}
+
+
+resource "aws_api_gateway_method" "options_method" {
+  rest_api_id   = aws_api_gateway_rest_api.api.id
+  resource_id   = aws_api_gateway_resource.resource.id
+  http_method   = "OPTIONS"
+  authorization = "NONE"
+}
+
+resource "aws_api_gateway_integration" "options_integration" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  resource_id = aws_api_gateway_resource.resource.id
+  http_method = aws_api_gateway_method.options_method.http_method
+  type        = "MOCK"
+
+  request_templates = {
+    "application/json" = "{\"statusCode\": 200}"
+  }
+}
+
+resource "aws_api_gateway_method_response" "options_response" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  resource_id = aws_api_gateway_resource.resource.id
+  http_method = aws_api_gateway_method.options_method.http_method
+  status_code = "200"
+
+  response_parameters = {
+    "method.response.header.Access-Control-Allow-Headers" = true,
+    "method.response.header.Access-Control-Allow-Methods" = true,
+    "method.response.header.Access-Control-Allow-Origin"  = true
+  }
+}
+
+resource "aws_api_gateway_integration_response" "options_integration_response" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  resource_id = aws_api_gateway_resource.resource.id
+  http_method = aws_api_gateway_method.options_method.http_method
+  status_code = aws_api_gateway_method_response.options_response.status_code
+
+  response_parameters = {
+    "method.response.header.Access-Control-Allow-Headers" = "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+    "method.response.header.Access-Control-Allow-Methods" = "'OPTIONS,POST'"
+    "method.response.header.Access-Control-Allow-Origin"  = "'*'"
+  }
+
+  depends_on = [aws_api_gateway_integration.options_integration]
+}
+
+resource "aws_lambda_permission" "api_gateway_permission" {
+  statement_id  = "AllowAPIGatewayInvoke"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.image_analyzer_lambda.function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.api.execution_arn}/*/*"
+}
+
+resource "aws_api_gateway_deployment" "deployment" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+
+  depends_on = [
+    aws_api_gateway_method.method,
+    aws_api_gateway_integration.integration,
+    aws_api_gateway_method.options_method,
+    aws_api_gateway_integration.options_integration,
+    aws_api_gateway_method_response.options_response,
+    aws_api_gateway_integration_response.options_integration_response
+  ]
+
+  triggers = {
+    redeployment = sha1(jsonencode([
+      aws_api_gateway_method.method.id,
+      aws_api_gateway_integration.integration.id,
+      aws_api_gateway_method.options_method.id,
+      aws_api_gateway_integration.options_integration.id
+    ]))
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_api_gateway_stage" "stage" {
+  deployment_id = aws_api_gateway_deployment.deployment.id
+  rest_api_id   = aws_api_gateway_rest_api.api.id
+  stage_name    = "v1"
+}
+
+
+resource "random_id" "bucket_suffix" {
+  byte_length = 8
+}
+
+resource "aws_s3_bucket" "frontend_bucket" {
+  bucket        = "${var.project_name}-frontend-${random_id.bucket_suffix.hex}"
+  force_destroy = true
+}
+
+resource "aws_s3_bucket_website_configuration" "frontend_website" {
+  bucket = aws_s3_bucket.frontend_bucket.id
+
+  index_document { suffix = "index.html" }
+  error_document { key = "index.html" }
+}
+
+resource "aws_s3_bucket_public_access_block" "frontend_public_access" {
+  bucket                  = aws_s3_bucket.frontend_bucket.id
+  block_public_acls       = false
+  block_public_policy     = false
+  ignore_public_acls      = false
+  restrict_public_buckets = false
+}
+
+resource "aws_s3_bucket_policy" "frontend_policy" {
+  bucket = aws_s3_bucket.frontend_bucket.id
+
+  policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [{
+      Effect    = "Allow",
+      Principal = "*",
+      Action    = "s3:GetObject",
+      Resource  = "${aws_s3_bucket.frontend_bucket.arn}/*"
+    }]
+  })
+
+  depends_on = [aws_s3_bucket_public_access_block.frontend_public_access]
+}
+
+
+output "frontend_website_url" {
+  value = aws_s3_bucket_website_configuration.frontend_website.website_endpoint
+}</code></pre>
+
+<h4>Part 1: the terraform block and the provider (lines 1-12)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 1-12"><code>terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~&gt; 5.0"
+    }
+  }
+}
+
+provider "aws" {
+  region = var.aws_region
+}</code></pre>
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-8</td><td><code>terraform { required_providers { aws = {…} } }</code></td><td>Settings for Terraform itself: which
+<a class="term" href="glossary.html#tf-provider">providers</a> this folder needs. <code>terraform init</code> reads this to
+download them.</td></tr>
+<tr><td>4</td><td><code>source = "hashicorp/aws"</code></td><td>Where to download the provider: the public Terraform
+Registry, publisher <code>hashicorp</code>, provider <code>aws</code>. (Azure's is <code>hashicorp/azurerm</code>, Google
+Cloud's <code>hashicorp/google</code>.)</td></tr>
+<tr><td>5</td><td><code>version = "~&gt; 5.0"</code></td><td>A <a class="term" href="glossary.html#version-constraint">version
+constraint</a>: any 5.x release (at least 5.0, below 6.0). It protects you from a future major version that might
+change behaviour. In our test <code>init</code> picked 5.100.0, the last 5.x release.</td></tr>
+<tr><td>10-12</td><td><code>provider "aws" { region = var.aws_region }</code></td><td>Configures the AWS provider: create
+everything in the region from <code>variables.tf</code> (<code>us-east-1</code>). Credentials are not written here; the
+provider finds the ones <code>aws configure</code> saved.</td></tr>
+</table></div>
+
+<div class="callout warn"><strong>Video vs docs: what <code>~&gt; 5.0</code> means.</strong> The presenter reads it as
+"version 5.1, higher than 5.0" and "the most stable". It actually allows every 5.x version and no 6.x. Two providers that
+the file uses without declaring them, <code>hashicorp/archive</code> (for the zip) and <code>hashicorp/random</code> (for
+the bucket suffix), are found automatically by <code>terraform init</code> because they are HashiCorp's; declaring them
+too is cleaner but optional.</div>
+
+<h4>Part 2: the IAM role and its policies (lines 15-77)</h4>
+<p>The presenter takes time here because IAM is new to many students. First the difference between users (people, with
+keys and passwords) and roles (for services such as Lambda); otherwise, he says, they work the same way. The role starts
+empty; its trust policy only says who may use it.</p>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 15-28"><code>resource "aws_iam_role" "lambda_exec_role" {
+  name = "${var.project_name}-lambda-exec-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [{
+      Action = "sts:AssumeRole",
+      Effect = "Allow",
+      Principal = {
+        Service = "lambda.amazonaws.com"
+      }
+    }]
+  })
+}</code></pre>
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>15</td><td><code>resource "aws_iam_role" "lambda_exec_role"</code></td><td>Creates an IAM role. <code>lambda_exec_role</code> is the
+Terraform name, used in references below.</td></tr>
+<tr><td>16</td><td><code>name = "${var.project_name}-lambda-exec-role"</code></td><td>The name in AWS:
+<code>ai-image-analyzer-lambda-exec-role</code>. <code>${…}</code> inserts the variable.</td></tr>
+<tr><td>18</td><td><code>assume_role_policy = jsonencode({…})</code></td><td>The <a class="term" href="glossary.html#trust-policy">trust
+policy</a>. <code>jsonencode</code> turns the HCL map into the JSON text IAM expects, so you can write it without quotes
+and escapes.</td></tr>
+<tr><td>19</td><td><code>Version = "2012-10-17"</code></td><td>The IAM policy language version. Always this date; it is not
+"today's date".</td></tr>
+<tr><td>21-25</td><td><code>Action = "sts:AssumeRole"</code>, <code>Effect = "Allow"</code>, <code>Principal = { Service = "lambda.amazonaws.com" }</code></td><td>Allows the
+Lambda service (the <em>principal</em>) to assume this role. Without it, attaching the role to a function fails with
+"The role defined for the function cannot be assumed by Lambda".</td></tr>
+</table></div>
+
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 30-67"><code>resource "aws_iam_policy" "lambda_logging_policy" {
+  name        = "${var.project_name}-lambda-logging-policy"
+  description = "IAM policy for Lambda logs"
+
+  policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [{
+      Action = [
+        "logs:CreateLogGroup",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      Effect   = "Allow",
+      Resource = "arn:aws:logs:*:*:*"
+    }]
+  })
+}
+
+resource "aws_iam_policy" "lambda_ai_services_policy" {
+  name        = "${var.project_name}-ai-services-policy"
+  description = "IAM policy for Rekognition + Bedrock"
+
+  policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [
+      {
+        Action   = "rekognition:DetectLabels",
+        Effect   = "Allow",
+        Resource = "*"
+      },
+      {
+        Action   = "bedrock:InvokeModel",
+        Effect   = "Allow",
+        Resource = "*"
+      }
+    ]
+  })
+}</code></pre>
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>30-32</td><td><code>resource "aws_iam_policy" "lambda_logging_policy"</code>, name, description</td><td>A standalone
+(customer-managed) policy named <code>ai-image-analyzer-lambda-logging-policy</code>. The description is optional.</td></tr>
+<tr><td>37-41</td><td><code>logs:CreateLogGroup</code>, <code>logs:CreateLogStream</code>, <code>logs:PutLogEvents</code></td><td>Lets the function
+create its log group and stream in <a class="term" href="glossary.html#cloudwatch-logs">CloudWatch Logs</a> and write
+lines to them. Every <code>print()</code> in the Python code ends up there. His point: without logs you cannot see why a
+function failed.</td></tr>
+<tr><td>43</td><td><code>Resource = "arn:aws:logs:*:*:*"</code></td><td>Any log group in any region and account. Broad but
+harmless for logging; AWS's managed policy <code>AWSLambdaBasicExecutionRole</code> grants the same three actions.</td></tr>
+<tr><td>48-50</td><td><code>resource "aws_iam_policy" "lambda_ai_services_policy"</code></td><td>A second policy for the AI
+services, named <code>ai-image-analyzer-ai-services-policy</code>.</td></tr>
+<tr><td>55-59</td><td><code>Action = "rekognition:DetectLabels"</code></td><td>Allows exactly one Rekognition operation, the one
+the code calls.</td></tr>
+<tr><td>60-64</td><td><code>Action = "bedrock:InvokeModel"</code></td><td>Allows calling Bedrock models with
+<code>InvokeModel</code>.</td></tr>
+<tr><td>58, 63</td><td><code>Resource = "*"</code></td><td>Any resource. <code>DetectLabels</code> has no resource to restrict, so
+<code>*</code> is required there. For Bedrock you could narrow it to the one model:
+<code>arn:aws:bedrock:us-east-1::foundation-model/mistral.mistral-small-2402-v1:0</code>
+(<a class="term" href="glossary.html#least-privilege">least privilege</a>).</td></tr>
+</table></div>
+
+<div class="callout warn"><strong>Video vs docs: logs permissions.</strong> The presenter says this policy also lets the
+function read logs. It does not: it only allows creating log groups and streams and writing log events. You read the logs
+yourself in the CloudWatch console with your own user.</div>
+
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 69-77"><code>resource "aws_iam_role_policy_attachment" "lambda_logs_attach" {
+  role       = aws_iam_role.lambda_exec_role.name
+  policy_arn = aws_iam_policy.lambda_logging_policy.arn
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_ai_services_attach" {
+  role       = aws_iam_role.lambda_exec_role.name
+  policy_arn = aws_iam_policy.lambda_ai_services_policy.arn
+}</code></pre>
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>69-72</td><td><code>aws_iam_role_policy_attachment "lambda_logs_attach"</code></td><td>Attaches the logging policy to the
+role. A policy that is not attached to anything grants nothing.</td></tr>
+<tr><td>70</td><td><code>role = aws_iam_role.lambda_exec_role.name</code></td><td>The role's <em>name</em> (attachments take
+the name, not the ARN).</td></tr>
+<tr><td>71</td><td><code>policy_arn = aws_iam_policy.lambda_logging_policy.arn</code></td><td>The policy's ARN, known only after
+it is created; the reference makes Terraform create the policy first.</td></tr>
+<tr><td>74-77</td><td><code>aws_iam_role_policy_attachment "lambda_ai_services_attach"</code></td><td>Same for the AI services
+policy. Now the role can log, detect labels and invoke models.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="IAM: the trust policy lets the Lambda service assume the role; two attachments connect the logging policy and the AI services policy to the role; the Lambda function uses the role">
+  <rect class="box-warn" x="280" y="100" width="200" height="70" rx="8"/>
+  <text class="title" x="380" y="128" text-anchor="middle">IAM role</text>
+  <text class="small" x="380" y="148" text-anchor="middle">lambda-exec-role (15-28)</text>
+  <rect class="box" x="20" y="20" width="230" height="60" rx="8"/>
+  <text class="label" x="135" y="45" text-anchor="middle">logging policy (30-46)</text>
+  <text class="small" x="135" y="63" text-anchor="middle">CreateLogGroup, Stream, PutLogEvents</text>
+  <rect class="box" x="20" y="190" width="230" height="60" rx="8"/>
+  <text class="label" x="135" y="215" text-anchor="middle">AI services policy (48-67)</text>
+  <text class="small" x="135" y="233" text-anchor="middle">DetectLabels, InvokeModel</text>
+  <path class="arrow" d="M250,50 C270,50 270,110 278,118"/><text class="small" x="255" y="98">attach 69-72</text>
+  <path class="arrow" d="M250,220 C270,220 270,160 278,152"/><text class="small" x="255" y="182">attach 74-77</text>
+  <rect class="box-info" x="530" y="20" width="210" height="60" rx="8"/>
+  <text class="label" x="635" y="45" text-anchor="middle">trust policy (18-27)</text>
+  <text class="small" x="635" y="63" text-anchor="middle">lambda.amazonaws.com may assume</text>
+  <path class="arrow" d="M590,80 C560,100 520,110 482,118"/>
+  <rect class="box-solid" x="530" y="190" width="210" height="60" rx="8"/>
+  <text class="title on-solid" x="635" y="215" text-anchor="middle">Lambda function</text>
+  <text class="small on-solid" x="635" y="233" text-anchor="middle">role = role.arn (line 89)</text>
+  <path class="arrow-accent" d="M530,215 C500,200 495,175 482,165"/>
+</svg>
+<figcaption>Five IAM blocks, one result: the function runs as the role, and the role may log, detect labels and invoke
+models. <strong>Who may use the role</strong> (trust policy) and <strong>what the role may do</strong> (attached policies)
+are separate.</figcaption>
+</figure>
+
+<h4>Part 3: zip the code and create the function (lines 80-94)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 80-94 · as in the video"><code>data "archive_file" "lambda_zip" {
+  type        = "zip"
+  source_dir  = "../lambda/"
+  output_path = "${path.module}/image_analyzer.zip"
+}
+
+resource "aws_lambda_function" "image_analyzer_lambda" {
+  filename         = data.archive_file.lambda_zip.output_path
+  function_name    = "${var.project_name}-function"
+  role             = aws_iam_role.lambda_exec_role.arn
+  handler          = "image_analyzer.lambda_handler"
+  runtime          = "python3.9"
+  timeout          = 30
+  source_code_hash = data.archive_file.lambda_zip.output_base64sha256
+}</code></pre>
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>80</td><td><code>data "archive_file" "lambda_zip"</code></td><td>A <a class="term" href="glossary.html#data-source">data
+source</a> that builds a zip on your computer during <code>plan</code>/<code>apply</code>
+(<a class="term" href="glossary.html#archive-file">archive_file</a>). Lambda accepts code as a zip.</td></tr>
+<tr><td>81</td><td><code>type = "zip"</code></td><td>The archive format.</td></tr>
+<tr><td>82</td><td><code>source_dir = "../lambda/"</code></td><td>Zip everything in the <code>lambda</code> folder next to
+<code>terraform</code>. The path is relative to the folder you run Terraform from, which is why you must run it inside
+<code>terraform/</code>.</td></tr>
+<tr><td>83</td><td><code>output_path = "${path.module}/image_analyzer.zip"</code></td><td>Where to write the zip: inside
+the <code>terraform</code> folder (<code>path.module</code> = the folder of this <code>.tf</code> file).</td></tr>
+<tr><td>86</td><td><code>resource "aws_lambda_function" "image_analyzer_lambda"</code></td><td>Creates the function.</td></tr>
+<tr><td>87</td><td><code>filename = data.archive_file.lambda_zip.output_path</code></td><td>Upload this zip as the function's
+code.</td></tr>
+<tr><td>88</td><td><code>function_name = "${var.project_name}-function"</code></td><td>The name you will see in the Lambda
+console: <code>ai-image-analyzer-function</code>.</td></tr>
+<tr><td>89</td><td><code>role = aws_iam_role.lambda_exec_role.arn</code></td><td>Run as the role from Part 2 (the ARN this
+time).</td></tr>
+<tr><td>90</td><td><code>handler = "image_analyzer.lambda_handler"</code></td><td>The <a class="term" href="glossary.html#handler">handler</a>:
+file <code>image_analyzer.py</code>, function <code>lambda_handler</code>. If the file has another name the function
+fails at every call with <code>Runtime.ImportModuleError</code>.</td></tr>
+<tr><td>91</td><td><code>runtime = "python3.9"</code></td><td>The language <a class="term" href="glossary.html#runtime">runtime</a>.
+Retired by AWS: use <code>python3.14</code> today (see "Runs today" below).</td></tr>
+<tr><td>92</td><td><code>timeout = 30</code></td><td>Maximum run time in seconds (the default is only 3, too short for two AI
+calls). The presenter: 30 seconds is plenty for this short function.</td></tr>
+<tr><td>93</td><td><code>source_code_hash = …output_base64sha256</code></td><td>A fingerprint of the zip
+(<a class="term" href="glossary.html#source-code-hash">source_code_hash</a>). The presenter calls it unimportant, but it is
+what makes Terraform upload new code when you edit <code>image_analyzer.py</code>: a changed file gives a changed hash.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 200" role="img" aria-label="Packaging: lambda folder with image_analyzer.py is zipped by archive_file into terraform/image_analyzer.zip, whose hash and path go to aws_lambda_function, which apply uploads to AWS">
+  <rect class="box" x="15" y="60" width="160" height="70" rx="8"/>
+  <text class="mono" x="95" y="88" text-anchor="middle">lambda/</text>
+  <text class="small" x="95" y="108" text-anchor="middle">image_analyzer.py</text>
+  <path class="arrow" d="M175,95 H213"/>
+  <rect class="box-info" x="215" y="60" width="160" height="70" rx="8"/>
+  <text class="mono" x="295" y="88" text-anchor="middle">archive_file</text>
+  <text class="small" x="295" y="108" text-anchor="middle">on your computer</text>
+  <path class="arrow" d="M375,95 H413"/>
+  <rect class="box" x="415" y="60" width="160" height="70" rx="8"/>
+  <text class="small" x="495" y="88" text-anchor="middle">image_analyzer.zip</text>
+  <text class="small" x="495" y="108" text-anchor="middle">+ sha256 hash</text>
+  <path class="arrow-accent" d="M575,95 H613"/>
+  <rect class="box-solid" x="615" y="60" width="130" height="70" rx="8"/>
+  <text class="label on-solid" x="680" y="88" text-anchor="middle">Lambda in AWS</text>
+  <text class="small on-solid" x="680" y="108" text-anchor="middle">uploaded by apply</text>
+  <text class="small" x="380" y="165" text-anchor="middle">edit the .py file, run apply again: new hash, so Terraform uploads the new zip</text>
+</svg>
+<figcaption>How your local Python file becomes a Lambda function. The presenter: on your PC it is "just a Python file";
+<strong>after the zip is uploaded and the handler points at it, it becomes the Lambda function</strong>.</figcaption>
+</figure>
+
+<h4>Part 4: the REST API (lines 97-122)</h4>
+<p>Next the API. The presenter builds it up piece by piece: an empty API, then an endpoint, then a method, then the link to
+Lambda. He compares the path to a website address with a path such as <code>/analyze</code> after the domain.</p>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 97-122"><code>resource "aws_api_gateway_rest_api" "api" {
+  name        = "${var.project_name}-api"
+  description = "API for Image Analyzer"
+}
+
+resource "aws_api_gateway_resource" "resource" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  parent_id   = aws_api_gateway_rest_api.api.root_resource_id
+  path_part   = "analyze"
+}
+
+resource "aws_api_gateway_method" "method" {
+  rest_api_id   = aws_api_gateway_rest_api.api.id
+  resource_id   = aws_api_gateway_resource.resource.id
+  http_method   = "POST"
+  authorization = "NONE"
+}
+
+resource "aws_api_gateway_integration" "integration" {
+  rest_api_id             = aws_api_gateway_rest_api.api.id
+  resource_id             = aws_api_gateway_resource.resource.id
+  http_method             = aws_api_gateway_method.method.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = aws_lambda_function.image_analyzer_lambda.invoke_arn
+}</code></pre>
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>97-100</td><td><code>aws_api_gateway_rest_api "api"</code></td><td>An empty <a class="term" href="glossary.html#rest-api">REST
+API</a> named <code>ai-image-analyzer-api</code>. On its own it has no paths and does nothing.</td></tr>
+<tr><td>102-106</td><td><code>aws_api_gateway_resource "resource"</code>, <code>path_part = "analyze"</code></td><td>Adds the path
+<code>/analyze</code> (an <a class="term" href="glossary.html#api-resource">API resource</a>) under the root
+<code>/</code> (<code>root_resource_id</code>).</td></tr>
+<tr><td>108-113</td><td><code>aws_api_gateway_method "method"</code>, <code>http_method = "POST"</code></td><td>Accept POST requests on
+<code>/analyze</code>. <code>authorization = "NONE"</code>: anyone on the internet may call it (fine for a demo; see the
+cost note in Lecture 22).</td></tr>
+<tr><td>115-122</td><td><code>aws_api_gateway_integration "integration"</code></td><td>What happens with a POST: call the Lambda
+function.</td></tr>
+<tr><td>119</td><td><code>integration_http_method = "POST"</code></td><td>How API Gateway calls Lambda behind the scenes. For Lambda
+it is always POST, whatever method the browser used.</td></tr>
+<tr><td>120</td><td><code>type = "AWS_PROXY"</code></td><td><a class="term" href="glossary.html#proxy-integration">Lambda proxy
+integration</a>: the whole request (headers, body, method, path) is passed to Lambda as <code>event</code>, and Lambda's
+returned <code>statusCode</code>/<code>headers</code>/<code>body</code> become the HTTP response.</td></tr>
+<tr><td>121</td><td><code>uri = …image_analyzer_lambda.invoke_arn</code></td><td>The function's special invoke ARN for API
+Gateway.</td></tr>
+</table></div>
+
+<div class="callout warn"><strong>Video vs docs: POST and GET.</strong> The presenter says POST sends the image and the answer
+comes back "with GET, because you receive the response". In HTTP every request gets its response on the same exchange: the
+browser sends one POST with the image and the response to that POST carries the labels and sentence. The API has no GET
+method at all; calling <code>/analyze</code> with GET returns an error.</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="API Gateway structure: REST API contains resource /analyze with two methods; POST uses an AWS_PROXY integration to Lambda; OPTIONS uses a MOCK integration with method and integration responses for CORS">
+  <rect class="zone" x="15" y="15" width="730" height="230" rx="8"/>
+  <text class="small" x="380" y="35" text-anchor="middle">aws_api_gateway_rest_api "api" (97-100)</text>
+  <rect class="box" x="30" y="105" width="150" height="50" rx="8"/>
+  <text class="mono" x="105" y="135" text-anchor="middle">/analyze</text>
+  <path class="arrow" d="M180,120 C200,100 205,75 228,72"/>
+  <path class="arrow" d="M180,140 C200,160 205,185 228,188"/>
+  <rect class="box-info" x="230" y="50" width="150" height="44" rx="8"/><text class="label" x="305" y="77" text-anchor="middle">POST (108-113)</text>
+  <rect class="box-info" x="230" y="166" width="150" height="44" rx="8"/><text class="label" x="305" y="193" text-anchor="middle">OPTIONS (125-130)</text>
+  <path class="arrow-accent" d="M380,72 H418"/>
+  <path class="arrow" d="M380,188 H418"/>
+  <rect class="box" x="420" y="50" width="160" height="44" rx="8"/><text class="label" x="500" y="77" text-anchor="middle">AWS_PROXY (115)</text>
+  <rect class="box" x="420" y="150" width="160" height="76" rx="8"/>
+  <text class="label" x="500" y="172" text-anchor="middle">MOCK (132-141)</text>
+  <text class="small" x="500" y="192" text-anchor="middle">method response 143</text>
+  <text class="small" x="500" y="210" text-anchor="middle">integration resp. 156</text>
+  <path class="arrow-accent" d="M580,72 H618"/>
+  <rect class="box-solid" x="620" y="50" width="110" height="44" rx="8"/><text class="label on-solid" x="675" y="77" text-anchor="middle">Lambda</text>
+  <path class="arrow" d="M580,188 H618"/>
+  <rect class="box-ok" x="620" y="166" width="110" height="44" rx="8"/><text class="small" x="675" y="193" text-anchor="middle">200 + CORS</text>
+</svg>
+<figcaption>The eight API blocks. <strong>POST does the real work through Lambda; OPTIONS answers the browser's preflight
+by itself</strong> without starting the function.</figcaption>
+</figure>
+
+<h4>Part 5: the OPTIONS method for CORS (lines 125-169)</h4>
+<p>The presenter calls this the browser part, says it is not about the project's logic, and admits he generated it with
+ChatGPT and does not remember every detail. Here is what each block does.</p>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 125-169"><code>resource "aws_api_gateway_method" "options_method" {
+  rest_api_id   = aws_api_gateway_rest_api.api.id
+  resource_id   = aws_api_gateway_resource.resource.id
+  http_method   = "OPTIONS"
+  authorization = "NONE"
+}
+
+resource "aws_api_gateway_integration" "options_integration" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  resource_id = aws_api_gateway_resource.resource.id
+  http_method = aws_api_gateway_method.options_method.http_method
+  type        = "MOCK"
+
+  request_templates = {
+    "application/json" = "{\"statusCode\": 200}"
+  }
+}
+
+resource "aws_api_gateway_method_response" "options_response" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  resource_id = aws_api_gateway_resource.resource.id
+  http_method = aws_api_gateway_method.options_method.http_method
+  status_code = "200"
+
+  response_parameters = {
+    "method.response.header.Access-Control-Allow-Headers" = true,
+    "method.response.header.Access-Control-Allow-Methods" = true,
+    "method.response.header.Access-Control-Allow-Origin"  = true
+  }
+}
+
+resource "aws_api_gateway_integration_response" "options_integration_response" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+  resource_id = aws_api_gateway_resource.resource.id
+  http_method = aws_api_gateway_method.options_method.http_method
+  status_code = aws_api_gateway_method_response.options_response.status_code
+
+  response_parameters = {
+    "method.response.header.Access-Control-Allow-Headers" = "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+    "method.response.header.Access-Control-Allow-Methods" = "'OPTIONS,POST'"
+    "method.response.header.Access-Control-Allow-Origin"  = "'*'"
+  }
+
+  depends_on = [aws_api_gateway_integration.options_integration]
+}</code></pre>
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>125-130</td><td><code>aws_api_gateway_method "options_method"</code></td><td>Accept OPTIONS requests on
+<code>/analyze</code>, without authorization (browsers never send credentials on a preflight).</td></tr>
+<tr><td>132-141</td><td><code>aws_api_gateway_integration "options_integration"</code>, <code>type = "MOCK"</code></td><td>A
+<a class="term" href="glossary.html#mock-integration">MOCK integration</a>: API Gateway answers itself, no Lambda call, no
+cost for Lambda.</td></tr>
+<tr><td>138-140</td><td><code>request_templates = { "application/json" = "{\"statusCode\": 200}" }</code></td><td>Tells the
+mock which status to produce: 200. The <code>\"</code> are escaped quotes inside an HCL string.</td></tr>
+<tr><td>143-154</td><td><code>aws_api_gateway_method_response "options_response"</code></td><td>Declares that the OPTIONS method can
+answer 200 and which headers that answer may carry (<code>= true</code> means "this header is allowed", not its value).</td></tr>
+<tr><td>156-169</td><td><code>aws_api_gateway_integration_response "options_integration_response"</code></td><td>Fills in the header
+values for the mock's 200 answer.</td></tr>
+<tr><td>163</td><td><code>Access-Control-Allow-Headers</code></td><td>Request headers the browser may send, including
+<code>Content-Type</code>. The single quotes inside the double quotes are required: API Gateway expects a quoted literal.</td></tr>
+<tr><td>164</td><td><code>Access-Control-Allow-Methods = "'OPTIONS,POST'"</code></td><td>Methods allowed cross-origin.</td></tr>
+<tr><td>165</td><td><code>Access-Control-Allow-Origin = "'*'"</code></td><td>Any website may call the API. Simple for a demo;
+in production you would put the S3 website's address here.</td></tr>
+<tr><td>168</td><td><code>depends_on = [aws_api_gateway_integration.options_integration]</code></td><td><a class="term" href="glossary.html#depends-on">depends_on</a>:
+create the integration response only after the integration exists (API Gateway rejects it otherwise, and nothing in the
+block references the integration directly).</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="CORS sequence: the browser sends OPTIONS preflight, API Gateway mock answers 200 with Allow headers, then the browser sends the real POST, Lambda answers with Access-Control-Allow-Origin, and the page can read the result">
+  <text class="title" x="110" y="25" text-anchor="middle">Browser (S3 page)</text>
+  <text class="title" x="400" y="25" text-anchor="middle">API Gateway</text>
+  <text class="title" x="650" y="25" text-anchor="middle">Lambda</text>
+  <path class="line dashed" d="M110,35 V260"/><path class="line dashed" d="M400,35 V260"/><path class="line dashed" d="M650,35 V260"/>
+  <path class="arrow" d="M110,60 H398"/><text class="small" x="255" y="54" text-anchor="middle">1 OPTIONS /analyze (preflight, automatic)</text>
+  <path class="arrow-ok" d="M400,95 H112"/><text class="small" x="255" y="89" text-anchor="middle">2 200 + Allow-Origin/Methods/Headers (MOCK)</text>
+  <path class="arrow-accent" d="M110,135 H398"/><text class="small" x="255" y="129" text-anchor="middle">3 POST /analyze, JSON body</text>
+  <path class="arrow-accent" d="M400,165 H648"/><text class="small" x="525" y="159" text-anchor="middle">4 event</text>
+  <path class="arrow-ok" d="M650,195 H402"/><text class="small" x="525" y="189" text-anchor="middle">5 body + cors_headers</text>
+  <path class="arrow-ok" d="M400,225 H112"/><text class="small" x="255" y="219" text-anchor="middle">6 200, Allow-Origin: *</text>
+  <text class="small" x="255" y="250" text-anchor="middle">without the headers in 2 or 6 the browser hides the answer</text>
+</svg>
+<figcaption>Two requests per click. <strong>Both answers need CORS headers</strong>: the preflight's come from lines 156-169,
+the real answer's from <code>cors_headers</code> in the Python code.</figcaption>
+</figure>
+
+<h4>Part 6: the permission, the deployment and the stage (lines 171-209)</h4>
+<p>The presenter calls the permission the main part: API Gateway is not allowed to run your function until you say so.</p>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 171-177"><code>resource "aws_lambda_permission" "api_gateway_permission" {
+  statement_id  = "AllowAPIGatewayInvoke"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.image_analyzer_lambda.function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.api.execution_arn}/*/*"
+}</code></pre>
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>171</td><td><code>aws_lambda_permission "api_gateway_permission"</code></td><td>Adds a statement to the function's
+<em>resource-based policy</em>: who may invoke it. This is the other direction from the role (the role says what Lambda may
+call; this says who may call Lambda).</td></tr>
+<tr><td>172</td><td><code>statement_id = "AllowAPIGatewayInvoke"</code></td><td>A label for the statement, unique per function.</td></tr>
+<tr><td>173</td><td><code>action = "lambda:InvokeFunction"</code></td><td>The permission to run the function.</td></tr>
+<tr><td>175</td><td><code>principal = "apigateway.amazonaws.com"</code></td><td>The API Gateway service.</td></tr>
+<tr><td>176</td><td><code>source_arn = "${…execution_arn}/*/*"</code></td><td>Only this API, any stage (<code>*</code>) and any
+method/path (<code>*</code>). Without this block the API returns 500 "Internal server error" and the logs show a permission
+error.</td></tr>
+</table></div>
+
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 179-209"><code>resource "aws_api_gateway_deployment" "deployment" {
+  rest_api_id = aws_api_gateway_rest_api.api.id
+
+  depends_on = [
+    aws_api_gateway_method.method,
+    aws_api_gateway_integration.integration,
+    aws_api_gateway_method.options_method,
+    aws_api_gateway_integration.options_integration,
+    aws_api_gateway_method_response.options_response,
+    aws_api_gateway_integration_response.options_integration_response
+  ]
+
+  triggers = {
+    redeployment = sha1(jsonencode([
+      aws_api_gateway_method.method.id,
+      aws_api_gateway_integration.integration.id,
+      aws_api_gateway_method.options_method.id,
+      aws_api_gateway_integration.options_integration.id
+    ]))
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_api_gateway_stage" "stage" {
+  deployment_id = aws_api_gateway_deployment.deployment.id
+  rest_api_id   = aws_api_gateway_rest_api.api.id
+  stage_name    = "v1"
+}</code></pre>
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>179-180</td><td><code>aws_api_gateway_deployment "deployment"</code></td><td>A <a class="term" href="glossary.html#api-deployment">deployment</a>:
+a frozen snapshot of the API's configuration. Changes to methods and integrations do nothing for callers until a deployment
+is made.</td></tr>
+<tr><td>182-189</td><td><code>depends_on = […]</code></td><td>Make the snapshot only after all methods, integrations and responses
+exist; otherwise it could freeze a half-built API.</td></tr>
+<tr><td>191-198</td><td><code>triggers = { redeployment = sha1(jsonencode([…])) }</code></td><td>A fingerprint of the listed
+resources' IDs. When one of them is replaced (for example you change an integration and run <code>apply</code>), the
+fingerprint changes and Terraform makes a fresh deployment, so your change goes live.</td></tr>
+<tr><td>200-202</td><td><code>lifecycle { create_before_destroy = true }</code></td><td><a class="term" href="glossary.html#lifecycle-block">create_before_destroy</a>:
+when a new deployment is needed, create it first, move the stage to it, then delete the old one. Deleting first would fail,
+because the stage still points at the old deployment.</td></tr>
+<tr><td>205-209</td><td><code>aws_api_gateway_stage "stage"</code>, <code>stage_name = "v1"</code></td><td>A
+<a class="term" href="glossary.html#api-stage">stage</a> called <code>v1</code> that points at the deployment and gives the
+public URL <code>https://&lt;id&gt;.execute-api.us-east-1.amazonaws.com/v1</code>.</td></tr>
+</table></div>
+
+<div class="callout warn"><strong>Video vs docs: triggers and create_before_destroy.</strong> The presenter explains both
+with users: a user who refreshes the page would "trigger a redeployment", and create_before_destroy would keep one user's
+API request alive while another's is created. Neither is about users or requests. Both act only when <em>you</em> run
+<code>terraform apply</code>: <code>triggers</code> decides whether a new deployment is needed (the hashed IDs changed), and
+<code>create_before_destroy</code> decides the order of replacing it (new first, so the stage is never left pointing at a
+deleted deployment). Visitors refreshing the page never cause a deployment.</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Timeline during terraform apply after an API change: create deployment 2, move stage v1 to it, delete deployment 1; visitors keep using v1 throughout">
+  <text class="title" x="20" y="25">During an apply that changes the API (create_before_destroy)</text>
+  <path class="line" d="M40,190 H720"/>
+  <text class="small" x="40" y="210">time</text>
+  <rect class="box" x="40" y="60" width="200" height="40" rx="8"/><text class="label" x="140" y="85" text-anchor="middle">deployment 1 (old)</text>
+  <rect class="box-ok" x="200" y="115" width="250" height="40" rx="8"/><text class="label" x="325" y="140" text-anchor="middle">1. create deployment 2</text>
+  <rect class="box-info" x="460" y="115" width="140" height="40" rx="8"/><text class="label" x="530" y="140" text-anchor="middle">2. stage v1 to 2</text>
+  <rect class="box-bad" x="610" y="60" width="130" height="40" rx="8"/><text class="label" x="675" y="85" text-anchor="middle">3. delete 1</text>
+  <path class="line dashed" d="M240,80 H608"/>
+  <text class="small" x="380" y="175" text-anchor="middle">the stage always points at a deployment that exists</text>
+</svg>
+<figcaption>What <code>create_before_destroy</code> really orders. <strong>It is about Terraform replacing a resource, not
+about visitors' requests.</strong></figcaption>
+</figure>
+
+<div class="callout"><strong>Good to know: what the stage name means.</strong> The presenter presents <code>v1</code> as API
+versioning (a future <code>v2</code> next to it, the way his company keeps staging and production sites). A stage can be
+named anything (<code>dev</code>, <code>prod</code>, <code>v1</code>); the name is part of the URL. In this project there is
+only one stage, and the web page must call <code>…/v1/analyze</code>.</div>
+
+<h4>Part 7: the public website bucket (lines 212-248)</h4>
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 212-248 · as in the video"><code>resource "random_id" "bucket_suffix" {
+  byte_length = 8
+}
+
+resource "aws_s3_bucket" "frontend_bucket" {
+  bucket        = "${var.project_name}-frontend-${random_id.bucket_suffix.hex}"
+  force_destroy = true
+}
+
+resource "aws_s3_bucket_website_configuration" "frontend_website" {
+  bucket = aws_s3_bucket.frontend_bucket.id
+
+  index_document { suffix = "index.html" }
+  error_document { key = "index.html" }
+}
+
+resource "aws_s3_bucket_public_access_block" "frontend_public_access" {
+  bucket                  = aws_s3_bucket.frontend_bucket.id
+  block_public_acls       = false
+  block_public_policy     = false
+  ignore_public_acls      = false
+  restrict_public_buckets = false
+}
+
+resource "aws_s3_bucket_policy" "frontend_policy" {
+  bucket = aws_s3_bucket.frontend_bucket.id
+
+  policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [{
+      Effect    = "Allow",
+      Principal = "*",
+      Action    = "s3:GetObject",
+      Resource  = "${aws_s3_bucket.frontend_bucket.arn}/*"
+    }]
+  })
+}</code></pre>
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>212-214</td><td><code>random_id "bucket_suffix"</code>, <code>byte_length = 8</code></td><td>Generates 8 random bytes once
+(<a class="term" href="glossary.html#random-id">random_id</a>) and keeps them in the state, so the name stays the same on
+later applies.</td></tr>
+<tr><td>216-219</td><td><code>aws_s3_bucket "frontend_bucket"</code></td><td>The bucket for the web page.</td></tr>
+<tr><td>217</td><td><code>bucket = "${var.project_name}-frontend-${random_id.bucket_suffix.hex}"</code></td><td>Bucket names are
+unique across all AWS accounts worldwide, so a plain <code>ai-image-analyzer-frontend</code> is probably taken. The suffix
+is the random bytes in hexadecimal, for example <code>ai-image-analyzer-frontend-9f3c2a1b7d4e6f80</code>.</td></tr>
+<tr><td>218</td><td><code>force_destroy = true</code></td><td><a class="term" href="glossary.html#force-destroy">force_destroy</a>: let
+<code>terraform destroy</code> delete the bucket even when files are in it (you will upload <code>index.html</code>).
+Without it, destroy stops with "BucketNotEmpty".</td></tr>
+<tr><td>221-226</td><td><code>aws_s3_bucket_website_configuration</code></td><td>Turns on
+<a class="term" href="glossary.html#static-website-hosting">static website hosting</a>: <code>index.html</code> is the home
+page and also the error page.</td></tr>
+<tr><td>228-234</td><td><code>aws_s3_bucket_public_access_block</code>, four <code>false</code></td><td>Switches off the four
+<a class="term" href="glossary.html#block-public-access">Block Public Access</a> settings for this bucket. They are on by
+default (the presenter shows the ticked boxes in the console); here they are unticked in code.</td></tr>
+<tr><td>236-248</td><td><code>aws_s3_bucket_policy "frontend_policy"</code></td><td>A <a class="term" href="glossary.html#bucket-policy">bucket
+policy</a> letting everyone (<code>Principal = "*"</code>) read (<code>s3:GetObject</code>) every object
+(<code>arn/*</code>). This is what makes the page reachable.</td></tr>
+</table></div>
+
+<div class="callout warn"><strong>Video vs docs: the random suffix and force_destroy.</strong> The presenter says the
+suffix is "eight random digits": <code>byte_length = 8</code> gives 8 bytes, written as <strong>16</strong> hexadecimal
+characters (0-9, a-f). He also says <code>force_destroy</code> "deletes the existing bucket if it is already there and
+creates a new one". It does not touch other buckets; it only lets <code>destroy</code> empty and delete this bucket.</div>
+
+<pre data-file="terraform/main.tf" data-lang="text" data-tag="lines 251-253"><code>output "frontend_website_url" {
+  value = aws_s3_bucket_website_configuration.frontend_website.website_endpoint
+}</code></pre>
+<p>The last three lines declare an output, <code>frontend_website_url</code>. It duplicates
+<code>frontend_website_endpoint</code> in <code>outputs.tf</code>, which is why the apply output in Lecture 22 shows the same
+address twice.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 220" role="img" aria-label="S3 blocks: random_id feeds the bucket name; the website configuration, public access block and bucket policy all attach to the bucket; in the runs-today version the policy waits for the public access block">
+  <rect class="box" x="20" y="85" width="140" height="50" rx="8"/><text class="label" x="90" y="115" text-anchor="middle">random_id (212)</text>
+  <path class="arrow" d="M160,110 H208"/>
+  <rect class="box-ok" x="210" y="80" width="160" height="60" rx="8"/><text class="title" x="290" y="106" text-anchor="middle">bucket (216)</text><text class="small" x="290" y="124" text-anchor="middle">force_destroy</text>
+  <path class="arrow" d="M370,95 C400,60 410,45 438,42"/><path class="arrow" d="M370,110 H438"/><path class="arrow" d="M370,125 C400,160 410,175 438,178"/>
+  <rect class="box" x="440" y="22" width="300" height="40" rx="8"/><text class="label" x="590" y="47" text-anchor="middle">website configuration (221)</text>
+  <rect class="box-warn" x="440" y="90" width="300" height="40" rx="8"/><text class="label" x="590" y="115" text-anchor="middle">public access block, all false (228)</text>
+  <rect class="box-warn" x="440" y="158" width="300" height="40" rx="8"/><text class="label" x="590" y="183" text-anchor="middle">bucket policy: public read (236)</text>
+  <path class="arrow-accent dashed" d="M590,130 V156"/>
+  <text class="small accent" x="600" y="148">Runs today: depends_on</text>
+</svg>
+<figcaption>Four bucket settings, all pointing at the bucket. <strong>In the video's file nothing orders the policy after
+the public access block</strong>, so Terraform may create them in parallel; the "Runs today" file adds a
+<code>depends_on</code>.</figcaption>
+</figure>
+
+<h4>Runs today: what changed in main.tf and why</h4>
+<p>Compare the two complete files above. Four lines differ:</p>
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What changed &amp; why</th></tr>
+<tr><td>5</td><td><code>version = "~&gt; 6.0"</code></td><td>AWS provider 6.x instead of 5.x. We tested it: with provider 5.100.0
+(the last 5.x), <code>terraform validate</code> rejects the new runtime with
+<code>expected runtime to be one of [… "python3.13" "nodejs22.x"], got python3.14</code>. Provider 6.x knows the current
+runtimes.</td></tr>
+<tr><td>82</td><td><code>source_dir = "${path.module}/../lambda"</code></td><td>Relative to the <code>.tf</code> file instead of
+the terminal's current folder, so the zip is right even if you run Terraform with <code>-chdir</code>.</td></tr>
+<tr><td>91</td><td><code>runtime = "python3.14"</code></td><td>A supported Python runtime (on 2026-12-15 AWS lists python3.11 to
+python3.15, with Python 3.14 supported until mid-2029). Python 3.9 is gone from the list, and
+<code>apply</code> would fail when creating the function. The Python code itself needs no change.</td></tr>
+<tr><td>248-249</td><td><code>depends_on = [aws_s3_bucket_public_access_block.frontend_public_access]</code></td><td>Create the
+public bucket policy only after Block Public Access is switched off. Created in parallel, S3 can reject the policy with
+<code>AccessDenied … because public policies are blocked by the BlockPublicPolicy block public access setting</code>; a second
+<code>apply</code> would then succeed. The order removes the race.</td></tr>
+</table></div>
+
+<div class="callout ok"><strong>What you should see.</strong> In the <code>terraform</code> folder,
+<code>terraform fmt -check</code> prints nothing and <code>terraform validate</code> prints
+<code>Success! The configuration is valid.</code> (after <code>terraform init</code>). Both commands are safe: they read
+your files and need no AWS credentials. We ran them on both versions.</div>
+
+<h3>Lecture 20 · Exposing Useful Outputs After Deployment</h3>
+<p>A short lecture. After deployment you want a few facts printed in the terminal: the API's URL (to put in the web page),
+the function's and bucket's names (to find them in the console), and the website address. That is the job of
+<code>outputs.tf</code>. The presenter scrolls through <code>main.tf</code> to show where each value comes from.</p>
+
+<pre data-file="terraform/outputs.tf" data-lang="text" data-tag="complete file · as in the video"><code>output "api_gateway_url" {
+  description = "The invoke URL of the deployed API"
+  value       = aws_api_gateway_stage.stage.invoke_url
+}
+
+output "lambda_function_name" {
+  description = "The name of the Lambda function"
+  value       = aws_lambda_function.image_analyzer_lambda.function_name
+}
+
+output "frontend_bucket_name" {
+  description = "The name of the S3 bucket hosting the frontend"
+  value       = aws_s3_bucket.frontend_bucket.bucket
+}
+
+output "frontend_website_endpoint" {
+  description = "The website endpoint of the frontend S3 bucket"
+  value       = aws_s3_bucket_website_configuration.frontend_website.website_endpoint
+}</code></pre>
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-4</td><td><code>output "api_gateway_url"</code>, <code>value = aws_api_gateway_stage.stage.invoke_url</code></td><td>The stage's
+<a class="term" href="glossary.html#invoke-url">invoke URL</a>, ending in <code>/v1</code> (the stage name). You add
+<code>/analyze</code> yourself.</td></tr>
+<tr><td>6-9</td><td><code>output "lambda_function_name"</code></td><td>The function's name, read from the resource
+(<code>ai-image-analyzer-function</code>).</td></tr>
+<tr><td>11-14</td><td><code>output "frontend_bucket_name"</code></td><td>The bucket's full name with its random suffix, which you
+need to find the bucket and upload the page.</td></tr>
+<tr><td>16-19</td><td><code>output "frontend_website_endpoint"</code></td><td>The <a class="term" href="glossary.html#website-endpoint">website
+endpoint</a>, without <code>http://</code> in front.</td></tr>
+<tr><td>2, 7, 12, 17</td><td><code>description = "…"</code></td><td>Optional notes for humans.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 220" role="img" aria-label="Outputs known before apply (function name and bucket name come from your variables and the random id) versus values only known after apply (invoke URL and website endpoint come from AWS)">
+  <rect class="zone" x="15" y="15" width="350" height="190" rx="8"/>
+  <text class="title" x="190" y="40" text-anchor="middle">Built from your files</text>
+  <rect class="box" x="35" y="60" width="310" height="40" rx="8"/><text class="mono" x="190" y="85" text-anchor="middle">lambda_function_name</text>
+  <rect class="box" x="35" y="110" width="310" height="40" rx="8"/><text class="mono" x="190" y="135" text-anchor="middle">frontend_bucket_name</text>
+  <text class="small" x="190" y="180" text-anchor="middle">project_name + fixed text (+ random suffix)</text>
+  <rect class="zone" x="395" y="15" width="350" height="190" rx="8"/>
+  <text class="title" x="570" y="40" text-anchor="middle">Known only after apply</text>
+  <rect class="box-info" x="415" y="60" width="310" height="40" rx="8"/><text class="mono" x="570" y="85" text-anchor="middle">api_gateway_url</text>
+  <rect class="box-info" x="415" y="110" width="310" height="40" rx="8"/><text class="mono" x="570" y="135" text-anchor="middle">frontend_website_endpoint</text>
+  <text class="small" x="570" y="180" text-anchor="middle">AWS assigns the API ID and the endpoint</text>
+</svg>
+<figcaption>The presenter's point about timing: <strong>some values exist only once AWS has created the resource</strong>,
+which is exactly why outputs are useful. <code>plan</code> shows them as "(known after apply)".</figcaption>
+</figure>
+
+<h3>Lecture 21 · Inside the Backend Function</h3>
+<p>Now the brain. The presenter creates the Python file inside <code>lambda/</code>, pastes the code from the resources and
+explains it. He says the file name does not matter; it does: the handler setting in <code>main.tf</code> line 90 is
+<code>image_analyzer.lambda_handler</code>, so the file must be <code>image_analyzer.py</code>.</p>
+
+<pre data-file="lambda/image_analyzer.py" data-lang="py" data-tag="complete file · as in the video, runs today"><code>import json
+import boto3
+import base64
+
+
+rekognition = boto3.client("rekognition")
+bedrock_runtime = boto3.client("bedrock-runtime")
+
+
+def lambda_handler(event, context):
+
+    cors_headers = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "Content-Type",
+        "Access-Control-Allow-Methods": "OPTIONS,POST"
+    }
+
+    try:
+        
+        body = json.loads(event.get("body", "{}"))
+        image_base64 = body.get("image")
+
+        if not image_base64:
+            return {
+                "statusCode": 400,
+                "headers": cors_headers,
+                "body": json.dumps({"error": "No image provided"})
+            }
+
+        image_bytes = base64.b64decode(image_base64)
+
+        
+        rekognition_response = rekognition.detect_labels(
+            Image={"Bytes": image_bytes},
+            MaxLabels=10,
+            MinConfidence=80
+        )
+
+        labels = [label["Name"] for label in rekognition_response["Labels"]]
+
+        if not labels:
+            return {
+                "statusCode": 200,
+                "headers": cors_headers,
+                "body": json.dumps({
+                    "labels": [],
+                    "description": "No labels detected."
+                })
+            }
+
+        
+        prompt = (
+            f"Based on these labels: {', '.join(labels)}. "
+            f"Generate ONE clear and natural English sentence describing the image."
+        )
+
+        
+        bedrock_payload = {
+            "prompt": prompt,
+            "max_tokens": 100,
+            "temperature": 0.5,
+            "top_p": 0.9
+        }
+
+        bedrock_response = bedrock_runtime.invoke_model(
+            body=json.dumps(bedrock_payload),
+            modelId="mistral.mistral-small-2402-v1:0",
+            contentType="application/json",
+            accept="application/json"
+        )
+
+        response_body = json.loads(
+            bedrock_response["body"].read()
+        )
+
+        description = response_body["outputs"][0]["text"].strip()
+
+        
+        return {
+            "statusCode": 200,
+            "headers": cors_headers,
+            "body": json.dumps({
+                "labels": labels,
+                "description": description
+            })
+        }
+
+    except Exception as e:
+        print("ERROR:", str(e))
+
+        return {
+            "statusCode": 500,
+            "headers": cors_headers,
+            "body": json.dumps({
+                "error": str(e)
+            })
+        }</code></pre>
+
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>import json</code></td><td>Converts between Python dictionaries and JSON text, the format of the
+request and response bodies. The presenter: a dictionary and JSON look alike, but the API needs the text form.</td></tr>
+<tr><td>2</td><td><code>import boto3</code></td><td><a class="term" href="glossary.html#boto3">boto3</a>, the AWS
+<a class="term" href="glossary.html#sdk">SDK</a> for Python, "a remote control for AWS". It is already installed in
+Lambda's Python runtime, which is why the zip contains only this file.</td></tr>
+<tr><td>3</td><td><code>import base64</code></td><td>Decodes the image, which arrives as <a class="term" href="glossary.html#base64">base64</a>
+text because JSON cannot carry raw bytes.</td></tr>
+<tr><td>6</td><td><code>rekognition = boto3.client("rekognition")</code></td><td>A client for Rekognition. Created outside the
+handler, so Lambda creates it once per container and reuses it for later requests (faster).</td></tr>
+<tr><td>7</td><td><code>bedrock_runtime = boto3.client("bedrock-runtime")</code></td><td>A client for Bedrock's runtime API, the
+one that runs models (<code>bedrock</code> without <code>-runtime</code> is for managing models). Region: the function's own,
+<code>us-east-1</code>.</td></tr>
+<tr><td>10</td><td><code>def lambda_handler(event, context):</code></td><td>The entry point Lambda calls. <code>event</code> = the
+request API Gateway passed on (proxy format); <code>context</code> = runtime information (request ID, time left), unused
+here.</td></tr>
+<tr><td>12-16</td><td><code>cors_headers = {…}</code></td><td>CORS headers added to every answer. Without
+<code>Access-Control-Allow-Origin</code> the browser would block the page from reading the result, even a successful one.</td></tr>
+<tr><td>18</td><td><code>try:</code></td><td>Any error below jumps to the <code>except</code> at line 88 and becomes a 500 answer.</td></tr>
+<tr><td>20</td><td><code>body = json.loads(event.get("body", "{}"))</code></td><td>With the proxy integration, the request body
+is a JSON <em>string</em> in <code>event["body"]</code>; <code>json.loads</code> turns it into a dictionary such as
+<code>{"image": "iVBORw0…"}</code>.</td></tr>
+<tr><td>21</td><td><code>image_base64 = body.get("image")</code></td><td>The base64 text of the image, or <code>None</code> if the key is
+missing.</td></tr>
+<tr><td>23-28</td><td><code>if not image_base64: return {"statusCode": 400, …}</code></td><td>No image: answer
+<a class="term" href="glossary.html#status-code">status</a> 400 (the client's mistake) with an error message. Note the
+proxy format: <code>body</code> must be a string, hence <code>json.dumps</code>.</td></tr>
+<tr><td>30</td><td><code>image_bytes = base64.b64decode(image_base64)</code></td><td>Back from text to the original image bytes,
+which is what Rekognition wants.</td></tr>
+<tr><td>33-37</td><td><code>rekognition.detect_labels(Image={"Bytes": image_bytes}, MaxLabels=10, MinConfidence=80)</code></td><td>Asks
+Rekognition for at most 10 labels with a <a class="term" href="glossary.html#confidence">confidence</a> of at least 80%. The
+image is sent directly as bytes (max 5 MB); the alternative is <code>{"S3Object": …}</code> for images stored in S3.</td></tr>
+<tr><td>39</td><td><code>labels = [label["Name"] for label in rekognition_response["Labels"]]</code></td><td>Keeps only the names
+from the response (which also contains confidence, categories, bounding boxes…), giving a clean list like
+<code>["Dog", "Ball", "Grass"]</code>.</td></tr>
+<tr><td>41-49</td><td><code>if not labels: return {"statusCode": 200, … "No labels detected."}</code></td><td>Nothing above 80%: a
+normal answer (200) with an empty list, and Bedrock is not called (no cost).</td></tr>
+<tr><td>52-55</td><td><code>prompt = (f"Based on these labels: …" f"Generate ONE clear …")</code></td><td>The <a class="term" href="glossary.html#prompt">prompt</a>:
+the labels joined with commas give the model its context; the instruction asks for one English sentence. Two f-strings next
+to each other are joined into one string.</td></tr>
+<tr><td>58-63</td><td><code>bedrock_payload = {"prompt": …, "max_tokens": 100, "temperature": 0.5, "top_p": 0.9}</code></td><td>The
+request body in Mistral's format. <code>max_tokens</code> caps the answer at 100 <a class="term" href="glossary.html#token">tokens</a>;
+<a class="term" href="glossary.html#temperature">temperature</a> 0.5 is a middle setting between strict and creative (his
+words); <a class="term" href="glossary.html#top-p">top_p</a> 0.9 ignores the least likely words.</td></tr>
+<tr><td>65-70</td><td><code>bedrock_runtime.invoke_model(body=…, modelId="mistral.mistral-small-2402-v1:0", …)</code></td><td><a class="term" href="glossary.html#invoke-model">InvokeModel</a>:
+sends the JSON body to Mistral Small (24.02). <code>contentType</code> describes what we send, <code>accept</code> what we want
+back; both JSON.</td></tr>
+<tr><td>72-74</td><td><code>response_body = json.loads(bedrock_response["body"].read())</code></td><td>The response body is a
+stream; <code>.read()</code> gets the bytes and <code>json.loads</code> parses them.</td></tr>
+<tr><td>76</td><td><code>description = response_body["outputs"][0]["text"].strip()</code></td><td>Mistral's answers come as
+<code>{"outputs": [{"text": "…", "stop_reason": "stop"}]}</code>; take the first text and remove surrounding spaces and line
+breaks.</td></tr>
+<tr><td>79-86</td><td><code>return {"statusCode": 200, "headers": cors_headers, "body": json.dumps({"labels": …, "description": …})}</code></td><td>The
+success answer. API Gateway turns it into an HTTP 200 response whose body the page reads.</td></tr>
+<tr><td>88-89</td><td><code>except Exception as e: print("ERROR:", str(e))</code></td><td>Any error (bad JSON, bad base64, missing
+permission, model access…) is printed to CloudWatch Logs.</td></tr>
+<tr><td>91-97</td><td><code>return {"statusCode": 500, … {"error": str(e)}}</code></td><td>The error message goes back to the page,
+which shows "An error occurred: …". Handy while learning; in production you would not send internal error text to
+visitors.</td></tr>
+</table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 330" role="img" aria-label="Flowchart of lambda_handler: parse body; if no image return 400; decode; detect labels; if none return 200 with empty list; build prompt; invoke Mistral; return 200; any exception returns 500">
+  <rect class="box" x="20" y="20" width="170" height="40" rx="8"/><text class="label" x="105" y="45" text-anchor="middle">parse event body</text>
+  <path class="arrow" d="M105,60 V83"/>
+  <rect class="box-warn" x="20" y="85" width="170" height="40" rx="8"/><text class="label" x="105" y="110" text-anchor="middle">image present?</text>
+  <path class="arrow-bad" d="M190,105 H258"/><text class="small" x="224" y="98" text-anchor="middle">no</text>
+  <rect class="box-bad" x="260" y="85" width="140" height="40" rx="8"/><text class="label" x="330" y="110" text-anchor="middle">400 No image</text>
+  <path class="arrow" d="M105,125 V148"/><text class="small" x="115" y="141">yes</text>
+  <rect class="box" x="20" y="150" width="170" height="40" rx="8"/><text class="label" x="105" y="175" text-anchor="middle">b64decode</text>
+  <path class="arrow" d="M105,190 V213"/>
+  <rect class="box-ok" x="20" y="215" width="170" height="40" rx="8"/><text class="label" x="105" y="240" text-anchor="middle">detect_labels</text>
+  <path class="arrow" d="M190,235 H258"/>
+  <rect class="box-warn" x="260" y="215" width="140" height="40" rx="8"/><text class="label" x="330" y="240" text-anchor="middle">any labels?</text>
+  <path class="arrow" d="M330,215 V172"/><text class="small" x="340" y="200">no</text>
+  <rect class="box-info" x="260" y="135" width="140" height="36" rx="8"/><text class="small" x="330" y="158" text-anchor="middle">200 No labels</text>
+  <path class="arrow" d="M400,235 H448"/><text class="small" x="424" y="228" text-anchor="middle">yes</text>
+  <rect class="box" x="450" y="215" width="130" height="40" rx="8"/><text class="label" x="515" y="240" text-anchor="middle">build prompt</text>
+  <path class="arrow" d="M580,235 H608"/>
+  <rect class="box-ok" x="610" y="215" width="135" height="40" rx="8"/><text class="label" x="677" y="240" text-anchor="middle">invoke_model</text>
+  <path class="arrow" d="M677,215 V172"/>
+  <rect class="box-info" x="610" y="135" width="135" height="36" rx="8"/><text class="small" x="677" y="158" text-anchor="middle">200 labels + text</text>
+  <rect class="box-bad" x="450" y="285" width="295" height="34" rx="8"/><text class="small" x="597" y="307" text-anchor="middle">any exception anywhere: 500 + error text</text>
+</svg>
+<figcaption>The handler's three possible answers. <strong>400 means "your request was wrong", 200 is success (with or
+without labels), 500 is "something failed inside".</strong></figcaption>
+</figure>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Data changes shape: photo file becomes base64 text in JSON, becomes event body string, becomes bytes for Rekognition, becomes a list of names, becomes a prompt string, becomes Mistral JSON, becomes the description">
+  <rect class="box" x="15" y="30" width="110" height="50" rx="8"/><text class="label" x="70" y="52" text-anchor="middle">photo.jpg</text><text class="small" x="70" y="69" text-anchor="middle">bytes</text>
+  <path class="arrow" d="M125,55 H143"/>
+  <rect class="box" x="145" y="30" width="140" height="50" rx="8"/><text class="small" x="215" y="52" text-anchor="middle">{"image":"iVBOR..."}</text><text class="small" x="215" y="69" text-anchor="middle">browser JSON</text>
+  <path class="arrow" d="M285,55 H303"/>
+  <rect class="box" x="305" y="30" width="140" height="50" rx="8"/><text class="small" x="375" y="52" text-anchor="middle">event["body"]</text><text class="small" x="375" y="69" text-anchor="middle">a string</text>
+  <path class="arrow" d="M445,55 H463"/>
+  <rect class="box-ok" x="465" y="30" width="130" height="50" rx="8"/><text class="small" x="530" y="52" text-anchor="middle">image_bytes</text><text class="small" x="530" y="69" text-anchor="middle">to Rekognition</text>
+  <path class="arrow" d="M595,55 H613"/>
+  <rect class="box" x="615" y="30" width="130" height="50" rx="8"/><text class="small" x="680" y="52" text-anchor="middle">["Dog","Ball"]</text><text class="small" x="680" y="69" text-anchor="middle">labels</text>
+  <path class="arrow" d="M680,80 C680,120 640,130 600,140"/>
+  <rect class="box" x="380" y="125" width="220" height="50" rx="8"/><text class="small" x="490" y="147" text-anchor="middle">"Based on these labels: ..."</text><text class="small" x="490" y="164" text-anchor="middle">prompt</text>
+  <path class="arrow" d="M380,150 H342"/>
+  <rect class="box-ok" x="150" y="125" width="190" height="50" rx="8"/><text class="small" x="245" y="147" text-anchor="middle">{"outputs":[{"text":...}]}</text><text class="small" x="245" y="164" text-anchor="middle">Mistral JSON</text>
+  <path class="arrow" d="M150,150 C110,150 90,180 90,195"/>
+  <rect class="box-info" x="15" y="197" width="330" height="40" rx="8"/><text class="small" x="180" y="222" text-anchor="middle">{"labels":[...],"description":"A dog ..."}</text>
+</svg>
+<figcaption>Follow one request through every conversion the code does. <strong>Most of the handler is unpacking and
+repacking data</strong>; the two AI calls are three lines each.</figcaption>
+</figure>
+
+<p>What the two services send back (shortened; real responses have more fields):</p>
+<pre data-lang="json" data-tag="illustrative · DetectLabels response, shortened"><code>{
+  "Labels": [
+    {"Name": "Dog",  "Confidence": 98.4, "Parents": [{"Name": "Animal"}]},
+    {"Name": "Ball", "Confidence": 91.2, "Parents": []}
+  ],
+  "LabelModelVersion": "3.0"
+}</code></pre>
+<pre data-lang="json" data-tag="illustrative · Mistral response body on Bedrock"><code>{"outputs": [{"text": " A dog is playing with a ball on the grass.", "stop_reason": "stop"}]}</code></pre>
+
+<p>In the second half of the lecture the presenter opens the Bedrock console to show where the model ID comes from:</p>
+<ol class="steps">
+<li>Search <strong>Bedrock</strong> in the console and open <strong>Model catalog</strong>.</li>
+<li>Filter by provider or search <strong>Mistral</strong>. The catalog shows each model's ID, maximum tokens and price.</li>
+<li>Open <strong>Mistral Small (24.02)</strong> and copy its model ID, <code>mistral.mistral-small-2402-v1:0</code>.</li>
+</ol>
+<p>He notes that Amazon's Titan text models no longer appear (only Titan embedding and image models), that Claude models
+require a form with company details first and are expensive, that Llama may need a form too, and that Mistral is therefore
+"the safest choice": nothing to request.</p>
+
+<div class="callout warn"><strong>Video vs docs: Bedrock access today.</strong>
+<ul>
+<li><strong>Model access.</strong> Older tutorials (and the video's habits) assume you must request model access first. In
+commercial regions most serverless models are now enabled automatically the first time you invoke them; the old
+<em>Model access</em> page applies only to GovCloud. Mistral models are not sold through AWS Marketplace, so the Lambda role
+needs nothing beyond <code>bedrock:InvokeModel</code>.</li>
+<li><strong>Claude.</strong> Anthropic models older than Claude Opus 4.7 need a one-time "first time use" form per account
+(company name, website, use case; a GitHub profile works for students). Access is usually granted right after submitting,
+not after 24-48 hours as the presenter guesses, although it can stay pending for a while.</li>
+<li><strong>Model size.</strong> He calls Mistral Small "a 1 or 3 billion parameter model". Mistral did not publish its size;
+it is not a tiny 1-3B model (later open-weight Mistral Small versions have 22-24 billion parameters).</li>
+<li><strong>Is the model still there?</strong> On 2026-12-15 Mistral Small 24.02 is not on Bedrock's legacy or end-of-life
+list. Models do get retired: if <code>invoke_model</code> ever fails with a "model not found / end of life" error, pick
+another model in the catalog and change line 67 (and the request format, which is per model family).</li>
+</ul></div>
+
+<p>We ran the handler on our computer with fake answers instead of real AWS calls (botocore's
+<a class="term" href="glossary.html#stubber">Stubber</a> checks every parameter the code sends and returns the queued
+answer). The test script is part of the Project Build page; here is its real output:</p>
+<pre data-file="output of tests/run_lambda.py" data-lang="text" data-tag="real output, 6 runs"><code>--- 1. happy path: labels -&gt; sentence
+statusCode: 200
+headers: {'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Allow-Methods': 'OPTIONS,POST'}
+body: {"labels": ["Dog", "Ball", "Grass"], "description": "A dog is playing with a ball on the grass."}
+--- 2. no image in the body -&gt; 400
+statusCode: 400
+headers: {'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Allow-Methods': 'OPTIONS,POST'}
+body: {"error": "No image provided"}
+--- 3. Rekognition finds nothing above 80% -&gt; 200, no Bedrock call
+statusCode: 200
+headers: {'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Allow-Methods': 'OPTIONS,POST'}
+body: {"labels": [], "description": "No labels detected."}
+--- 4. Bedrock refuses (no model access) -&gt; 500 with the AWS message
+ERROR: An error occurred (AccessDeniedException) when calling the InvokeModel operation: You don't have access to the model with the specified model ID.
+statusCode: 500
+headers: {'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Allow-Methods': 'OPTIONS,POST'}
+body: {"error": "An error occurred (AccessDeniedException) when calling the InvokeModel operation: You don't have access to the model with the specified model ID."}
+--- 5. request without a body (API Gateway sends body: null) -&gt; 500
+ERROR: the JSON object must be str, bytes or bytearray, not NoneType
+statusCode: 500
+headers: {'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Allow-Methods': 'OPTIONS,POST'}
+body: {"error": "the JSON object must be str, bytes or bytearray, not NoneType"}
+--- 6. body is not base64 -&gt; 500
+ERROR: Invalid base64-encoded string: number of data characters (9) cannot be 1 more than a multiple of 4
+statusCode: 500
+headers: {'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Allow-Methods': 'OPTIONS,POST'}
+body: {"error": "Invalid base64-encoded string: number of data characters (9) cannot be 1 more than a multiple of 4"}
+
+all 6 runs behaved as expected</code></pre>
+<div class="table-wrap"><table class="lines"><tr><th>Run</th><th>Case</th><th>What it shows</th></tr>
+<tr><td>1</td><td>labels Dog, Ball, Grass</td><td>The happy path; also proves the exact parameters
+(<code>MaxLabels=10</code>, <code>MinConfidence=80</code>, the prompt text, the model ID) because Stubber rejects any
+difference. <code>.strip()</code> removed the leading space and trailing newline.</td></tr>
+<tr><td>2</td><td><code>{}</code></td><td>400 "No image provided".</td></tr>
+<tr><td>3</td><td>no labels</td><td>200 with an empty list; Bedrock was not called.</td></tr>
+<tr><td>4</td><td><code>AccessDeniedException</code> from Bedrock</td><td>What you would see if the role lacked
+<code>bedrock:InvokeModel</code>: the page shows the AWS message.</td></tr>
+<tr><td>5</td><td><code>body: null</code></td><td>A POST with no body: <code>event.get("body", "{}")</code> returns
+<code>None</code> (the key exists), so <code>json.loads(None)</code> fails and the answer is 500, not 400. A small bug; the page
+always sends a body, so you will not see it in the browser.</td></tr>
+<tr><td>6</td><td>invalid base64</td><td>500 with the decoding error.</td></tr>
+</table></div>
+
+<div class="callout warn"><strong>Common mistakes.</strong>
+<ul>
+<li>File named <code>ai_image_analyzer.py</code> (the presenter's first suggestion) while the handler says
+<code>image_analyzer</code>: every call fails with <code>Runtime.ImportModuleError</code>.</li>
+<li>Big photos: API Gateway accepts up to 10 MB, Lambda's request payload up to 6 MB, and Rekognition's <code>Bytes</code> up to
+5 MB. Base64 adds about a third, so keep test photos under about 4 MB.</li>
+<li>Typo in the model ID: <code>ValidationException: The provided model identifier is invalid.</code></li>
+</ul></div>
+
+<h3>Lecture 22 · Shipping the Frontend and Going Live</h3>
+<p>The last lecture adds the web page and deploys. The presenter does not explain <code>index.html</code> because it is plain
+web development; he generated it with Claude Sonnet 4.5, asking for a single HTML file with its CSS and JavaScript inside
+(no separate files, since it is only for testing) and giving the Terraform and Lambda code as reference. The only line you
+must change is the API endpoint. The complete page:</p>
+
+<pre data-file="frontend/index.html" data-lang="html" data-tag="complete file · API address replaced by the placeholder"><code>&lt;!DOCTYPE html&gt;
+&lt;html lang="en"&gt;
+&lt;head&gt;
+    &lt;meta charset="UTF-8"&gt;
+    &lt;meta name="viewport" content="width=device-width, initial-scale=1.0"&gt;
+    &lt;title&gt;VISIO — AI Image Analyzer&lt;/title&gt;
+    &lt;link rel="preconnect" href="https://fonts.googleapis.com"&gt;
+    &lt;link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;700&amp;family=DM+Sans:wght@300;400;500&amp;display=swap" rel="stylesheet"&gt;
+    &lt;style&gt;
+        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+        :root {
+            --bg: #070b14;
+            --surface: rgba(255,255,255,0.04);
+            --surface-hover: rgba(255,255,255,0.08);
+            --border: rgba(255,255,255,0.08);
+            --accent: #c9a96e;
+            --accent2: #6ec9c0;
+            --text: #e8e4de;
+            --muted: rgba(232,228,222,0.45);
+            --glow: rgba(201,169,110,0.15);
+        }
+
+        body {
+            font-family: 'DM Sans', sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 40px 20px;
+            overflow-x: hidden;
+        }
+
+        /* Animated background */
+        body::before {
+            content: '';
+            position: fixed;
+            inset: 0;
+            background:
+                radial-gradient(ellipse 80% 50% at 20% 20%, rgba(201,169,110,0.07) 0%, transparent 60%),
+                radial-gradient(ellipse 60% 40% at 80% 80%, rgba(110,201,192,0.06) 0%, transparent 60%),
+                radial-gradient(ellipse 40% 60% at 60% 30%, rgba(255,255,255,0.02) 0%, transparent 50%);
+            pointer-events: none;
+            animation: bgPulse 8s ease-in-out infinite alternate;
+        }
+
+        @keyframes bgPulse {
+            from { opacity: 0.7; }
+            to { opacity: 1; }
+        }
+
+        /* Floating orbs */
+        .orb {
+            position: fixed;
+            border-radius: 50%;
+            filter: blur(80px);
+            pointer-events: none;
+            animation: float 12s ease-in-out infinite;
+        }
+        .orb-1 { width: 400px; height: 400px; background: rgba(201,169,110,0.08); top: -100px; left: -100px; animation-delay: 0s; }
+        .orb-2 { width: 300px; height: 300px; background: rgba(110,201,192,0.07); bottom: -80px; right: -80px; animation-delay: -4s; }
+        .orb-3 { width: 200px; height: 200px; background: rgba(201,169,110,0.05); top: 50%; left: 70%; animation-delay: -8s; }
+
+        @keyframes float {
+            0%, 100% { transform: translate(0, 0) scale(1); }
+            33% { transform: translate(20px, -20px) scale(1.05); }
+            66% { transform: translate(-10px, 15px) scale(0.95); }
+        }
+
+        /* Grid lines */
+        .grid-overlay {
+            position: fixed;
+            inset: 0;
+            background-image:
+                linear-gradient(rgba(255,255,255,0.015) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(255,255,255,0.015) 1px, transparent 1px);
+            background-size: 60px 60px;
+            pointer-events: none;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 780px;
+            position: relative;
+            z-index: 1;
+            animation: containerReveal 0.8s cubic-bezier(0.16, 1, 0.3, 1) both;
+        }
+
+        @keyframes containerReveal {
+            from { opacity: 0; transform: translateY(30px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        /* Header */
+        header {
+            text-align: center;
+            margin-bottom: 48px;
+            animation: fadeUp 0.8s cubic-bezier(0.16, 1, 0.3, 1) 0.1s both;
+        }
+
+        .logo-line {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 16px;
+            margin-bottom: 16px;
+        }
+
+        .logo-line::before, .logo-line::after {
+            content: '';
+            height: 1px;
+            width: 60px;
+            background: linear-gradient(90deg, transparent, var(--accent));
+        }
+        .logo-line::after {
+            background: linear-gradient(90deg, var(--accent), transparent);
+        }
+
+        .logo-dot {
+            width: 8px; height: 8px;
+            border-radius: 50%;
+            background: var(--accent);
+            box-shadow: 0 0 12px var(--accent), 0 0 24px rgba(201,169,110,0.4);
+            animation: pulse 2s ease-in-out infinite;
+        }
+
+        @keyframes pulse {
+            0%, 100% { box-shadow: 0 0 12px var(--accent), 0 0 24px rgba(201,169,110,0.4); }
+            50% { box-shadow: 0 0 20px var(--accent), 0 0 40px rgba(201,169,110,0.6); }
+        }
+
+        header h1 {
+            font-family: 'Playfair Display', serif;
+            font-size: clamp(2.2rem, 5vw, 3.2rem);
+            font-weight: 700;
+            letter-spacing: 0.06em;
+            background: linear-gradient(135deg, #e8e4de 0%, var(--accent) 50%, #e8e4de 100%);
+            background-size: 200% auto;
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+            animation: shimmer 4s linear infinite;
+            margin-bottom: 12px;
+        }
+
+        @keyframes shimmer {
+            to { background-position: 200% center; }
+        }
+
+        header p {
+            color: var(--muted);
+            font-size: 0.95rem;
+            font-weight: 300;
+            letter-spacing: 0.02em;
+            max-width: 420px;
+            margin: 0 auto;
+            line-height: 1.6;
+        }
+
+        @keyframes fadeUp {
+            from { opacity: 0; transform: translateY(20px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        /* Card */
+        .card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 20px;
+            padding: 36px;
+            backdrop-filter: blur(20px);
+            -webkit-backdrop-filter: blur(20px);
+            transition: border-color 0.3s;
+            animation: fadeUp 0.8s cubic-bezier(0.16, 1, 0.3, 1) 0.2s both;
+        }
+
+        .card:hover {
+            border-color: rgba(201,169,110,0.2);
+        }
+
+        /* Upload area */
+        .upload-area {
+            margin-bottom: 24px;
+        }
+
+        #imageUpload { display: none; }
+
+        #uploadLabel {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 12px;
+            padding: 48px 32px;
+            border: 1px dashed rgba(201,169,110,0.3);
+            border-radius: 14px;
+            cursor: pointer;
+            background: rgba(201,169,110,0.03);
+            margin-bottom: 20px;
+            transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+            position: relative;
+            overflow: hidden;
+        }
+
+        #uploadLabel::before {
+            content: '';
+            position: absolute;
+            inset: 0;
+            background: radial-gradient(ellipse at center, rgba(201,169,110,0.08), transparent 70%);
+            opacity: 0;
+            transition: opacity 0.3s;
+        }
+
+        #uploadLabel:hover {
+            border-color: rgba(201,169,110,0.6);
+            background: rgba(201,169,110,0.06);
+            transform: translateY(-2px);
+        }
+
+        #uploadLabel:hover::before { opacity: 1; }
+
+        .upload-icon {
+            width: 52px;
+            height: 52px;
+            color: var(--accent);
+            transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+        }
+
+        #uploadLabel:hover .upload-icon { transform: translateY(-4px) scale(1.1); }
+
+        #uploadLabel .upload-title {
+            font-size: 1.1rem;
+            font-weight: 500;
+            color: var(--text);
+        }
+
+        #uploadLabel .upload-sub {
+            font-size: 0.8rem;
+            color: var(--muted);
+            letter-spacing: 0.05em;
+            text-transform: uppercase;
+        }
+
+        #analyzeBtn {
+            width: 100%;
+            padding: 16px;
+            background: linear-gradient(135deg, var(--accent), #b8935a);
+            color: #0a0a0a;
+            border: none;
+            border-radius: 12px;
+            font-family: 'DM Sans', sans-serif;
+            font-size: 0.95rem;
+            font-weight: 500;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            cursor: pointer;
+            transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+            position: relative;
+            overflow: hidden;
+        }
+
+        #analyzeBtn::after {
+            content: '';
+            position: absolute;
+            inset: 0;
+            background: linear-gradient(135deg, rgba(255,255,255,0.2), transparent);
+            opacity: 0;
+            transition: opacity 0.3s;
+        }
+
+        #analyzeBtn:disabled {
+            background: rgba(255,255,255,0.08);
+            color: var(--muted);
+            cursor: not-allowed;
+            box-shadow: none;
+        }
+
+        #analyzeBtn:not(:disabled):hover {
+            transform: translateY(-2px);
+            box-shadow: 0 8px 30px rgba(201,169,110,0.35);
+        }
+
+        #analyzeBtn:not(:disabled):hover::after { opacity: 1; }
+        #analyzeBtn:not(:disabled):active { transform: translateY(0); }
+
+        /* Preview */
+        #preview {
+            text-align: center;
+            margin-bottom: 24px;
+        }
+
+        #imagePreview {
+            max-width: 100%;
+            max-height: 380px;
+            border-radius: 14px;
+            display: none;
+            border: 1px solid var(--border);
+            box-shadow: 0 20px 60px rgba(0,0,0,0.5);
+            animation: imageReveal 0.5s cubic-bezier(0.16, 1, 0.3, 1) both;
+        }
+
+        @keyframes imageReveal {
+            from { opacity: 0; transform: scale(0.97); }
+            to { opacity: 1; transform: scale(1); }
+        }
+
+        /* Results */
+        #results {
+            border-radius: 14px;
+            overflow: hidden;
+            background: rgba(255,255,255,0.02);
+            border: 1px solid var(--border);
+        }
+
+        #results.hidden { display: none; }
+
+        .results-header {
+            padding: 20px 24px;
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .results-header h2 {
+            font-family: 'Playfair Display', serif;
+            font-size: 1.1rem;
+            font-weight: 400;
+            color: var(--accent);
+            letter-spacing: 0.04em;
+        }
+
+        .status-dot {
+            width: 6px; height: 6px;
+            border-radius: 50%;
+            background: var(--accent2);
+            box-shadow: 0 0 8px var(--accent2);
+            animation: pulse 1.5s ease-in-out infinite;
+        }
+
+        #resultContent { display: none; }
+
+        .result-section {
+            padding: 24px;
+            border-bottom: 1px solid var(--border);
+            animation: fadeUp 0.5s cubic-bezier(0.16, 1, 0.3, 1) both;
+        }
+
+        .result-section:last-child { border-bottom: none; }
+
+        .section-label {
+            font-size: 0.7rem;
+            letter-spacing: 0.12em;
+            text-transform: uppercase;
+            color: var(--accent);
+            margin-bottom: 12px;
+            font-weight: 500;
+        }
+
+        #description {
+            font-size: 1rem;
+            line-height: 1.75;
+            color: rgba(232,228,222,0.85);
+            font-weight: 300;
+        }
+
+        #labels {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+
+        .label-tag {
+            background: rgba(201,169,110,0.1);
+            color: var(--accent);
+            border: 1px solid rgba(201,169,110,0.25);
+            padding: 6px 14px;
+            border-radius: 100px;
+            font-size: 0.8rem;
+            font-weight: 500;
+            letter-spacing: 0.03em;
+            transition: all 0.2s;
+            animation: tagPop 0.4s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+        }
+
+        .label-tag:hover {
+            background: rgba(201,169,110,0.2);
+            border-color: rgba(201,169,110,0.5);
+            transform: translateY(-1px);
+        }
+
+        @keyframes tagPop {
+            from { opacity: 0; transform: scale(0.8); }
+            to { opacity: 1; transform: scale(1); }
+        }
+
+        /* Loader */
+        .loader-wrap {
+            padding: 40px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 16px;
+        }
+
+        .loader {
+            width: 40px;
+            height: 40px;
+            position: relative;
+        }
+
+        .loader::before, .loader::after {
+            content: '';
+            position: absolute;
+            border-radius: 50%;
+            border: 2px solid transparent;
+        }
+
+        .loader::before {
+            inset: 0;
+            border-top-color: var(--accent);
+            animation: spin 0.8s linear infinite;
+        }
+
+        .loader::after {
+            inset: 6px;
+            border-top-color: var(--accent2);
+            animation: spin 1.2s linear infinite reverse;
+        }
+
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+
+        .loader-text {
+            font-size: 0.8rem;
+            color: var(--muted);
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            animation: blink 1.5s ease-in-out infinite;
+        }
+
+        @keyframes blink {
+            0%, 100% { opacity: 0.5; }
+            50% { opacity: 1; }
+        }
+
+        /* Footer */
+        footer {
+            text-align: center;
+            margin-top: 36px;
+            font-size: 0.75rem;
+            color: rgba(232,228,222,0.2);
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            animation: fadeUp 0.8s cubic-bezier(0.16, 1, 0.3, 1) 0.4s both;
+        }
+
+        /* Staggered tag animation */
+        .label-tag:nth-child(1) { animation-delay: 0.05s; }
+        .label-tag:nth-child(2) { animation-delay: 0.1s; }
+        .label-tag:nth-child(3) { animation-delay: 0.15s; }
+        .label-tag:nth-child(4) { animation-delay: 0.2s; }
+        .label-tag:nth-child(5) { animation-delay: 0.25s; }
+        .label-tag:nth-child(6) { animation-delay: 0.3s; }
+        .label-tag:nth-child(7) { animation-delay: 0.35s; }
+        .label-tag:nth-child(8) { animation-delay: 0.4s; }
+    &lt;/style&gt;
+&lt;/head&gt;
+&lt;body&gt;
+    &lt;div class="orb orb-1"&gt;&lt;/div&gt;
+    &lt;div class="orb orb-2"&gt;&lt;/div&gt;
+    &lt;div class="orb orb-3"&gt;&lt;/div&gt;
+    &lt;div class="grid-overlay"&gt;&lt;/div&gt;
+
+    &lt;div class="container"&gt;
+        &lt;header&gt;
+            &lt;div class="logo-line"&gt;
+                &lt;div class="logo-dot"&gt;&lt;/div&gt;
+            &lt;/div&gt;
+            &lt;h1&gt;VISIO&lt;/h1&gt;
+            &lt;p&gt;Upload an image to detect labels with AWS Rekognition and receive an AI-generated description from Amazon Bedrock.&lt;/p&gt;
+        &lt;/header&gt;
+
+        &lt;div class="card"&gt;
+            &lt;div class="upload-area"&gt;
+                &lt;input type="file" id="imageUpload" accept="image/png, image/jpeg"&gt;
+                &lt;label for="imageUpload" id="uploadLabel"&gt;
+                    &lt;svg class="upload-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"&gt;
+                        &lt;path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/&gt;
+                        &lt;polyline points="17 8 12 3 7 8"/&gt;
+                        &lt;line x1="12" y1="3" x2="12" y2="15"/&gt;
+                    &lt;/svg&gt;
+                    &lt;span class="upload-title"&gt;Drop your image here&lt;/span&gt;
+                    &lt;span class="upload-sub"&gt;PNG or JPEG accepted&lt;/span&gt;
+                &lt;/label&gt;
+                &lt;button id="analyzeBtn" disabled&gt;Analyze Image&lt;/button&gt;
+            &lt;/div&gt;
+
+            &lt;div id="preview"&gt;
+                &lt;img id="imagePreview" src="#" alt="Image Preview"&gt;
+            &lt;/div&gt;
+
+            &lt;div id="results" class="hidden"&gt;
+                &lt;div class="results-header"&gt;
+                    &lt;div class="status-dot"&gt;&lt;/div&gt;
+                    &lt;h2&gt;Analysis Results&lt;/h2&gt;
+                &lt;/div&gt;
+                &lt;div class="loader-wrap" id="loader"&gt;
+                    &lt;div class="loader"&gt;&lt;/div&gt;
+                    &lt;span class="loader-text"&gt;Analyzing&amp;hellip;&lt;/span&gt;
+                &lt;/div&gt;
+                &lt;div id="resultContent"&gt;
+                    &lt;div class="result-section"&gt;
+                        &lt;div class="section-label"&gt;AI Description&lt;/div&gt;
+                        &lt;p id="description"&gt;&lt;/p&gt;
+                    &lt;/div&gt;
+                    &lt;div class="result-section"&gt;
+                        &lt;div class="section-label"&gt;Detected Labels&lt;/div&gt;
+                        &lt;div id="labels"&gt;&lt;/div&gt;
+                    &lt;/div&gt;
+                &lt;/div&gt;
+            &lt;/div&gt;
+        &lt;/div&gt;
+
+        &lt;footer&gt;
+            &lt;p&gt;Built with AWS Rekognition &amp;nbsp;·&amp;nbsp; Bedrock &amp;nbsp;·&amp;nbsp; Terraform&lt;/p&gt;
+        &lt;/footer&gt;
+    &lt;/div&gt;
+
+    &lt;script&gt;
+        document.addEventListener('DOMContentLoaded', () =&gt; {
+            const imageUpload = document.getElementById('imageUpload');
+            const uploadLabel = document.getElementById('uploadLabel');
+            const analyzeBtn = document.getElementById('analyzeBtn');
+            const imagePreview = document.getElementById('imagePreview');
+            const resultsContainer = document.getElementById('results');
+            const loader = document.getElementById('loader');
+            const resultContent = document.getElementById('resultContent');
+            const descriptionEl = document.getElementById('description');
+            const labelsEl = document.getElementById('labels');
+
+            const API_ENDPOINT = 'YOUR_API_GATEWAY_INVOKE_URL';
+
+            let base64Image = null;
+
+            imageUpload.addEventListener('change', (event) =&gt; {
+                const file = event.target.files[0];
+                if (file) {
+                    const reader = new FileReader();
+                    reader.onload = (e) =&gt; {
+                        imagePreview.src = e.target.result;
+                        imagePreview.style.display = 'block';
+                        // Reset animation
+                        imagePreview.style.animation = 'none';
+                        imagePreview.offsetHeight;
+                        imagePreview.style.animation = '';
+                        uploadLabel.querySelector('.upload-title').textContent = file.name;
+                        uploadLabel.querySelector('.upload-sub').textContent = 'Ready to analyze';
+                        analyzeBtn.disabled = false;
+                    };
+                    reader.readAsDataURL(file);
+
+                    const readerForBase64 = new FileReader();
+                    readerForBase64.onload = (e) =&gt; {
+                        base64Image = e.target.result.split(',')[1];
+                    };
+                    readerForBase64.readAsDataURL(file);
+                }
+            });
+
+            analyzeBtn.addEventListener('click', async () =&gt; {
+                if (!base64Image || API_ENDPOINT === 'YOUR_API_GATEWAY_INVOKE_URL') {
+                    alert('Please select an image first or configure the API endpoint.');
+                    return;
+                }
+
+                resultsContainer.classList.remove('hidden');
+                loader.style.display = 'flex';
+                resultContent.style.display = 'none';
+                descriptionEl.textContent = '';
+                labelsEl.innerHTML = '';
+
+                try {
+                    const response = await fetch(API_ENDPOINT, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ image: base64Image }),
+                    });
+
+                    if (!response.ok) {
+                        const errorData = await response.json();
+                        throw new Error(errorData.error || `HTTP error! status: ${response.status}`);
+                    }
+
+                    const data = await response.json();
+
+                    descriptionEl.textContent = data.description;
+                    data.labels.forEach((label, i) =&gt; {
+                        const labelTag = document.createElement('div');
+                        labelTag.className = 'label-tag';
+                        labelTag.textContent = label;
+                        labelTag.style.animationDelay = `${i * 0.05}s`;
+                        labelsEl.appendChild(labelTag);
+                    });
+
+                } catch (error) {
+                    console.error('Error:', error);
+                    descriptionEl.textContent = `An error occurred: ${error.message}`;
+                } finally {
+                    loader.style.display = 'none';
+                    resultContent.style.display = 'block';
+                }
+            });
+        });
+    &lt;/script&gt;
+&lt;/body&gt;
+&lt;/html&gt;</code></pre>
+
+<p>The parts that matter for the app are the visible elements and the script at the bottom:</p>
+<pre data-file="frontend/index.html" data-lang="html" data-tag="lines 472-531 · the visible page"><code>&lt;body&gt;
+    &lt;div class="orb orb-1"&gt;&lt;/div&gt;
+    &lt;div class="orb orb-2"&gt;&lt;/div&gt;
+    &lt;div class="orb orb-3"&gt;&lt;/div&gt;
+    &lt;div class="grid-overlay"&gt;&lt;/div&gt;
+
+    &lt;div class="container"&gt;
+        &lt;header&gt;
+            &lt;div class="logo-line"&gt;
+                &lt;div class="logo-dot"&gt;&lt;/div&gt;
+            &lt;/div&gt;
+            &lt;h1&gt;VISIO&lt;/h1&gt;
+            &lt;p&gt;Upload an image to detect labels with AWS Rekognition and receive an AI-generated description from Amazon Bedrock.&lt;/p&gt;
+        &lt;/header&gt;
+
+        &lt;div class="card"&gt;
+            &lt;div class="upload-area"&gt;
+                &lt;input type="file" id="imageUpload" accept="image/png, image/jpeg"&gt;
+                &lt;label for="imageUpload" id="uploadLabel"&gt;
+                    &lt;svg class="upload-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"&gt;
+                        &lt;path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/&gt;
+                        &lt;polyline points="17 8 12 3 7 8"/&gt;
+                        &lt;line x1="12" y1="3" x2="12" y2="15"/&gt;
+                    &lt;/svg&gt;
+                    &lt;span class="upload-title"&gt;Drop your image here&lt;/span&gt;
+                    &lt;span class="upload-sub"&gt;PNG or JPEG accepted&lt;/span&gt;
+                &lt;/label&gt;
+                &lt;button id="analyzeBtn" disabled&gt;Analyze Image&lt;/button&gt;
+            &lt;/div&gt;
+
+            &lt;div id="preview"&gt;
+                &lt;img id="imagePreview" src="#" alt="Image Preview"&gt;
+            &lt;/div&gt;
+
+            &lt;div id="results" class="hidden"&gt;
+                &lt;div class="results-header"&gt;
+                    &lt;div class="status-dot"&gt;&lt;/div&gt;
+                    &lt;h2&gt;Analysis Results&lt;/h2&gt;
+                &lt;/div&gt;
+                &lt;div class="loader-wrap" id="loader"&gt;
+                    &lt;div class="loader"&gt;&lt;/div&gt;
+                    &lt;span class="loader-text"&gt;Analyzing&amp;hellip;&lt;/span&gt;
+                &lt;/div&gt;
+                &lt;div id="resultContent"&gt;
+                    &lt;div class="result-section"&gt;
+                        &lt;div class="section-label"&gt;AI Description&lt;/div&gt;
+                        &lt;p id="description"&gt;&lt;/p&gt;
+                    &lt;/div&gt;
+                    &lt;div class="result-section"&gt;
+                        &lt;div class="section-label"&gt;Detected Labels&lt;/div&gt;
+                        &lt;div id="labels"&gt;&lt;/div&gt;
+                    &lt;/div&gt;
+                &lt;/div&gt;
+            &lt;/div&gt;
+        &lt;/div&gt;
+
+        &lt;footer&gt;
+            &lt;p&gt;Built with AWS Rekognition &amp;nbsp;·&amp;nbsp; Bedrock &amp;nbsp;·&amp;nbsp; Terraform&lt;/p&gt;
+        &lt;/footer&gt;
+    &lt;/div&gt;</code></pre>
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>473-476</td><td><code>&lt;div class="orb …"&gt;</code>, <code>grid-overlay</code></td><td>Decoration only (blurred glowing circles
+and a faint grid).</td></tr>
+<tr><td>489</td><td><code>&lt;input type="file" id="imageUpload" accept="image/png, image/jpeg"&gt;</code></td><td>The hidden file picker,
+limited to PNG and JPEG, the formats Rekognition accepts.</td></tr>
+<tr><td>490-498</td><td><code>&lt;label for="imageUpload" id="uploadLabel"&gt;</code></td><td>The big dashed drop zone; clicking a
+label opens its file input.</td></tr>
+<tr><td>499</td><td><code>&lt;button id="analyzeBtn" disabled&gt;</code></td><td>Disabled until a photo is chosen.</td></tr>
+<tr><td>503</td><td><code>&lt;img id="imagePreview"&gt;</code></td><td>Shows the chosen photo.</td></tr>
+<tr><td>506-525</td><td><code>&lt;div id="results" class="hidden"&gt;</code></td><td>The results card: a spinner
+(<code>#loader</code>), then the AI description (<code>#description</code>) and the label tags (<code>#labels</code>).</td></tr>
+</table></div>
+
+<pre data-file="frontend/index.html" data-lang="html" data-tag="lines 533-618 · the script"><code>    &lt;script&gt;
+        document.addEventListener('DOMContentLoaded', () =&gt; {
+            const imageUpload = document.getElementById('imageUpload');
+            const uploadLabel = document.getElementById('uploadLabel');
+            const analyzeBtn = document.getElementById('analyzeBtn');
+            const imagePreview = document.getElementById('imagePreview');
+            const resultsContainer = document.getElementById('results');
+            const loader = document.getElementById('loader');
+            const resultContent = document.getElementById('resultContent');
+            const descriptionEl = document.getElementById('description');
+            const labelsEl = document.getElementById('labels');
+
+            const API_ENDPOINT = 'YOUR_API_GATEWAY_INVOKE_URL';
+
+            let base64Image = null;
+
+            imageUpload.addEventListener('change', (event) =&gt; {
+                const file = event.target.files[0];
+                if (file) {
+                    const reader = new FileReader();
+                    reader.onload = (e) =&gt; {
+                        imagePreview.src = e.target.result;
+                        imagePreview.style.display = 'block';
+                        // Reset animation
+                        imagePreview.style.animation = 'none';
+                        imagePreview.offsetHeight;
+                        imagePreview.style.animation = '';
+                        uploadLabel.querySelector('.upload-title').textContent = file.name;
+                        uploadLabel.querySelector('.upload-sub').textContent = 'Ready to analyze';
+                        analyzeBtn.disabled = false;
+                    };
+                    reader.readAsDataURL(file);
+
+                    const readerForBase64 = new FileReader();
+                    readerForBase64.onload = (e) =&gt; {
+                        base64Image = e.target.result.split(',')[1];
+                    };
+                    readerForBase64.readAsDataURL(file);
+                }
+            });
+
+            analyzeBtn.addEventListener('click', async () =&gt; {
+                if (!base64Image || API_ENDPOINT === 'YOUR_API_GATEWAY_INVOKE_URL') {
+                    alert('Please select an image first or configure the API endpoint.');
+                    return;
+                }
+
+                resultsContainer.classList.remove('hidden');
+                loader.style.display = 'flex';
+                resultContent.style.display = 'none';
+                descriptionEl.textContent = '';
+                labelsEl.innerHTML = '';
+
+                try {
+                    const response = await fetch(API_ENDPOINT, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ image: base64Image }),
+                    });
+
+                    if (!response.ok) {
+                        const errorData = await response.json();
+                        throw new Error(errorData.error || `HTTP error! status: ${response.status}`);
+                    }
+
+                    const data = await response.json();
+
+                    descriptionEl.textContent = data.description;
+                    data.labels.forEach((label, i) =&gt; {
+                        const labelTag = document.createElement('div');
+                        labelTag.className = 'label-tag';
+                        labelTag.textContent = label;
+                        labelTag.style.animationDelay = `${i * 0.05}s`;
+                        labelsEl.appendChild(labelTag);
+                    });
+
+                } catch (error) {
+                    console.error('Error:', error);
+                    descriptionEl.textContent = `An error occurred: ${error.message}`;
+                } finally {
+                    loader.style.display = 'none';
+                    resultContent.style.display = 'block';
+                }
+            });
+        });
+    &lt;/script&gt;</code></pre>
+<div class="table-wrap"><table class="lines"><tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>534</td><td><code>document.addEventListener('DOMContentLoaded', () =&gt; {</code></td><td>Run the code once the page's
+elements exist.</td></tr>
+<tr><td>535-543</td><td><code>const imageUpload = document.getElementById(…)</code></td><td>Grabs every element the script
+updates.</td></tr>
+<tr><td>545</td><td><code>const API_ENDPOINT = 'YOUR_API_GATEWAY_INVOKE_URL';</code></td><td><strong>The line you edit</strong>: paste
+the <code>api_gateway_url</code> output plus <code>/analyze</code>, for example
+<code>https://abc123.execute-api.us-east-1.amazonaws.com/v1/analyze</code>. The resource file had the presenter's own address
+here; we replaced it with the placeholder the code checks for at line 575.</td></tr>
+<tr><td>549-572</td><td><code>imageUpload.addEventListener('change', …)</code></td><td>When a file is chosen: one
+<code>FileReader</code> shows a preview and enables the button; a second one reads the same file as a data URL
+(<code>data:image/jpeg;base64,…</code>) and keeps only the part after the comma, the pure base64 text.</td></tr>
+<tr><td>575-578</td><td><code>if (!base64Image || API_ENDPOINT === 'YOUR_API_GATEWAY_INVOKE_URL')</code></td><td>Refuses to send if
+no photo is chosen or the endpoint was not filled in.</td></tr>
+<tr><td>580-584</td><td><code>resultsContainer.classList.remove('hidden')</code>…</td><td>Shows the card with the spinner and clears
+old results.</td></tr>
+<tr><td>587-591</td><td><code>fetch(API_ENDPOINT, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ image: base64Image }) })</code></td><td>The
+request to API Gateway. The JSON content type is what makes the browser send the CORS preflight first.</td></tr>
+<tr><td>593-596</td><td><code>if (!response.ok) { … throw new Error(errorData.error || …) }</code></td><td>For 400/500 answers, reads
+the <code>error</code> text the Lambda sent and jumps to <code>catch</code>.</td></tr>
+<tr><td>598-607</td><td><code>const data = await response.json(); descriptionEl.textContent = data.description; data.labels.forEach(…)</code></td><td>Shows
+the sentence and one tag per label. <code>textContent</code> (not <code>innerHTML</code>) means model text is never run as HTML.</td></tr>
+<tr><td>609-611</td><td><code>catch (error) { … 'An error occurred: …' }</code></td><td>Network errors, CORS blocks and Lambda errors all
+end up as a message in the description area.</td></tr>
+<tr><td>612-615</td><td><code>finally { loader.style.display = 'none'; … }</code></td><td>Always hides the spinner.</td></tr>
+</table></div>
+
+<p>Then the deployment, in the VS Code terminal (Command Prompt or PowerShell both work):</p>
+<ol class="steps">
+<li>The presenter first runs <code>terraform init</code> in the project root and gets "Terraform initialized in an empty
+directory!" with no providers: there are no <code>.tf</code> files there. Go into the folder first:
+<pre data-lang="sh" data-tag="in the project folder"><code>cd terraform
+terraform init</code></pre>
+This time Terraform downloads the providers (the AWS one matching <code>~&gt; 5.0</code>, plus archive and random) and ends
+with the green "Terraform has been successfully initialized!". It takes a while on a slow connection.</li>
+<li>Preview (optional):
+<pre data-lang="sh" data-tag="preview"><code>terraform plan</code></pre>
+It lists every resource with a <code>+</code> and ends with <code>Plan: 22 to add, 0 to change, 0 to destroy.</code></li>
+<li>Deploy:
+<pre data-lang="sh" data-tag="deploy"><code>terraform apply</code></pre>
+Type <code>yes</code> exactly when asked. He points out that anything else, even a typo like "yess", cancels the apply.</li>
+<li>Read the outputs at the end (values here are placeholders):
+<pre data-lang="text" data-tag="illustrative · shape of the apply output"><code>Apply complete! Resources: 22 added, 0 changed, 0 destroyed.
+
+Outputs:
+
+api_gateway_url = "https://abc123defg.execute-api.us-east-1.amazonaws.com/v1"
+frontend_bucket_name = "ai-image-analyzer-frontend-9f3c2a1b7d4e6f80"
+frontend_website_endpoint = "ai-image-analyzer-frontend-9f3c2a1b7d4e6f80.s3-website-us-east-1.amazonaws.com"
+frontend_website_url = "ai-image-analyzer-frontend-9f3c2a1b7d4e6f80.s3-website-us-east-1.amazonaws.com"
+lambda_function_name = "ai-image-analyzer-function"</code></pre></li>
+<li>Copy <code>api_gateway_url</code>, paste it into <code>index.html</code> line 545, add <code>/analyze</code> after
+<code>/v1</code>, and save.</li>
+<li>Check the console: <strong>S3 &gt; General purpose buckets</strong> shows the bucket; <strong>Lambda &gt; Functions</strong>
+shows <code>ai-image-analyzer-function</code> with the same code as on your computer; <strong>API Gateway</strong> shows
+<code>ai-image-analyzer-api</code>; <strong>IAM &gt; Roles</strong> shows <code>ai-image-analyzer-lambda-exec-role</code> with its
+two policies.</li>
+<li>Upload the page: open the bucket, <strong>Upload</strong>, <strong>Add files</strong>, pick your edited
+<code>index.html</code>, <strong>Upload</strong>. (He says this could be automated; it is your homework, solved on the Project
+Build page.)</li>
+<li>Open the page: click the uploaded object and open its <strong>Object URL</strong> (it is public thanks to the bucket policy),
+or open <code>http://</code> + the <code>frontend_website_endpoint</code> output.</li>
+<li>Test: he downloads a lion photo; the page shows labels and a sentence along the lines of "a majestic mammal in the
+wild". A dog with a football gives a sentence about a dog playing with a soccer ball in a lively sports scene.</li>
+</ol>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 210" role="img" aria-label="Deployment steps in order: cd terraform, init, plan, apply with yes, paste the URL into index.html, upload to S3, open and test, destroy">
+  <rect class="box" x="15" y="30" width="80" height="44" rx="8"/><text class="small" x="55" y="56" text-anchor="middle">cd terraform</text>
+  <rect class="box-info" x="105" y="30" width="80" height="44" rx="8"/><text class="mono" x="145" y="56" text-anchor="middle">init</text>
+  <rect class="box-info" x="195" y="30" width="80" height="44" rx="8"/><text class="mono" x="235" y="56" text-anchor="middle">plan</text>
+  <rect class="box-ok" x="285" y="30" width="90" height="44" rx="8"/><text class="mono" x="330" y="56" text-anchor="middle">apply</text>
+  <rect class="box" x="385" y="30" width="110" height="44" rx="8"/><text class="small" x="440" y="56" text-anchor="middle">edit line 545</text>
+  <rect class="box" x="505" y="30" width="110" height="44" rx="8"/><text class="small" x="560" y="56" text-anchor="middle">upload to S3</text>
+  <rect class="box-ok" x="625" y="30" width="120" height="44" rx="8"/><text class="small" x="685" y="56" text-anchor="middle">open and test</text>
+  <path class="arrow" d="M95,52 H103"/><path class="arrow" d="M185,52 H193"/><path class="arrow" d="M275,52 H283"/>
+  <path class="arrow" d="M375,52 H383"/><path class="arrow" d="M495,52 H503"/><path class="arrow" d="M615,52 H623"/>
+  <path class="arrow-bad" d="M685,74 C685,150 330,150 330,122"/>
+  <rect class="box-bad" x="260" y="90" width="140" height="32" rx="8"/><text class="mono" x="330" y="111" text-anchor="middle">destroy</text>
+  <text class="small" x="380" y="190" text-anchor="middle">22 resources are created by apply and removed by destroy; the two manual steps are what the homework automates</text>
+</svg>
+<figcaption>The whole deployment. <strong>Only two steps are manual</strong> (editing line 545 and uploading the page).</figcaption>
+</figure>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 290" role="img" aria-label="Dependency order Terraform works out: IAM role and policies before attachments and the Lambda; Lambda before integration and permission; methods and integrations before deployment; deployment before stage; random id before bucket; bucket before website, public access block and policy">
+  <text class="title" x="20" y="22">The order Terraform derives from the references (simplified)</text>
+  <rect class="box-warn" x="20" y="40" width="130" height="34" rx="6"/><text class="small" x="85" y="61" text-anchor="middle">role, 2 policies</text>
+  <rect class="box-warn" x="20" y="90" width="130" height="34" rx="6"/><text class="small" x="85" y="111" text-anchor="middle">2 attachments</text>
+  <rect class="box-solid" x="190" y="40" width="130" height="34" rx="6"/><text class="small on-solid" x="255" y="61" text-anchor="middle">zip + Lambda</text>
+  <rect class="box-info" x="190" y="90" width="130" height="34" rx="6"/><text class="small" x="255" y="111" text-anchor="middle">REST API, /analyze</text>
+  <rect class="box-info" x="360" y="40" width="160" height="34" rx="6"/><text class="small" x="440" y="61" text-anchor="middle">POST + proxy integration</text>
+  <rect class="box-info" x="360" y="90" width="160" height="34" rx="6"/><text class="small" x="440" y="111" text-anchor="middle">OPTIONS + MOCK + responses</text>
+  <rect class="box-warn" x="360" y="140" width="160" height="34" rx="6"/><text class="small" x="440" y="161" text-anchor="middle">Lambda permission</text>
+  <rect class="box-info" x="560" y="65" width="90" height="34" rx="6"/><text class="small" x="605" y="86" text-anchor="middle">deployment</text>
+  <rect class="box-ok" x="670" y="65" width="75" height="34" rx="6"/><text class="small" x="707" y="86" text-anchor="middle">stage v1</text>
+  <path class="arrow" d="M85,74 V88"/><path class="arrow" d="M150,57 H188"/><path class="arrow" d="M320,57 H358"/>
+  <path class="arrow" d="M255,74 V88"/><path class="arrow" d="M320,107 H358"/><path class="arrow" d="M320,65 C340,100 340,150 358,155"/>
+  <path class="arrow" d="M520,57 C540,60 545,75 558,80"/><path class="arrow" d="M520,107 C540,104 545,90 558,86"/><path class="arrow" d="M650,82 H668"/>
+  <rect class="box" x="20" y="210" width="110" height="34" rx="6"/><text class="small" x="75" y="231" text-anchor="middle">random_id</text>
+  <rect class="box-ok" x="170" y="210" width="110" height="34" rx="6"/><text class="small" x="225" y="231" text-anchor="middle">bucket</text>
+  <rect class="box" x="320" y="200" width="200" height="24" rx="6"/><text class="small" x="420" y="217" text-anchor="middle">website configuration</text>
+  <rect class="box" x="320" y="230" width="200" height="24" rx="6"/><text class="small" x="420" y="247" text-anchor="middle">public access block</text>
+  <rect class="box" x="320" y="260" width="200" height="24" rx="6"/><text class="small" x="420" y="277" text-anchor="middle">bucket policy</text>
+  <path class="arrow" d="M130,227 H168"/><path class="arrow" d="M280,222 C300,215 305,212 318,212"/><path class="arrow" d="M280,227 H318"/>
+  <path class="arrow" d="M280,232 C300,250 305,268 318,270"/>
+  <text class="small" x="560" y="235">Independent branches are</text>
+  <text class="small" x="560" y="251">created in parallel</text>
+  <text class="small" x="560" y="267">(10 at a time by default).</text>
+</svg>
+<figcaption>What <code>plan</code> and <code>apply</code> work out for you: an order from the references in
+<code>main.tf</code>. The presenter remarks that the plan lists everything "in the order it has to happen".
+<strong>You never write the order yourself</strong>, except with <code>depends_on</code>.</figcaption>
+</figure>
+
+<div class="callout ok"><strong>What you should see.</strong> <code>Apply complete! Resources: 22 added</code>, five outputs,
+the four resources in the console, and on the page a list of label tags plus one sentence a few seconds after clicking
+<em>Analyze Image</em>.</div>
+
+<div class="callout warn"><strong>Common mistakes.</strong>
+<ul>
+<li><strong>Forgot <code>/analyze</code></strong> after <code>/v1</code>: the page shows an error such as "Missing
+Authentication Token" (API Gateway's answer for a path that does not exist).</li>
+<li><strong>Page still shows the alert "configure the API endpoint"</strong>: you edited the file but uploaded an old copy, or
+did not save before uploading.</li>
+<li><strong>"An error occurred: Failed to fetch"</strong>: usually CORS or a wrong URL. Open the browser's developer tools
+(<kbd>F12</kbd>), Console and Network tabs, to see which request failed.</li>
+<li><strong>500 with an AccessDenied message from Bedrock or Rekognition</strong>: check the role's policies; then look at
+<em>CloudWatch &gt; Log groups &gt; /aws/lambda/ai-image-analyzer-function</em> for the <code>ERROR:</code> line.</li>
+<li><strong><code>apply</code> fails on the bucket policy with AccessDenied</strong>: either the race described in Lecture 19
+(run <code>terraform apply</code> again, or use the "Runs today" file) or your account has <em>account-level</em> Block
+Public Access switched on (S3 &gt; Block Public Access settings for this account), which overrides the bucket setting.</li>
+<li><strong><code>apply</code> fails creating the function with an invalid or deprecated runtime</strong>: you are using the
+video's <code>python3.9</code>; switch to the "Runs today" <code>main.tf</code>.</li>
+</ul></div>
+
+<p>Finally he cleans up, because the running pieces could cost money:</p>
+<pre data-lang="sh" data-tag="clean up"><code>terraform destroy</code></pre>
+<p>Type <code>yes</code>. It reports <code>Destroy complete! Resources: 22 destroyed.</code> Refreshing the page now shows that
+the bucket does not exist, and the bucket, function, API and role are gone from the console. <code>force_destroy</code> is what
+allowed the bucket to be deleted with <code>index.html</code> still inside.</p>
+
+<div class="callout"><strong>Good to know: cost and safety while the app is up.</strong> Lambda, API Gateway and S3 cost
+fractions of a cent for a few tests. Rekognition and Bedrock charge per image and per token: still cents for a handful of
+photos. But the API has <code>authorization = "NONE"</code> and the page is public, so anyone who finds the address can make
+you pay for their requests. Destroy the stack when you are done testing, as the presenter does. Also delete the
+<code>terraform.tfstate</code> backup files only after destroy has succeeded: without the state Terraform cannot delete what
+it created.</div>
+
+<h2>What you built</h2>
+<p>A complete serverless AI app created by 253 lines of Terraform: an IAM role with two policies, a Python Lambda that chains
+Rekognition and Mistral on Bedrock, a REST API with CORS, a deployment and stage, and a public S3 website. You deployed it,
+tested it from the browser and removed all 22 resources with one command.</p>
+<div class="recap"><strong>Recap</strong><ul>
+<li><code>variables.tf</code> holds inputs (<code>aws_region</code>, <code>project_name</code>, <code>environment</code>, the last
+one unused); <code>main.tf</code> the resources; <code>outputs.tf</code> the values printed after apply.</li>
+<li>IAM: a trust policy lets Lambda assume the role; two attached policies allow logs, <code>DetectLabels</code> and
+<code>InvokeModel</code>. <code>aws_lambda_permission</code> lets API Gateway call the function.</li>
+<li><code>archive_file</code> zips <code>../lambda</code>; <code>source_code_hash</code> re-uploads it when the code changes;
+the handler must match the file name.</li>
+<li>API: POST <code>/analyze</code> with a proxy integration; OPTIONS with a MOCK integration answers the CORS preflight; a
+deployment plus a <code>v1</code> stage makes it callable. <code>triggers</code> and <code>create_before_destroy</code> act at
+apply time, not per user request.</li>
+<li>S3: random 16-hex-character suffix, website hosting, Block Public Access off, public-read bucket policy;
+<code>force_destroy</code> lets destroy delete a non-empty bucket.</li>
+<li>Runs today: AWS provider <code>~&gt; 6.0</code> and runtime <code>python3.14</code> (Python 3.9 is retired), plus
+<code>path.module</code> and a <code>depends_on</code> for the bucket policy.</li>
+<li>Deploy: <code>cd terraform</code>, <code>init</code>, <code>plan</code>, <code>apply</code> (type <code>yes</code>), paste the
+URL + <code>/analyze</code>, upload <code>index.html</code>, test, <code>destroy</code>.</li>
+</ul></div>
+
+<nav class="pager">
+<a class="prev" href="06-p02-concepts.html"><small>← Previous · Step 06</small>Project 2 · Concepts: Terraform, Bedrock, Rekognition, S3, Lambda and API Gateway</a>
+<a class="next" href="08-p02-build.html"><small>Next · Step 08 →</small>Project 2 · Project Build: the AI image analyzer from an empty folder</a>
+</nav>
+</main>
+</body>
+</html>

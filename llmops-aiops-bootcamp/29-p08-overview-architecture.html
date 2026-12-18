@@ -1,0 +1,1429 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>29 · Project 8 · Demo, goals, tools, accounts and the architecture</title>
+<meta name="description" content="What the AI pull request reviewer does, the five services, the AWS pieces, installing Terraform and the AWS CLI, and the full architecture.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="assets/style.css?v=20261218">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js?v=20261218" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-line)"/></marker>
+<marker id="arrowhead-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-accent)"/></marker>
+<marker id="arrowhead-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-ok)"/></marker>
+<marker id="arrowhead-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--d-bad)"/></marker>
+</defs></svg>
+<header class="top"><div class="wrap">
+  <a class="home" href="index.html">LLMOps &amp; AIOps Bootcamp · Guide</a>
+  <span class="meta"><a href="../">⌂ All courses</a> · <a href="../links.html">← All guides &amp; links</a> · <a href="glossary.html">Glossary</a> · Step 29/68</span>
+</div></header>
+<main class="wrap">
+<section class="hero">
+  <div class="eyebrow">Step 29 of 68 · Section 9 · lectures 109-114</div>
+  <h1>Project 8 · Demo, goals, tools, accounts and the architecture</h1>
+  <p class="lead">What the AI pull request reviewer does, the five services, the AWS pieces, installing Terraform and the AWS CLI, and the full architecture.</p>
+  <span class="video-link extra">Udemy · 6 lectures · 1 h 08</span>
+</section>
+<p>Project 8 is the course's longest project and the presenter's favourite: an <strong>AI code reviewer for GitHub</strong>. When a
+developer opens a <a class="term" href="glossary.html#pull-request">pull request</a> on a repository where your
+<a class="term" href="glossary.html#github-app">GitHub App</a> is installed, five small Python services work together, four
+<a class="term" href="glossary.html#llm">LLM</a> "agents" read the changed code, and a few seconds later the pull request shows an
+overall AI review plus comments on individual lines. There is no website to build: GitHub itself is the user interface. Everything
+runs in your own AWS account on a <a class="term" href="glossary.html#kubernetes">Kubernetes</a> cluster
+(<a class="term" href="glossary.html#eks">EKS</a>) that <a class="term" href="glossary.html#terraform">Terraform</a> creates and
+<a class="term" href="glossary.html#github-actions">GitHub Actions</a> deploys to.</p>
+<p>This first page covers the six introductory lectures: the demo, the problem the project solves, the list of tools, the accounts you
+need, installing the AWS CLI and Terraform, and the architecture diagram that the rest of the project follows. There is no application
+code yet; the page explains every moving part so that later pages only have to explain code. Where the video and the presenter's
+repository disagree, the repository wins and the page says so.</p>
+
+<div class="callout warn"><strong>What we could verify for this page, and how.</strong> The code comes from the presenter's repository
+<code>data-guru0/GitHub-PR-Code-AI-Reviewer</code> (commit <code>ec578db</code>, 5 May 2026), which matches the lectures service by service.
+On this machine (December 2026) all five services were installed with uv and imported; 36 pytest tests ran every service against a
+local PostgreSQL 15 and Redis 7 in Docker, with GitHub and the LLM replaced by fakes; the Alembic migration ran up and down; the
+Kubernetes files passed <code>kubeconform</code> (19 resources, Kubernetes 1.32 schemas); the workflows passed <code>actionlint</code>;
+<code>terraform validate</code> (Terraform 1.17.3 in Docker) reported the configuration valid; and one real review ran with Claude
+(<code>claude-haiku-5-5</code>) on the course's test diff (15 findings from 4 agents). <strong>Not verified:</strong> anything that needs
+a paid AWS account or real credentials: <code>terraform apply</code>, EKS, RDS, ElastiCache, the load balancers, the real GitHub App,
+Langfuse traces and any OpenAI call. The install steps on this page follow the official AWS and HashiCorp pages as of December 2026.</div>
+
+<h2>The concepts the instructor introduces</h2>
+<p>The whole project is one long chain of events. A developer does one thing (opens a pull request) and nine machines' worth of
+software reacts. Here is the chain the presenter draws, left to right and top to bottom.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 330" role="img" aria-label="Request path: a developer opens a pull request, GitHub sends a webhook to the load balancer, the gateway checks the signature, the webhook service stores the PR and queues a job in Redis, a Celery worker calls the orchestrator, four agents review the diff, the reviewer posts comments back on the pull request">
+  <text class="title" x="380" y="22" text-anchor="middle">One pull request, from click to AI review</text>
+  <rect class="box-solid" x="20" y="44" width="130" height="50" rx="8"/>
+  <text class="on-solid" x="85" y="66" text-anchor="middle">Developer</text>
+  <text class="on-solid small" x="85" y="83" text-anchor="middle">opens a PR</text>
+  <rect class="box" x="175" y="44" width="130" height="50" rx="8"/>
+  <text x="240" y="66" text-anchor="middle">GitHub</text>
+  <text class="small" x="240" y="83" text-anchor="middle">sends webhook</text>
+  <rect class="box-info" x="330" y="44" width="130" height="50" rx="8"/>
+  <text x="395" y="66" text-anchor="middle">Load balancer</text>
+  <text class="small" x="395" y="83" text-anchor="middle">public URL</text>
+  <rect class="box-warn" x="485" y="44" width="120" height="50" rx="8"/>
+  <text x="545" y="66" text-anchor="middle">gateway</text>
+  <text class="small" x="545" y="83" text-anchor="middle">:8000 HMAC</text>
+  <rect class="box" x="630" y="44" width="115" height="50" rx="8"/>
+  <text x="687" y="66" text-anchor="middle">webhook</text>
+  <text class="small" x="687" y="83" text-anchor="middle">:8001 store</text>
+  <path class="arrow" d="M152,69 H173"/>
+  <path class="arrow" d="M307,69 H328"/>
+  <path class="arrow" d="M462,69 H483"/>
+  <path class="arrow" d="M607,69 H628"/>
+  <path class="arrow" d="M687,96 V138"/>
+  <rect class="box2" x="630" y="140" width="115" height="50" rx="8"/>
+  <text x="687" y="162" text-anchor="middle">Redis queue</text>
+  <text class="small" x="687" y="179" text-anchor="middle">ElastiCache</text>
+  <rect class="box2" x="485" y="140" width="120" height="50" rx="8"/>
+  <text x="545" y="162" text-anchor="middle">Celery worker</text>
+  <text class="small" x="545" y="179" text-anchor="middle">background</text>
+  <rect class="box-ok" x="300" y="140" width="160" height="50" rx="8"/>
+  <text x="380" y="162" text-anchor="middle">orchestrator</text>
+  <text class="small" x="380" y="179" text-anchor="middle">:8002 diff + 4 agents</text>
+  <path class="arrow" d="M628,165 H607"/>
+  <path class="arrow" d="M483,165 H462"/>
+  <rect class="box" x="20" y="140" width="250" height="50" rx="8"/>
+  <text x="145" y="162" text-anchor="middle">static analysis &#183; security</text>
+  <text x="145" y="180" text-anchor="middle">style &#183; architecture</text>
+  <path class="arrow-accent" d="M298,165 H272"/>
+  <rect class="box-ok" x="300" y="235" width="160" height="50" rx="8"/>
+  <text x="380" y="257" text-anchor="middle">reviewer</text>
+  <text class="small" x="380" y="274" text-anchor="middle">:8003 posts review</text>
+  <path class="arrow" d="M380,192 V233"/>
+  <rect class="box-solid" x="20" y="235" width="250" height="50" rx="8"/>
+  <text class="on-solid" x="145" y="257" text-anchor="middle">Pull request on GitHub</text>
+  <text class="on-solid small" x="145" y="274" text-anchor="middle">summary + inline comments</text>
+  <path class="arrow-ok" d="M298,260 H272"/>
+  <rect class="box-info" x="530" y="235" width="215" height="50" rx="8"/>
+  <text x="637" y="257" text-anchor="middle">learner :8004</text>
+  <text class="small" x="637" y="274" text-anchor="middle">on merge: store patterns</text>
+  <text class="small" x="380" y="315" text-anchor="middle">PostgreSQL (RDS) keeps PRs, findings and patterns; Langfuse, Prometheus and Grafana watch it all</text>
+</svg>
+<figcaption>Read the top row left to right, then the middle row right to left, then the bottom row. Five services own one job each
+(ports 8000 to 8004). <strong>The slow AI work happens behind a queue, so GitHub gets its answer straight away.</strong></figcaption>
+</figure>
+
+<details class="primer"><summary>New to pull requests? What a PR is and what a review adds</summary>
+<p>On GitHub, work usually happens on a <em>branch</em>, a separate line of commits. When it is ready, the author opens a
+<a class="term" href="glossary.html#pull-request">pull request</a>: a page that asks to merge that branch into <code>main</code>. The PR page
+shows the <a class="term" href="glossary.html#git-diff">diff</a> (every added and removed line), and reviewers can leave a general
+comment or comments on single lines, then approve or ask for changes. Each new push to the branch updates the PR and gives it a new
+<a class="term" href="glossary.html#head-sha">head SHA</a> (the id of the newest commit). This project plays the reviewer: it reads the
+diff and writes comments, but it never approves or merges anything.</p>
+</details>
+
+<details class="primer"><summary>New to webhooks? GitHub calls you, you do not ask GitHub</summary>
+<p>A <a class="term" href="glossary.html#webhook">webhook</a> is an HTTP request that a service sends to <em>your</em> URL when something
+happens. Instead of your code asking GitHub every minute "is there a new PR?", GitHub sends a <code>POST</code> with a JSON description of
+the event (here: <code>action: "opened"</code>, the PR number, the repository name, the head SHA and the App's
+<a class="term" href="glossary.html#installation-id">installation id</a>). Your URL must therefore be reachable from the internet, which is
+why the project puts a public <a class="term" href="glossary.html#load-balancer">load balancer</a> in front of the first service.</p>
+</details>
+
+<details class="primer"><summary>New to microservices? Five small programs instead of one big one</summary>
+<p>A <a class="term" href="glossary.html#microservice">microservice</a> is a small program that does one job and talks to the others over
+HTTP or a queue. Here every service is its own <a class="term" href="glossary.html#fastapi">FastAPI</a> app with its own folder,
+<code>requirements.txt</code>, <a class="term" href="glossary.html#dockerfile">Dockerfile</a>, container image, Kubernetes manifest and
+GitHub Actions workflow. The price is more files (five of everything); the gain is that each part can be changed, deployed, scaled
+and debugged on its own. In Kubernetes the services find each other by name: the gateway calls <code>http://webhook:8001</code>,
+not an IP address.</p>
+</details>
+
+<p>The second idea the presenter keeps returning to is speed through <strong>asynchronous</strong> work. The picture below is
+illustrative (made-up durations), but it shows why the project uses <a class="term" href="glossary.html#async-await">async</a> FastAPI
+handlers plus a <a class="term" href="glossary.html#task-queue">queue</a> and <a class="term" href="glossary.html#celery">Celery</a>
+workers instead of doing the review inside the webhook request.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Timeline comparison: handled one after another, three pull requests finish at 3, 6 and 9 time units; handled concurrently with a queue and workers, all three overlap and finish around 3 to 4 units">
+  <text class="title" x="380" y="22" text-anchor="middle">Three PRs arrive at once (illustrative timings)</text>
+  <text class="label" x="20" y="54">One after another</text>
+  <rect class="box-warn" x="160" y="42" width="170" height="22" rx="4"/>
+  <text class="small" x="245" y="57" text-anchor="middle">PR 1</text>
+  <rect class="box-warn" x="332" y="70" width="170" height="22" rx="4"/>
+  <text class="small" x="417" y="85" text-anchor="middle">PR 2 waits, then runs</text>
+  <rect class="box-warn" x="504" y="98" width="170" height="22" rx="4"/>
+  <text class="small" x="589" y="113" text-anchor="middle">PR 3 waits longest</text>
+  <text class="label" x="20" y="164">Queue + workers</text>
+  <rect class="box-ok" x="160" y="150" width="190" height="22" rx="4"/>
+  <text class="small" x="255" y="165" text-anchor="middle">PR 1</text>
+  <rect class="box-ok" x="168" y="178" width="190" height="22" rx="4"/>
+  <text class="small" x="263" y="193" text-anchor="middle">PR 2</text>
+  <rect class="box-ok" x="176" y="206" width="190" height="22" rx="4"/>
+  <text class="small" x="271" y="221" text-anchor="middle">PR 3</text>
+  <path class="line" d="M160,238 H740"/>
+  <text class="small" x="160" y="248">t = 0</text>
+  <text class="small" x="700" y="248">time</text>
+  <text class="small accent" x="400" y="196">all three overlap: the slow part is</text>
+  <text class="small accent" x="400" y="212">waiting for GitHub and the LLM</text>
+</svg>
+<figcaption>Most of a review is <em>waiting</em> (for GitHub's API and for the model), not computing. <strong>Overlapping the waits is what
+makes several reviews finish in about the time of one.</strong> The presenter's "5 to 15 seconds per review" is his demo
+observation; nothing in the repository measures it.</figcaption>
+</figure>
+
+<p>The third idea is trust. Anyone on the internet can send a <code>POST</code> to your public URL. The gateway only accepts requests that
+carry a valid <a class="term" href="glossary.html#hmac">HMAC signature</a>, computed with a secret that only GitHub and your gateway know.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 290" role="img" aria-label="Sequence: GitHub computes HMAC SHA-256 of the body with the webhook secret and sends it in the X-Hub-Signature-256 header; the gateway recomputes it with its copy of the secret and compares; a match is forwarded to the webhook service, a mismatch gets 401">
+  <text class="title" x="380" y="22" text-anchor="middle">How the gateway knows a request really comes from GitHub</text>
+  <rect class="box" x="40" y="40" width="160" height="40" rx="8"/>
+  <text x="120" y="65" text-anchor="middle">GitHub</text>
+  <rect class="box-warn" x="300" y="40" width="160" height="40" rx="8"/>
+  <text x="380" y="65" text-anchor="middle">gateway :8000</text>
+  <rect class="box" x="560" y="40" width="160" height="40" rx="8"/>
+  <text x="640" y="65" text-anchor="middle">webhook :8001</text>
+  <path class="line dashed" d="M120,82 V280"/>
+  <path class="line dashed" d="M380,82 V280"/>
+  <path class="line dashed" d="M640,82 V280"/>
+  <text class="small" x="130" y="108">1. sig = HMAC-SHA256(secret, body)</text>
+  <path class="arrow" d="M122,140 H376"/>
+  <text class="small" x="140" y="132">2. POST body + X-Hub-Signature-256</text>
+  <text class="small" x="390" y="166">3. recompute with its own secret</text>
+  <text class="small" x="390" y="182">4. compare_digest(expected, header)</text>
+  <path class="arrow-ok" d="M382,214 H636"/>
+  <text class="small ok" x="400" y="206">5a. match: forward the raw body</text>
+  <path class="arrow-bad" d="M378,256 H124"/>
+  <text class="small bad" x="140" y="248">5b. no match: 401 Invalid signature</text>
+</svg>
+<figcaption>The secret itself never travels; only the signature does. <strong>HMAC proves who sent the message and that it was not
+changed on the way; it does not hide the content</strong> (the body stays plain JSON).</figcaption>
+</figure>
+
+<details class="primer"><summary>New to HMAC? A keyed fingerprint, not encryption</summary>
+<p>A hash function such as SHA-256 turns any input into a fixed 64-character fingerprint; change one byte and the fingerprint changes
+completely. <a class="term" href="glossary.html#hmac">HMAC</a> mixes a secret key into that calculation, so only someone who knows the
+key can produce the right fingerprint for a given body. GitHub sends <code>sha256=&lt;hex&gt;</code> in the
+<code>X-Hub-Signature-256</code> header; the gateway recomputes it with the same <a class="term" href="glossary.html#webhook-secret">webhook
+secret</a> and compares the two with a <a class="term" href="glossary.html#constant-time-compare">constant-time comparison</a>.
+Encryption would make the body unreadable to others; HMAC does not try to, it only detects forgery and tampering.</p>
+</details>
+
+<p>Last, the project <strong>learns</strong>. When a pull request is merged, the learner service counts which kinds of problems the agents
+found in that repository. The next review of the same repository passes the most frequent ones to the style agent as extra context.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 260" role="img" aria-label="Cycle: review a PR, developer fixes and merges, learner stores warning and error patterns per repository in PostgreSQL, the next review loads the top ten patterns for that repository and adds them to the style agent's prompt">
+  <text class="title" x="380" y="22" text-anchor="middle">The learning loop (per repository)</text>
+  <rect class="box-ok" x="300" y="40" width="160" height="48" rx="8"/>
+  <text x="380" y="60" text-anchor="middle">Review a PR</text>
+  <text class="small" x="380" y="77" text-anchor="middle">4 agents</text>
+  <rect class="box" x="560" y="110" width="180" height="48" rx="8"/>
+  <text x="650" y="130" text-anchor="middle">Developer fixes,</text>
+  <text x="650" y="147" text-anchor="middle">PR is merged</text>
+  <rect class="box-info" x="300" y="190" width="160" height="56" rx="8"/>
+  <text x="380" y="212" text-anchor="middle">learner</text>
+  <text class="small" x="380" y="229" text-anchor="middle">frequency + 1</text>
+  <rect class="box2" x="20" y="110" width="200" height="48" rx="8"/>
+  <text x="120" y="130" text-anchor="middle">patterns table</text>
+  <text class="small" x="120" y="147" text-anchor="middle">top 10 for this repo</text>
+  <path class="arrow" d="M462,64 C540,64 650,70 650,108"/>
+  <path class="arrow" d="M650,160 C650,210 540,218 462,218"/>
+  <path class="arrow" d="M298,218 C200,218 120,200 120,160"/>
+  <path class="arrow-accent" d="M120,108 C120,70 220,64 298,64"/>
+  <text class="small accent" x="140" y="62">style prompt</text>
+  <text class="small" x="480" y="254">closed + merged only</text>
+</svg>
+<figcaption>Only <code>warning</code> and <code>error</code> findings are counted, and only when the PR is closed <em>and</em> merged.
+<strong>Patterns are stored per repository, so one repository's history never leaks into another's review.</strong></figcaption>
+</figure>
+
+<h2>What you will do</h2>
+<ul>
+<li>Watch what the finished system does on a pull request and which services and dashboards are involved.</li>
+<li>Understand the team problem it addresses and where AI review fits next to human review.</li>
+<li>Get a map of all the tools: AI (OpenAI or Claude, LangGraph, Langfuse), backend (FastAPI, Celery, Redis, SQLAlchemy, Alembic),
+infrastructure (Terraform, Docker, EKS, RDS, ElastiCache, ECR), CI/CD (GitHub Actions) and monitoring (Prometheus, Grafana, RAGAS).</li>
+<li>Create the four accounts (AWS, GitHub, an LLM provider, Langfuse) and install five command-line tools.</li>
+<li>Create an IAM user with an access key, connect the AWS CLI to your account and install Terraform on your PATH.</li>
+<li>Walk the architecture diagram service by service, including the database, the queue, the learning loop and the cost of
+running it.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 150" role="img" aria-label="Timeline of the six lectures: 109 demo, 110 problem, 111 tools, 112 accounts, 113 AWS CLI and Terraform, 114 architecture">
+  <text class="title" x="380" y="22" text-anchor="middle">Six lectures, about 1 h 08: see it, understand it, prepare for it</text>
+  <path class="line" d="M60,75 H700"/>
+  <circle class="dot-info" cx="70" cy="75" r="7"/>
+  <circle class="dot-info" cx="196" cy="75" r="7"/>
+  <circle class="dot-info" cx="322" cy="75" r="7"/>
+  <circle class="dot-warn" cx="448" cy="75" r="7"/>
+  <circle class="dot-warn" cx="574" cy="75" r="7"/>
+  <circle class="dot-ok" cx="700" cy="75" r="7"/>
+  <text class="label" x="70" y="55" text-anchor="middle">109</text>
+  <text class="label" x="196" y="55" text-anchor="middle">110</text>
+  <text class="label" x="322" y="55" text-anchor="middle">111</text>
+  <text class="label" x="448" y="55" text-anchor="middle">112</text>
+  <text class="label" x="574" y="55" text-anchor="middle">113</text>
+  <text class="label" x="700" y="55" text-anchor="middle">114</text>
+  <text class="small" x="70" y="100" text-anchor="middle">demo</text>
+  <text class="small" x="70" y="115" text-anchor="middle">5 min</text>
+  <text class="small" x="196" y="100" text-anchor="middle">problem</text>
+  <text class="small" x="196" y="115" text-anchor="middle">5 min</text>
+  <text class="small" x="322" y="100" text-anchor="middle">tools</text>
+  <text class="small" x="322" y="115" text-anchor="middle">18 min</text>
+  <text class="small" x="448" y="100" text-anchor="middle">accounts</text>
+  <text class="small" x="448" y="115" text-anchor="middle">6 min</text>
+  <text class="small" x="574" y="100" text-anchor="middle">CLI + Terraform</text>
+  <text class="small" x="574" y="115" text-anchor="middle">14 min</text>
+  <text class="small" x="700" y="100" text-anchor="middle">architecture</text>
+  <text class="small" x="700" y="115" text-anchor="middle">21 min</text>
+  <text class="small" x="380" y="140" text-anchor="middle">blue: watch and understand &#183; orange: do it on your machine &#183; green: the map for everything after</text>
+</svg>
+<figcaption>Only lectures 112 and 113 ask you to do something. <strong>Finish them before the database lectures: everything later
+assumes a working <code>aws</code> and <code>terraform</code> command.</strong></figcaption>
+</figure>
+
+<h2>Lesson by lesson</h2>
+
+<h3>Lecture 109 · Project Demo: Full Application Walkthrough</h3>
+<p>The presenter starts with the finished system running in his AWS account. He names the five services (learner, webhook,
+orchestrator, gateway, reviewer) and points out the consequence of splitting the app that way: five Dockerfiles, five container images
+and five CI/CD pipelines. He then shows the result where a user would see it, inside a GitHub pull request: one overall review
+comment from the App and several comments attached to individual changed lines. He stresses that there is no separate web front end;
+the GitHub App is the only "user interface".</p>
+<p>Next he tours AWS: an <a class="term" href="glossary.html#ecr">ECR</a> repository per service holding the images, and the EKS cluster
+that runs them. He claims a short diff is reviewed in about five seconds and a long one in eight to fifteen, and credits Redis, Celery
+and async code for it. Then the observability side: <a class="term" href="glossary.html#langfuse">Langfuse</a> shows LLM cost, usage and
+latency over time; <a class="term" href="glossary.html#prometheus">Prometheus</a> and <a class="term" href="glossary.html#grafana">Grafana</a>
+show request rate, latency and error rate per service plus an overall health panel. He shows the four agents (static analysis,
+security, style, architecture) and their reviews, and finally the LLM evaluation with <a class="term" href="glossary.html#ragas">RAGAS</a>,
+which is not a service but a job that a GitHub Actions workflow starts; it reads the findings from PostgreSQL and reports
+<a class="term" href="glossary.html#faithfulness">faithfulness</a> and <a class="term" href="glossary.html#answer-relevancy">answer
+relevancy</a> scores.</p>
+
+<p>This is roughly what the review looks like on a pull request. The format comes straight from the reviewer service's code: a summary
+headed "AI Code Review" with one entry per finding, and inline comments that start with the severity and the agent's name.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 330" role="img" aria-label="Illustration of a GitHub pull request page: the conversation tab shows a review by the App with the heading AI Code Review and findings like HIGH test_code.py line 2 from the security agent; below, the files tab shows a diff line with an inline comment starting with CRITICAL and the agent name">
+  <rect class="ui-window" x="20" y="10" width="720" height="310" rx="8"/>
+  <rect class="ui-chrome" x="20" y="10" width="720" height="34" rx="8"/>
+  <text class="label" x="40" y="32">Add calculate helper #1  &#183;  Conversation  &#183;  Files changed</text>
+  <rect class="ui-bubble-ai" x="40" y="56" width="680" height="118" rx="8"/>
+  <text class="label" x="56" y="78">your-app[bot] reviewed</text>
+  <text class="title" x="56" y="102">AI Code Review</text>
+  <text class="mono small" x="56" y="124">[HIGH] test_code.py:2 (security)</text>
+  <text class="small" x="56" y="140">Hardcoded credential in source code. Load it from the environment.</text>
+  <text class="mono small" x="56" y="160">[CRITICAL] test_code.py:3 (security) ...</text>
+  <rect class="ui-field" x="40" y="186" width="680" height="30" rx="4"/>
+  <text class="mono small" x="56" y="206">+    password = "admin123"</text>
+  <rect class="ui-bubble-ai" x="70" y="224" width="650" height="64" rx="8"/>
+  <text class="label" x="86" y="246">your-app[bot] commented on line 2</text>
+  <text class="mono small" x="86" y="266">[HIGH] (security)</text>
+  <text class="small" x="86" y="281">Move the secret to an environment variable and rotate it.</text>
+  <text class="small" x="380" y="310" text-anchor="middle">Illustration (simplified); messages shortened from our real Claude run</text>
+</svg>
+<figcaption>Illustration (simplified). Top: the summary review in the Conversation tab. Bottom: an
+<a class="term" href="glossary.html#inline-review-comment">inline comment</a> on the changed line in Files changed. <strong>Both are
+posted in one API call, as one review with the event type <code>COMMENT</code>: the App never approves or blocks a PR.</strong></figcaption>
+</figure>
+
+<div class="callout"><strong>Video vs repo: "not a single synchronous function".</strong> The presenter says the whole app is async. Most
+FastAPI handlers are, but the Celery tasks in <code>services/webhook/worker.py</code> are ordinary functions using the synchronous
+<code>httpx.Client</code>, and the orchestrator calls the LangGraph graph with the synchronous <code>invoke()</code> inside an async
+handler. It works, it is just not "fully async". The speed figures are his observation from the demo, not something the code measures.</div>
+<div class="callout"><strong>Good to know: what the repository contains.</strong> Five service folders under <code>services/</code>, seven
+workflow files under <code>.github/workflows/</code> (one per service, one shared reusable <code>service-ci.yml</code> that all five call,
+and <code>evaluate.yml</code>), the RAGAS script in <code>scripts/</code>, Alembic in <code>db/</code>, 13 Kubernetes manifests in
+<code>infra/k8s/</code>, Terraform in <code>infra/terraform/</code> and the Prometheus/Grafana files in <code>monitoring/</code>. The
+evaluation workflow runs every Monday at 09:00 UTC and can be started by hand; the video does not mention the schedule.</div>
+
+<pre class="tree">GitHub-PR-Code-AI-Reviewer/
+  .github/workflows/   service-ci.yml  gateway.yml  webhook.yml  orchestrator.yml
+                       reviewer.yml  learner.yml  evaluate.yml
+  db/                  alembic.ini  migrations/env.py  migrations/versions/0001_initial.py
+  infra/k8s/           13 manifests (configmap, secret, migration-job, 5 services,
+                       2 Celery workers, hpa, ingress, evaluate-job)
+  infra/terraform/     main.tf  variables.tf  outputs.tf
+  monitoring/          prometheus.yml  grafana-dashboard.json
+  scripts/             evaluate.py  Dockerfile        (RAGAS job)
+  services/
+    gateway/           main.py  models.py  Dockerfile  requirements.txt
+    webhook/           main.py  models.py  worker.py   (Celery tasks)
+    orchestrator/      main.py  models.py  graph.py    (LangGraph agents)
+    reviewer/          main.py  models.py
+    learner/           main.py  models.py  worker.py
+  final-diagram.mmd    the architecture diagram (Mermaid)</pre>
+
+<div class="callout ok"><strong>What you should see</strong> Nothing to run yet. After this lecture you should be able to name the five
+services, say which one talks to GitHub first (the gateway receives, the orchestrator and reviewer call GitHub's API) and which
+two observability tools serve which purpose (Langfuse for LLM calls, Prometheus/Grafana for the services).</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Expecting a web page to log into. The only UI is GitHub (plus the Langfuse and Grafana dashboards for you as operator).</li>
+<li>Thinking RAGAS runs on every PR. It is a separate scheduled job that scores findings already stored in the database.</li>
+</ul></div>
+
+<h3>Lecture 110 · Problem Statement and Project Goals</h3>
+<p>A purely conceptual lecture. The presenter imagines a fintech startup with two senior developers and about eighteen juniors. A junior
+finishes a change and wants it merged into <code>main</code>; before that, a senior should check it for bugs, hard-coded secrets,
+<a class="term" href="glossary.html#sql-injection">SQL injection</a> and other vulnerabilities. He names three problems with doing that by
+hand: senior time is scarce and expensive; several seniors review inconsistently; and a busy senior can skim and miss something. The goal
+of the project is an AI reviewer that looks at every PR the same way, immediately.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Before and after: before, 18 juniors send pull requests to 2 seniors who become a bottleneck with inconsistent reviews and missed bugs; after, every pull request gets the same automatic AI review first and the seniors only make the final decision">
+  <text class="title" x="190" y="24" text-anchor="middle">Before: seniors review everything</text>
+  <text class="title" x="570" y="24" text-anchor="middle">After: AI reviews first</text>
+  <rect class="zone" x="15" y="38" width="350" height="220" rx="8"/>
+  <rect class="box" x="35" y="58" width="130" height="44" rx="8"/>
+  <text x="100" y="85" text-anchor="middle">18 juniors</text>
+  <rect class="box-bad" x="215" y="58" width="130" height="44" rx="8"/>
+  <text x="280" y="85" text-anchor="middle">2 seniors</text>
+  <path class="arrow-bad" d="M167,80 H213"/>
+  <rect class="box-warn" x="35" y="130" width="310" height="30" rx="6"/>
+  <text class="small" x="190" y="150" text-anchor="middle">1. little senior time, PRs wait</text>
+  <rect class="box-warn" x="35" y="168" width="310" height="30" rx="6"/>
+  <text class="small" x="190" y="188" text-anchor="middle">2. each senior reviews differently</text>
+  <rect class="box-warn" x="35" y="206" width="310" height="30" rx="6"/>
+  <text class="small" x="190" y="226" text-anchor="middle">3. a tired reviewer misses a bug</text>
+  <rect class="zone" x="395" y="38" width="350" height="220" rx="8"/>
+  <rect class="box" x="410" y="58" width="100" height="44" rx="8"/>
+  <text x="460" y="85" text-anchor="middle">juniors</text>
+  <rect class="box-ok" x="535" y="58" width="90" height="44" rx="8"/>
+  <text x="580" y="85" text-anchor="middle">AI review</text>
+  <rect class="box" x="645" y="58" width="90" height="44" rx="8"/>
+  <text x="690" y="85" text-anchor="middle">seniors</text>
+  <path class="arrow" d="M512,80 H533"/>
+  <path class="arrow" d="M627,80 H643"/>
+  <rect class="box-ok" x="410" y="130" width="325" height="30" rx="6"/>
+  <text class="small" x="572" y="150" text-anchor="middle">seconds after every push, day or night</text>
+  <rect class="box-ok" x="410" y="168" width="325" height="30" rx="6"/>
+  <text class="small" x="572" y="188" text-anchor="middle">same four checks on every PR</text>
+  <rect class="box-info" x="410" y="206" width="325" height="30" rx="6"/>
+  <text class="small" x="572" y="226" text-anchor="middle">humans still approve and merge</text>
+</svg>
+<figcaption>The AI does the first, repetitive pass; people keep the decision. <strong>The project only ever posts comments: it
+cannot approve, block or merge a pull request.</strong></figcaption>
+</figure>
+
+<div class="callout"><strong>Good to know: AI review complements human review.</strong> The video frames the AI as the answer to all three
+problems. In practice LLM reviewers also produce false alarms and miss things (our real run flagged the same hard-coded password four
+times, once per agent). Treat the comments as a checklist for the human reviewer, and keep GitHub's branch protection rules (required
+human approval) in place.</div>
+<div class="callout ok"><strong>What you should see</strong> No commands in this lecture. You should come away with the three problems
+(time, consistency, human error) because later design choices map onto them: a queue for time, fixed agent prompts for consistency, and
+four specialised agents for coverage.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Assuming the security agent replaces real security tooling. It reads only the diff, with no knowledge of the rest of the code.</li>
+</ul></div>
+
+<h3>Lecture 111 · Tools and Technologies Overview</h3>
+<p>The presenter lists about twenty tools in one go and promises to explain each one when it first appears in code. Grouped the way the
+project uses them, they form the layers below.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 360" role="img" aria-label="Layered stack: AI layer with OpenAI gpt-4o-mini, LangGraph and Langfuse; application layer with FastAPI, httpx, PyJWT, HMAC SHA-256; data and queue layer with SQLAlchemy, Alembic, PostgreSQL on RDS, Celery and Redis on ElastiCache; infrastructure layer with Docker, ECR, EKS, S3, Terraform; delivery and monitoring layer with GitHub Actions, kubectl, Helm, Prometheus, Grafana, RAGAS">
+  <text class="title" x="380" y="22" text-anchor="middle">The tools, by layer</text>
+  <rect class="box-ok" x="20" y="38" width="720" height="54" rx="8"/>
+  <text class="label" x="34" y="58">AI</text>
+  <text x="380" y="62" text-anchor="middle">OpenAI gpt-4o-mini (or Claude) &#183; LangGraph (4 agents) &#183; Langfuse (tracing)</text>
+  <text class="small" x="380" y="80" text-anchor="middle">only the orchestrator and the RAGAS job call an LLM</text>
+  <rect class="box" x="20" y="100" width="720" height="54" rx="8"/>
+  <text class="label" x="34" y="120">Services</text>
+  <text x="380" y="124" text-anchor="middle">FastAPI + Uvicorn &#183; httpx &#183; PyJWT &#183; HMAC SHA-256 &#183; pydantic-settings</text>
+  <text class="small" x="380" y="142" text-anchor="middle">five apps on ports 8000 to 8004</text>
+  <rect class="box2" x="20" y="162" width="720" height="54" rx="8"/>
+  <text class="label" x="34" y="182">Data</text>
+  <text x="380" y="186" text-anchor="middle">SQLAlchemy &#183; Alembic &#183; PostgreSQL 15 (RDS) &#183; Celery &#183; Redis 7 (ElastiCache)</text>
+  <text class="small" x="380" y="204" text-anchor="middle">three tables; two queues: webhook and learning</text>
+  <rect class="box-info" x="20" y="224" width="720" height="54" rx="8"/>
+  <text class="label" x="34" y="244">Infra</text>
+  <text x="380" y="248" text-anchor="middle">Terraform &#183; Docker &#183; ECR &#183; EKS (Kubernetes 1.32) &#183; VPC &#183; S3</text>
+  <text class="small" x="380" y="266" text-anchor="middle">all created by one terraform apply</text>
+  <rect class="box-warn" x="20" y="286" width="720" height="54" rx="8"/>
+  <text class="label" x="34" y="306">Ops</text>
+  <text x="380" y="310" text-anchor="middle">GitHub Actions &#183; kubectl &#183; Helm &#183; Prometheus &#183; Grafana &#183; RAGAS</text>
+  <text class="small" x="380" y="328" text-anchor="middle">six workflows that run; dashboards; weekly evaluation</text>
+</svg>
+<figcaption>Read it bottom-up as "what you need first": accounts and infrastructure, then data, then services, then AI.
+<strong>Only the top layer is "AI"; most of this project is ordinary production engineering.</strong></figcaption>
+</figure>
+
+<p>Short notes on each, in the order he gives them:</p>
+<div class="table-wrap"><table class="lines">
+<tr><th>Tool</th><th>Used for in this project</th><th>Where it lives</th></tr>
+<tr><td>OpenAI</td><td>The model behind the four agents and the RAGAS judge. The code uses <code>gpt-4o-mini</code>.</td><td><code>services/orchestrator/graph.py</code>, <code>scripts/evaluate.py</code></td></tr>
+<tr><td><a class="term" href="glossary.html#langgraph">LangGraph</a></td><td>Runs the four agents in parallel and merges their findings.</td><td><code>graph.py</code></td></tr>
+<tr><td><a class="term" href="glossary.html#langfuse">Langfuse</a></td><td>Records every LLM call: prompt, answer, tokens, cost, latency.</td><td>drop-in client <code>langfuse.openai.OpenAI</code></td></tr>
+<tr><td><a class="term" href="glossary.html#fastapi">FastAPI</a></td><td>The web framework of all five services, with <code>async</code> handlers.</td><td><code>services/*/main.py</code></td></tr>
+<tr><td><a class="term" href="glossary.html#celery">Celery</a></td><td>Background tasks: analyse a PR, trigger learning.</td><td><code>services/webhook/worker.py</code></td></tr>
+<tr><td><a class="term" href="glossary.html#redis">Redis</a> (<a class="term" href="glossary.html#elasticache">ElastiCache</a>)</td><td>Celery's <a class="term" href="glossary.html#message-broker">message broker</a> and result store. Not used as an application cache.</td><td>AWS, created by Terraform</td></tr>
+<tr><td><a class="term" href="glossary.html#rds">RDS</a> (PostgreSQL 15)</td><td>Stores PRs, findings and learned patterns.</td><td>AWS, created by Terraform</td></tr>
+<tr><td><a class="term" href="glossary.html#sqlalchemy">SQLAlchemy</a></td><td>Python code to read and write those tables.</td><td><code>services/*/models.py</code></td></tr>
+<tr><td><a class="term" href="glossary.html#httpx">httpx</a></td><td>HTTP client for GitHub's API and for service-to-service calls.</td><td>every service</td></tr>
+<tr><td>PyJWT</td><td>Signs the <a class="term" href="glossary.html#jwt">JWT</a> that proves "I am this GitHub App".</td><td>orchestrator, reviewer</td></tr>
+<tr><td><a class="term" href="glossary.html#terraform">Terraform</a></td><td>Creates the VPC, EKS, RDS, ElastiCache, ECR and S3.</td><td><code>infra/terraform/</code></td></tr>
+<tr><td><a class="term" href="glossary.html#docker">Docker</a></td><td>One image per service, built by GitHub Actions.</td><td><code>services/*/Dockerfile</code></td></tr>
+<tr><td><a class="term" href="glossary.html#eks">EKS</a>, <a class="term" href="glossary.html#ecr">ECR</a>, <a class="term" href="glossary.html#s3-bucket">S3</a></td><td>Run the containers, store the images, store reports.</td><td>AWS</td></tr>
+<tr><td><a class="term" href="glossary.html#github-actions">GitHub Actions</a></td><td>Test, build, push and deploy each service; run the weekly evaluation.</td><td><code>.github/workflows/</code></td></tr>
+<tr><td><a class="term" href="glossary.html#kubectl">kubectl</a></td><td>The command-line remote control for the cluster.</td><td>your machine and the deploy job</td></tr>
+<tr><td><a class="term" href="glossary.html#ragas">RAGAS</a></td><td>Scores the stored findings with an LLM judge.</td><td><code>scripts/evaluate.py</code></td></tr>
+<tr><td><a class="term" href="glossary.html#prometheus">Prometheus</a>, <a class="term" href="glossary.html#grafana">Grafana</a></td><td>Request rate, latency, errors, pods.</td><td><code>monitoring/</code>, installed with Helm</td></tr>
+<tr><td><a class="term" href="glossary.html#alembic">Alembic</a></td><td>Creates the tables with a versioned <a class="term" href="glossary.html#db-migration">migration</a>.</td><td><code>db/</code></td></tr>
+<tr><td><a class="term" href="glossary.html#github-app">GitHub App</a></td><td>The bot identity that receives events and posts reviews.</td><td>created on github.com</td></tr>
+<tr><td><a class="term" href="glossary.html#hmac">HMAC SHA-256</a></td><td>Proves a webhook came from GitHub.</td><td><code>services/gateway/main.py</code></td></tr>
+</table></div>
+
+<p>The HMAC check is short enough to show now. This is the whole gateway service as it is in the repository, next to this guide's
+TypeScript port of it (both were tested: a correct signature is forwarded, a wrong or missing one gets 401).</p>
+<div class="code-tabs">
+<pre data-file="services/gateway/main.py" data-lang="py" data-tag="course repo, tested"><code>import hashlib
+import hmac
+
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from prometheus_fastapi_instrumentator import Instrumentator
+
+from models import Settings
+
+settings = Settings()
+app = FastAPI()
+Instrumentator().instrument(app).expose(app)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.post("/webhook/github")
+async def github_webhook(request: Request):
+    body = await request.body()
+    signature_header = request.headers.get("X-Hub-Signature-256", "")
+
+    expected = (
+        "sha256="
+        + hmac.new(
+            settings.github_webhook_secret.encode(),
+            body,
+            hashlib.sha256,
+        ).hexdigest()
+    )
+
+    if not hmac.compare_digest(expected, signature_header):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            "http://webhook:8001/events",
+            content=body,
+            headers={"Content-Type": "application/json"},
+        )
+        response.raise_for_status()
+
+    return {"status": "ok"}</code></pre>
+<pre data-file="services/gateway/src/main.ts" data-lang="ts" data-tag="TypeScript port, tested"><code>import { createHmac, timingSafeEqual } from "node:crypto";
+import { pathToFileURL } from "node:url";
+
+import { serve } from "@hono/node-server";
+import { Hono } from "hono";
+import client from "prom-client";
+
+import { settings } from "./settings.js";
+
+// Prometheus metrics with the same names prometheus-fastapi-instrumentator uses,
+// so the course's Grafana dashboard queries work unchanged.
+client.collectDefaultMetrics();
+const requests = new client.Counter({
+  name: "http_requests_total",
+  help: "Total number of requests by method, handler and status.",
+  labelNames: ["method", "handler", "status"],
+});
+const latency = new client.Histogram({
+  name: "http_request_duration_seconds",
+  help: "Request latency in seconds.",
+  labelNames: ["method", "handler"],
+});
+
+export const app = new Hono();
+
+app.use("*", async (c, next) =&gt; {
+  const stop = latency.startTimer({ method: c.req.method, handler: c.req.path });
+  await next();
+  stop();
+  requests.inc({ method: c.req.method, handler: c.req.path, status: `${Math.floor(c.res.status / 100)}xx` });
+});
+
+export function verifySignature(secret: string, body: Buffer, header: string): boolean {
+  const expected = Buffer.from("sha256=" + createHmac("sha256", secret).update(body).digest("hex"));
+  const given = Buffer.from(header);
+  // timingSafeEqual throws on different lengths, so compare the lengths first
+  return given.length === expected.length &amp;&amp; timingSafeEqual(given, expected);
+}
+
+app.get("/health", (c) =&gt; c.json({ status: "ok" }));
+
+app.get("/metrics", async (c) =&gt;
+  c.body(await client.register.metrics(), 200, { "Content-Type": client.register.contentType }),
+);
+
+app.post("/webhook/github", async (c) =&gt; {
+  const body = Buffer.from(await c.req.arrayBuffer());
+  const signature = c.req.header("X-Hub-Signature-256") ?? "";
+
+  if (!verifySignature(settings.githubWebhookSecret, body, signature)) {
+    return c.json({ detail: "Invalid signature" }, 401);
+  }
+
+  const response = await fetch(`${settings.webhookServiceUrl}/events`, {
+    method: "POST",
+    body,
+    headers: { "Content-Type": "application/json" },
+  });
+  if (!response.ok) {
+    return c.json({ detail: `webhook service answered ${response.status}` }, 500);
+  }
+
+  return c.json({ status: "ok" });
+});
+
+// Start the server only when this file is run directly (not when a test imports it).
+if (process.argv[1] &amp;&amp; import.meta.url === pathToFileURL(process.argv[1]).href) {
+  serve({ fetch: app.fetch, port: settings.port, hostname: "0.0.0.0" }, (info) =&gt; {
+    console.log(`gateway listening on http://0.0.0.0:${info.port}`);
+  });
+}</code></pre>
+</div>
+<h4>Line by line (Python)</h4>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1-2</td><td><code>import hashlib</code>, <code>import hmac</code></td><td>Python's built-in SHA-256 and HMAC functions: nothing to install for the security check.</td></tr>
+<tr><td>11-13</td><td><code>settings = Settings()</code> &#8230; <code>Instrumentator().instrument(app).expose(app)</code></td><td>Reads the webhook secret from the environment, creates the app and adds a <code>/metrics</code> page for Prometheus.</td></tr>
+<tr><td>16-18</td><td><code>@app.get("/health")</code></td><td>A tiny page Kubernetes calls to check the service is alive.</td></tr>
+<tr><td>23</td><td><code>body = await request.body()</code></td><td>The raw bytes exactly as GitHub sent them. The signature is computed over these bytes, so the code must not parse and re-serialise the JSON first.</td></tr>
+<tr><td>24</td><td><code>request.headers.get("X-Hub-Signature-256", "")</code></td><td>GitHub's signature, or an empty string if the header is missing.</td></tr>
+<tr><td>26-33</td><td><code>"sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()</code></td><td>Recomputes the signature with this service's copy of the secret, in the same <code>sha256=&lt;hex&gt;</code> format GitHub uses.</td></tr>
+<tr><td>35-36</td><td><code>if not hmac.compare_digest(...)</code>: <code>raise HTTPException(401)</code></td><td>Constant-time comparison; any mismatch ends the request with 401 Invalid signature.</td></tr>
+<tr><td>38-44</td><td><code>client.post("http://webhook:8001/events", content=body, ...)</code></td><td>Forwards the same bytes to the webhook service, found by its Kubernetes name. Only the body and a Content-Type header are forwarded, not GitHub's other headers.</td></tr>
+</table></div>
+
+<div class="callout"><strong>Video vs facts: HMAC is not encryption.</strong> The presenter calls HMAC SHA-256 "encryption" or
+"cryptography". It is cryptography in the broad sense, but not encryption: the payload stays readable, and the signature only proves the
+sender knew the secret and that nobody changed the body.</div>
+<div class="callout"><strong>Video vs repo: GPT-4 or gpt-4o-mini?</strong> In this lecture he says "GPT-4". The code calls
+<code>gpt-4o-mini</code>, a much cheaper model; he corrects himself in the next lecture.</div>
+<div class="callout"><strong>Video vs repo: S3 and Redis.</strong> Terraform creates an S3 bucket "for reports", but no service or script
+writes to it (there is no AWS SDK in the code). Redis is listed as "caching"; in the code it is only Celery's broker and result store.</div>
+<div class="callout"><strong>Good to know: Helm is missing from the list.</strong> Helm is needed later to install the AWS Load Balancer
+Controller, Prometheus and Grafana. The next lecture adds it to the tools.</div>
+
+<p>The presenter chose OpenAI because he finds the Claude API expensive. If you have no OpenAI account, the provider switch at the top of
+the page shows this guide's Claude version of the agents' file. Only the client, the model name and the way the answer text is read
+change; the prompts, the graph and the merge logic are identical. Both versions were run with fake clients in the tests, and the Claude
+one also once for real.</p>
+<div class="code-tabs">
+<pre data-file="services/orchestrator/graph.py" data-lang="py" data-tag="course repo · OpenAI"><code>import json
+import operator
+import re
+from typing import TypedDict, Annotated
+
+from langfuse.openai import OpenAI
+from langgraph.graph import StateGraph, END
+from langgraph.constants import Send
+
+client = OpenAI()
+
+PROMPTS = {
+    "static_analysis": "You are a static analysis tool. Review this git diff for code complexity issues, unused variables, and poor naming. Return only a JSON array. Each item must have keys: file, line, severity (info/warning/error), message.",
+    "security": "You are a security scanner. Review this git diff for OWASP Top 10 vulnerabilities, hardcoded secrets, and SQL injection risks. Return only a JSON array. Each item must have keys: file, line, severity, message.",
+    "architecture": "You are an architecture reviewer. Review this git diff for separation of concerns violations, missing error handling, and improper dependency usage. Return only a JSON array. Each item must have keys: file, line, severity, message.",
+}
+
+
+def parse_json_response(raw: str) -&gt; list:
+    raw = raw.strip()
+    match = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw)
+    if match:
+        raw = match.group(1).strip()
+    try:
+        return json.loads(raw)
+    except Exception:
+        return []
+
+
+class GraphState(TypedDict):
+    diff: str
+    patterns: list[str]
+    findings: Annotated[list[dict], operator.add]
+
+
+def make_node(agent_name: str, get_prompt):
+    def node(state: GraphState) -&gt; dict:
+        prompt = get_prompt(state) if callable(get_prompt) else get_prompt
+        response = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": state["diff"]},
+            ],
+        )
+        items = parse_json_response(response.choices[0].message.content)
+        for item in items:
+            item["agent"] = agent_name
+        return {"findings": items}
+    return node
+
+
+def _style_prompt(state: GraphState) -&gt; str:
+    patterns_str = "\n".join(state["patterns"]) if state["patterns"] else "None"
+    return f"You are a code style reviewer. Review this git diff for formatting, readability, and consistency issues. Common patterns this team has had before: {patterns_str}. Return only a JSON array. Each item must have keys: file, line, severity, message."
+
+
+def merge_node(state: GraphState) -&gt; dict:
+    seen = set()
+    merged = []
+    for finding in state["findings"]:
+        key = (finding.get("file"), finding.get("line"), finding.get("agent"), finding.get("message"))
+        if key not in seen:
+            seen.add(key)
+            merged.append(finding)
+    return {"findings": merged}
+
+
+def fan_out(state: GraphState):
+    return [
+        Send("static_analysis", state),
+        Send("security", state),
+        Send("style", state),
+        Send("architecture", state),
+    ]
+
+
+def build_graph() -&gt; StateGraph:
+    builder = StateGraph(GraphState)
+
+    builder.add_node("static_analysis", make_node("static_analysis", PROMPTS["static_analysis"]))
+    builder.add_node("security", make_node("security", PROMPTS["security"]))
+    builder.add_node("style", make_node("style", _style_prompt))
+    builder.add_node("architecture", make_node("architecture", PROMPTS["architecture"]))
+    builder.add_node("merge", merge_node)
+
+    builder.set_conditional_entry_point(fan_out)
+
+    for name in ("static_analysis", "security", "style", "architecture"):
+        builder.add_edge(name, "merge")
+    builder.add_edge("merge", END)
+
+    return builder.compile()</code></pre>
+<pre data-file="services/orchestrator/graph.py" data-lang="py" data-provider="claude" data-tag="Claude + Gemini · no OpenAI key"><code>import json
+import operator
+import re
+from typing import TypedDict, Annotated
+
+from anthropic import Anthropic
+from langfuse import get_client, observe
+from langgraph.graph import StateGraph, END
+from langgraph.types import Send
+
+client = Anthropic()
+MODEL = "claude-haiku-5-5"
+
+PROMPTS = {
+    "static_analysis": "You are a static analysis tool. Review this git diff for code complexity issues, unused variables, and poor naming. Return only a JSON array. Each item must have keys: file, line, severity (info/warning/error), message.",
+    "security": "You are a security scanner. Review this git diff for OWASP Top 10 vulnerabilities, hardcoded secrets, and SQL injection risks. Return only a JSON array. Each item must have keys: file, line, severity, message.",
+    "architecture": "You are an architecture reviewer. Review this git diff for separation of concerns violations, missing error handling, and improper dependency usage. Return only a JSON array. Each item must have keys: file, line, severity, message.",
+}
+
+
+def parse_json_response(raw: str) -&gt; list:
+    raw = raw.strip()
+    match = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw)
+    if match:
+        raw = match.group(1).strip()
+    try:
+        return json.loads(raw)
+    except Exception:
+        return []
+
+
+class GraphState(TypedDict):
+    diff: str
+    patterns: list[str]
+    findings: Annotated[list[dict], operator.add]
+
+
+def make_node(agent_name: str, get_prompt):
+    @observe(name=agent_name, as_type="generation")
+    def node(state: GraphState) -&gt; dict:
+        prompt = get_prompt(state) if callable(get_prompt) else get_prompt
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=2000,
+            system=prompt,
+            messages=[{"role": "user", "content": state["diff"]}],
+        )
+        text = next((b.text for b in response.content if b.type == "text"), "")
+        get_client().update_current_generation(
+            model=MODEL,
+            output=text,
+            usage_details={"input": response.usage.input_tokens, "output": response.usage.output_tokens},
+        )
+        items = parse_json_response(text)
+        for item in items:
+            item["agent"] = agent_name
+        return {"findings": items}
+    return node
+
+
+def _style_prompt(state: GraphState) -&gt; str:
+    patterns_str = "\n".join(state["patterns"]) if state["patterns"] else "None"
+    return f"You are a code style reviewer. Review this git diff for formatting, readability, and consistency issues. Common patterns this team has had before: {patterns_str}. Return only a JSON array. Each item must have keys: file, line, severity, message."
+
+
+def merge_node(state: GraphState) -&gt; dict:
+    seen = set()
+    merged = []
+    for finding in state["findings"]:
+        key = (finding.get("file"), finding.get("line"), finding.get("agent"), finding.get("message"))
+        if key not in seen:
+            seen.add(key)
+            merged.append(finding)
+    return {"findings": merged}
+
+
+def fan_out(state: GraphState):
+    return [
+        Send("static_analysis", state),
+        Send("security", state),
+        Send("style", state),
+        Send("architecture", state),
+    ]
+
+
+def build_graph() -&gt; StateGraph:
+    builder = StateGraph(GraphState)
+
+    builder.add_node("static_analysis", make_node("static_analysis", PROMPTS["static_analysis"]))
+    builder.add_node("security", make_node("security", PROMPTS["security"]))
+    builder.add_node("style", make_node("style", _style_prompt))
+    builder.add_node("architecture", make_node("architecture", PROMPTS["architecture"]))
+    builder.add_node("merge", merge_node)
+
+    builder.set_conditional_entry_point(fan_out)
+
+    for name in ("static_analysis", "security", "style", "architecture"):
+        builder.add_edge(name, "merge")
+    builder.add_edge("merge", END)
+
+    return builder.compile()</code></pre>
+</div>
+<h4>Line by line (the lines that matter for the tool choice)</h4>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>6, 10</td><td><code>from langfuse.openai import OpenAI</code>, <code>client = OpenAI()</code></td><td>Langfuse's drop-in replacement for the OpenAI client: same API, but every call is also sent to Langfuse as a trace. It reads <code>OPENAI_API_KEY</code> and the Langfuse keys from the environment.</td></tr>
+<tr><td>12-16</td><td><code>PROMPTS = {...}</code></td><td>The fixed role prompts of three agents; each asks for a JSON array of <code>file</code>, <code>line</code>, <code>severity</code>, <code>message</code>. The fourth (style) prompt is built per review because it includes learned patterns.</td></tr>
+<tr><td>39-45</td><td><code>client.chat.completions.create(model="gpt-4o-mini", ...)</code></td><td>One LLM call per agent: the role prompt as system message, the PR diff as user message.</td></tr>
+<tr><td>69-75</td><td><code>Send("static_analysis", state)</code> &#8230;</td><td>Starts the four agents in parallel (LangGraph's fan-out).</td></tr>
+<tr><td>Claude 6, 11-12</td><td><code>from anthropic import Anthropic</code>, <code>MODEL = "claude-haiku-5-5"</code></td><td>The Anthropic client reads <code>ANTHROPIC_API_KEY</code>; Haiku is the cheap stand-in for gpt-4o-mini.</td></tr>
+<tr><td>Claude 39-53</td><td><code>@observe(...)</code>, <code>client.messages.create(..., max_tokens=2000, system=prompt, ...)</code>, <code>next(b.text for b in response.content if b.type == "text")</code></td><td>Same call for Claude: the system prompt is its own parameter, <code>max_tokens</code> is required, and the text is read from the first text block. Langfuse's <code>@observe</code> decorator records the call because there is no Anthropic drop-in client.</td></tr>
+</table></div>
+
+<div class="callout ok"><strong>What you should see</strong> Again nothing to run. Check that you can place each tool in one of the five
+layers above; the rest of the project introduces them one at a time in that bottom-up order.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Installing Redis on your laptop for the cloud version. On AWS it is ElastiCache, created by Terraform; a local Redis is only useful for
+local tests (this guide's Project Build page uses one in Docker).</li>
+<li>Mixing up Langfuse and Prometheus: Langfuse sees LLM calls only; Prometheus sees HTTP requests to every service.</li>
+</ul></div>
+
+<h3>Lecture 112 · Setting Up Required Accounts and Tools</h3>
+<p>The presenter opens the repository's README, section "Phase 1: Accounts You Need", and walks through it. Four accounts: AWS (for
+EKS, RDS, ElastiCache, S3; he mentions new-account credits), GitHub (free; the code and the GitHub App live there), OpenAI (the model is
+gpt-4o-mini; buy prepaid credits) and Langfuse (free tier, for tracing). Then "Phase 2" tools: the AWS CLI and Terraform are left for the
+next lecture; Git, kubectl and Helm you install from their official pages. He links to other authors' install videos in the course
+resources rather than recording his own, because the steps differ per operating system.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Map of four accounts and five tools: AWS account used by the AWS CLI, Terraform, kubectl and Helm; GitHub account used by Git and for the GitHub App and Actions; OpenAI or Anthropic account used by the orchestrator and RAGAS; Langfuse account used by the orchestrator for tracing">
+  <text class="title" x="380" y="22" text-anchor="middle">Four accounts, five tools, and who uses what</text>
+  <text class="label" x="120" y="48" text-anchor="middle">Accounts</text>
+  <text class="label" x="620" y="48" text-anchor="middle">Tools on your machine</text>
+  <rect class="box-warn" x="20" y="60" width="200" height="44" rx="8"/>
+  <text x="120" y="80" text-anchor="middle">AWS</text>
+  <text class="small" x="120" y="96" text-anchor="middle">pay as you go, card needed</text>
+  <rect class="box" x="20" y="120" width="200" height="44" rx="8"/>
+  <text x="120" y="140" text-anchor="middle">GitHub</text>
+  <text class="small" x="120" y="156" text-anchor="middle">free</text>
+  <rect class="box-ok" x="20" y="180" width="200" height="44" rx="8"/>
+  <text x="120" y="200" text-anchor="middle">OpenAI or Anthropic</text>
+  <text class="small" x="120" y="216" text-anchor="middle">prepaid credits</text>
+  <rect class="box-info" x="20" y="240" width="200" height="44" rx="8"/>
+  <text x="120" y="260" text-anchor="middle">Langfuse</text>
+  <text class="small" x="120" y="276" text-anchor="middle">free tier</text>
+  <rect class="box2" x="540" y="60" width="200" height="34" rx="8"/>
+  <text class="mono" x="640" y="82" text-anchor="middle">aws</text>
+  <rect class="box2" x="540" y="102" width="200" height="34" rx="8"/>
+  <text class="mono" x="640" y="124" text-anchor="middle">terraform</text>
+  <rect class="box2" x="540" y="144" width="200" height="34" rx="8"/>
+  <text class="mono" x="640" y="166" text-anchor="middle">kubectl</text>
+  <rect class="box2" x="540" y="186" width="200" height="34" rx="8"/>
+  <text class="mono" x="640" y="208" text-anchor="middle">helm</text>
+  <rect class="box2" x="540" y="228" width="200" height="34" rx="8"/>
+  <text class="mono" x="640" y="250" text-anchor="middle">git</text>
+  <path class="arrow" d="M538,77 H222"/>
+  <path class="line dashed" d="M538,119 L222,90"/>
+  <path class="line dashed" d="M538,161 L222,96"/>
+  <path class="line dashed" d="M538,203 L222,100"/>
+  <path class="arrow" d="M538,245 L222,145"/>
+  <rect class="box" x="270" y="248" width="180" height="44" rx="8"/>
+  <text x="360" y="266" text-anchor="middle">used by the services</text>
+  <text class="small" x="360" y="283" text-anchor="middle">as Kubernetes secrets</text>
+  <path class="arrow-accent" d="M222,202 C246,202 250,246 268,258"/>
+  <path class="arrow-accent" d="M222,264 H268"/>
+</svg>
+<figcaption>Everything on the right talks to AWS (dashed lines go through the credentials <code>aws</code> stores), except
+<code>git</code>, which talks to GitHub. <strong>The LLM and Langfuse keys are never used on your machine in the course: they end up in a
+Kubernetes secret that the services read.</strong></figcaption>
+</figure>
+
+<p>The README's check that all five tools are installed (open a new terminal first, so it picks up the new PATH):</p>
+<pre data-file="verify the five tools (CMD, PowerShell or a macOS/Linux terminal)" data-lang="sh" data-tag="from the repo README, Phase 2"><code>aws --version
+terraform --version
+kubectl version --client
+git --version
+helm version</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>aws --version</code></td><td>Prints <code>aws-cli/2.x.x Python/3.x Windows/...</code>. The course uses version 2.</td></tr>
+<tr><td>2</td><td><code>terraform --version</code></td><td>Prints <code>Terraform v1.x.x</code> and the platform, for example <code>on windows_amd64</code>.</td></tr>
+<tr><td>3</td><td><code>kubectl version --client</code></td><td><code>--client</code> asks only for the local version; without it kubectl also tries to reach a cluster, which does not exist yet.</td></tr>
+<tr><td>4</td><td><code>git --version</code></td><td>Git pushes the code to GitHub, which starts the pipelines.</td></tr>
+<tr><td>5</td><td><code>helm version</code></td><td>Helm installs the load balancer controller, Prometheus and Grafana into the cluster later.</td></tr>
+</table></div>
+
+<div class="callout"><strong>Video vs README: how much OpenAI credit?</strong> The video says five dollars of credit is the minimum and
+enough for months; the README says add at least ten dollars and set a monthly usage limit of twenty. Model prices and minimum top-ups
+change; check the provider's billing page. The course's README estimates about USD 0.15 of gpt-4o-mini per 100 reviewed PRs.</div>
+<div class="callout" data-prov="claude"><strong>Claude + Gemini mode: which account?</strong> With the Claude variant you need an Anthropic
+API account (console.anthropic.com) with prepaid credits instead of OpenAI, and the secret is called <code>ANTHROPIC_API_KEY</code>. Our
+single real review with <code>claude-haiku-5-5</code> made four small calls. Gemini is not needed in this project (no images or speech).</div>
+<div class="callout"><strong>Good to know: what the README adds.</strong> In Langfuse, create a project (the README calls it
+<code>ai-code-reviewer</code>) and an API key pair: a public key starting <code>pk-lf-</code> and a secret key. Keep both somewhere safe; they
+go into the Kubernetes secret later, never into Git. The README also lists the machine requirements: Windows 10/11 (macOS and Linux work
+as well with the equivalent commands), 4 GB RAM, 5 GB disk. Your machine never builds images or runs the app; GitHub's servers build and
+AWS runs.</div>
+<div class="callout ok"><strong>What you should see</strong> Four logins that work and five version numbers printed by the commands
+above. If one command says "not recognized" or "command not found", that tool is not installed or not on the PATH.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Testing in a terminal that was open during the install. Windows only gives new terminals the updated PATH.</li>
+<li>Skipping Helm because it is not in lecture 111's list; the deployment lectures need it.</li>
+<li>Saving API keys in a text file inside the project folder, where <code>git add .</code> would pick them up.</li>
+</ul></div>
+
+<h3>Lecture 113 · Installing and Configuring Terraform and AWS CLI</h3>
+<p>Three jobs, shown on Windows 11: install the AWS CLI, create an IAM user with an access key and connect the CLI to it, then install
+Terraform and put it on the PATH.</p>
+
+<p><strong>1. AWS CLI.</strong> From the AWS documentation page "Installing or updating the latest version of the AWS CLI", download the
+Windows MSI (<code>AWSCLIV2.msi</code>) and click through the installer; on macOS use the <code>.pkg</code> installer from the same page.
+Check with <code>aws --version</code> in a new terminal.</p>
+
+<p><strong>2. An IAM user and its access key</strong>, in the AWS console:</p>
+<ol class="steps">
+<li>Sign in as the <a class="term" href="glossary.html#root-user">root user</a> (the e-mail you signed up with) and turn on
+<a class="term" href="glossary.html#mfa">MFA</a> if it is not on yet.</li>
+<li>Search for <strong>IAM</strong>, open <strong>Users</strong>, click <strong>Create user</strong>, give it a name (the README uses
+<code>ai-reviewer-deployer</code>). Console access is not needed.</li>
+<li>Choose <strong>Attach policies directly</strong>, tick <code>AdministratorAccess</code>, click Next and <strong>Create user</strong>.</li>
+<li>Open the user, tab <strong>Security credentials</strong>, <strong>Create access key</strong>, use case <strong>Command Line Interface
+(CLI)</strong>, tick the confirmation, Next, <strong>Create access key</strong>.</li>
+<li>Copy the <a class="term" href="glossary.html#access-key">access key ID and secret access key</a> now: the secret is shown only once.</li>
+</ol>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Flow: IAM user with AdministratorAccess gets an access key; aws configure writes the key to the credentials file and the region and output format to the config file in the .aws folder; the aws command and Terraform read those files to call the AWS account">
+  <text class="title" x="380" y="22" text-anchor="middle">Where the access key goes and who reads it</text>
+  <rect class="box-warn" x="20" y="50" width="160" height="56" rx="8"/>
+  <text x="100" y="73" text-anchor="middle">IAM user</text>
+  <text class="small" x="100" y="91" text-anchor="middle">AdministratorAccess</text>
+  <rect class="box" x="210" y="50" width="150" height="56" rx="8"/>
+  <text x="285" y="73" text-anchor="middle">access key</text>
+  <text class="small" x="285" y="91" text-anchor="middle">id + secret</text>
+  <rect class="box-solid" x="390" y="50" width="140" height="56" rx="8"/>
+  <text class="on-solid mono" x="460" y="83" text-anchor="middle">aws configure</text>
+  <path class="arrow" d="M182,78 H208"/>
+  <path class="arrow" d="M362,78 H388"/>
+  <rect class="box2" x="560" y="40" width="180" height="40" rx="8"/>
+  <text class="mono small" x="650" y="65" text-anchor="middle">~/.aws/credentials</text>
+  <rect class="box2" x="560" y="90" width="180" height="40" rx="8"/>
+  <text class="mono small" x="650" y="115" text-anchor="middle">~/.aws/config</text>
+  <path class="arrow" d="M532,70 L558,62"/>
+  <path class="arrow" d="M532,86 L558,106"/>
+  <rect class="box-ok" x="390" y="160" width="140" height="44" rx="8"/>
+  <text class="mono" x="460" y="187" text-anchor="middle">aws, terraform</text>
+  <path class="arrow" d="M650,132 C650,180 600,182 532,182"/>
+  <rect class="box-info" x="140" y="160" width="200" height="44" rx="8"/>
+  <text x="240" y="181" text-anchor="middle">your AWS account</text>
+  <text class="small" x="240" y="197" text-anchor="middle">region us-east-1</text>
+  <path class="arrow-ok" d="M388,182 H342"/>
+</svg>
+<figcaption>The secret lands in a plain text file in your home folder (<code>C:\Users\&lt;you&gt;\.aws\</code> on Windows,
+<code>~/.aws/</code> on macOS/Linux). <strong>Terraform finds the same file automatically, which is why configuring the CLI once is enough
+for both tools.</strong></figcaption>
+</figure>
+
+<p>Then connect the CLI. The session looks like this (your own values instead of the placeholders; the list output masks the keys):</p>
+<pre data-file="aws configure session (placeholders)" data-lang="text" data-tag="README Phase 3 + video"><code>C:\&gt; aws configure
+AWS Access Key ID [None]: &lt;paste your access key id&gt;
+AWS Secret Access Key [None]: &lt;paste your secret access key&gt;
+Default region name [None]: us-east-1
+Default output format [None]: json
+
+C:\&gt; aws configure list
+      Name                    Value             Type    Location
+      ----                    -----             ----    --------
+   profile                &lt;not set&gt;             None    None
+access_key     ****************EXMP shared-credentials-file
+secret_key     ****************exmp shared-credentials-file
+    region                us-east-1      config-file    ~/.aws/config</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>aws configure</code></td><td>Asks four questions and saves the answers for the <code>default</code> profile.</td></tr>
+<tr><td>2-3</td><td>Access Key ID, Secret Access Key</td><td>Paste the two values from the console. They are stored in plain text in your <code>.aws</code> folder; never paste them into chats, code or screenshots.</td></tr>
+<tr><td>4</td><td><code>us-east-1</code></td><td>The region the course uses everywhere: Terraform's default, the workflows and the image addresses in the manifests all say <code>us-east-1</code>. Pick another only if you change all of those.</td></tr>
+<tr><td>5</td><td><code>json</code></td><td>Output format of CLI commands.</td></tr>
+<tr><td>7-12</td><td><code>aws configure list</code></td><td>Shows which credentials and region the CLI will use and where they come from, with the keys masked.</td></tr>
+</table></div>
+
+<p>The README adds a better check than <code>aws configure list</code>: ask AWS who you are. This proves the key actually works, and the
+account id it prints is needed later.</p>
+<pre data-file="check the key and get your account id" data-lang="sh" data-tag="from the repo README, Phase 3"><code>aws sts get-caller-identity
+aws sts get-caller-identity --query Account --output text</code></pre>
+<pre data-file="output of the first command (placeholders)" data-lang="json" data-tag="shape of the real answer"><code>{
+    "UserId": "AIDAEXAMPLEUSERID1234",
+    "Account": "123456789012",
+    "Arn": "arn:aws:iam::123456789012:user/ai-reviewer-deployer"
+}</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>aws sts get-caller-identity</code></td><td>Calls AWS with your key; the answer names the account and the user. An error here means the key or region is wrong.</td></tr>
+<tr><td>2</td><td><code>--query Account --output text</code></td><td>Prints only the 12-digit account id. Note it down: it is part of every ECR image address in the Kubernetes manifests and of a GitHub secret later.</td></tr>
+</table></div>
+
+<p><strong>3. Terraform.</strong> From HashiCorp's install page, download the Windows zip, extract <code>terraform.exe</code>, create the
+folder <code>C:\Program Files\Terraform</code> (Windows asks for administrator permission), move the exe there, and add that folder to the
+system <code>Path</code>: Windows search "environment variables", <strong>Edit the system environment variables</strong>, <strong>Environment
+Variables</strong>, under System variables select <strong>Path</strong>, <strong>Edit</strong>, <strong>New</strong>, paste the folder, OK
+three times. Open a new terminal and run <code>terraform -version</code>.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Decision tree for the Terraform download: on Windows, check System type in Settings, About; x64-based PC means AMD64, ARM-based PC means ARM64; 386 is only for 32-bit Windows; on macOS use Homebrew; on Linux use HashiCorp's package repository">
+  <text class="title" x="380" y="22" text-anchor="middle">Which Terraform download?</text>
+  <rect class="box-solid" x="300" y="40" width="160" height="40" rx="8"/>
+  <text class="on-solid" x="380" y="65" text-anchor="middle">Your computer</text>
+  <rect class="box" x="40" y="110" width="180" height="44" rx="8"/>
+  <text x="130" y="130" text-anchor="middle">Windows</text>
+  <text class="small" x="130" y="146" text-anchor="middle">Settings &#62; System &#62; About</text>
+  <rect class="box" x="300" y="110" width="160" height="44" rx="8"/>
+  <text x="380" y="137" text-anchor="middle">macOS</text>
+  <rect class="box" x="540" y="110" width="180" height="44" rx="8"/>
+  <text x="630" y="137" text-anchor="middle">Linux</text>
+  <path class="arrow" d="M330,82 L180,108"/>
+  <path class="arrow" d="M380,82 V108"/>
+  <path class="arrow" d="M430,82 L580,108"/>
+  <rect class="box-ok" x="10" y="190" width="110" height="46" rx="8"/>
+  <text x="65" y="210" text-anchor="middle">x64: AMD64</text>
+  <text class="small" x="65" y="226" text-anchor="middle">almost everyone</text>
+  <rect class="box-info" x="128" y="190" width="100" height="46" rx="8"/>
+  <text x="178" y="210" text-anchor="middle">ARM64</text>
+  <text class="small" x="178" y="226" text-anchor="middle">ARM laptops</text>
+  <rect class="box-bad" x="236" y="190" width="90" height="46" rx="8"/>
+  <text x="281" y="210" text-anchor="middle">386</text>
+  <text class="small" x="281" y="226" text-anchor="middle">32-bit only</text>
+  <path class="arrow" d="M100,156 L70,188"/>
+  <path class="arrow" d="M140,156 L175,188"/>
+  <path class="line dashed" d="M190,156 L275,188"/>
+  <rect class="box-ok" x="340" y="190" width="160" height="46" rx="8"/>
+  <text x="420" y="210" text-anchor="middle">Homebrew</text>
+  <text class="small" x="420" y="226" text-anchor="middle">hashicorp/tap</text>
+  <path class="arrow" d="M390,156 L410,188"/>
+  <rect class="box-ok" x="540" y="190" width="180" height="46" rx="8"/>
+  <text x="630" y="210" text-anchor="middle">apt / dnf repo</text>
+  <text class="small" x="630" y="226" text-anchor="middle">from HashiCorp's page</text>
+  <path class="arrow" d="M630,156 V188"/>
+</svg>
+<figcaption>Windows shows "System type: 64-bit operating system, x64-based processor" (or ARM-based) under About. <strong>Pick AMD64 on a
+normal 64-bit PC; the 386 build shown in the video is the 32-bit one.</strong></figcaption>
+</figure>
+
+<div class="callout"><strong>Video vs README: 386 or AMD64?</strong> The presenter downloads the <code>windows_386</code> zip and says most
+viewers will want it. <code>386</code> is the 32-bit build; practically every Windows 10/11 PC is 64-bit, and the README correctly says
+<strong>AMD64</strong> (ARM64 on ARM laptops). The 32-bit build usually runs on 64-bit Windows too, but there is no reason to choose it.</div>
+<div class="callout"><strong>Video vs README: where to put terraform.exe.</strong> The README copies <code>terraform.exe</code> (and later
+<code>kubectl.exe</code> and <code>helm.exe</code>) into <code>C:\Windows\System32\</code>, which is already on the PATH. The video's own folder
+plus a PATH entry is tidier: you can see and update your tools in one place and you do not mix them with Windows system files.</div>
+
+<p>If you prefer typing to clicking, the PATH change can be done in an administrator PowerShell; on macOS, Homebrew does the whole install:</p>
+<pre data-file="add Terraform to the system PATH (PowerShell, as administrator)" data-lang="ps" data-tag="alternative to the dialog"><code># PowerShell alternative to the "Edit the system environment variables" dialog (run as Administrator).
+# Assumes terraform.exe is already in C:\Program Files\Terraform, as in the video.
+$dir = "C:\Program Files\Terraform"
+$path = [Environment]::GetEnvironmentVariable("Path", "Machine")
+if (-not ($path -split ";" -contains $dir)) {
+    [Environment]::SetEnvironmentVariable("Path", "$path;$dir", "Machine")
+}
+# Close and reopen the terminal, then:
+terraform -version</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>3</td><td><code>$dir = "C:\Program Files\Terraform"</code></td><td>The folder that contains <code>terraform.exe</code>, as in the video.</td></tr>
+<tr><td>4</td><td><code>GetEnvironmentVariable("Path", "Machine")</code></td><td>Reads the system-wide PATH (the "System variables" list in the dialog).</td></tr>
+<tr><td>5-7</td><td><code>if (-not (... -contains $dir)) { SetEnvironmentVariable(...) }</code></td><td>Appends the folder only if it is not there yet, so running the script twice does no harm.</td></tr>
+<tr><td>9</td><td><code>terraform -version</code></td><td>Run it in a <em>new</em> terminal; the current one still has the old PATH.</td></tr>
+</table></div>
+<pre data-file="install on macOS with Homebrew" data-lang="sh" data-tag="from HashiCorp&#x27;s and Homebrew&#x27;s pages"><code># macOS with Homebrew (HashiCorp's own tap for Terraform)
+brew tap hashicorp/tap
+brew install hashicorp/tap/terraform
+brew install awscli kubectl helm
+terraform -version
+aws --version</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>2-3</td><td><code>brew tap hashicorp/tap</code>, <code>brew install hashicorp/tap/terraform</code></td><td>HashiCorp's own Homebrew source, which always has the current Terraform release.</td></tr>
+<tr><td>4</td><td><code>brew install awscli kubectl helm</code></td><td>The other three cloud tools in one line (Git comes with Apple's command-line tools).</td></tr>
+<tr><td>5-6</td><td><code>terraform -version</code>, <code>aws --version</code></td><td>The same checks as on Windows.</td></tr>
+</table></div>
+
+<details class="primer"><summary>New to the PATH? Why "command not found" happens</summary>
+<p>When you type <code>terraform</code>, the terminal does not search your whole disk. It looks only in the folders listed in the
+<a class="term" href="glossary.html#environment-variable">environment variable</a> <code>PATH</code> (Windows: <code>Path</code>), in order,
+and runs the first <code>terraform.exe</code> it finds. Adding <code>C:\Program Files\Terraform</code> to that list is what makes the command
+work from any folder. Terminals copy the PATH when they start, so a terminal opened before the change will not see it.</p>
+</details>
+
+<div class="callout warn"><strong>Security: an administrator key on your laptop.</strong> <code>AdministratorAccess</code> on a long-lived
+access key is what the course uses because Terraform creates many kinds of resources. Anyone who gets that key controls your account.
+Keep MFA on the root user, never commit or share the key, and deactivate or delete it in IAM when you finish the project. Later the
+pipelines do <em>not</em> use this key: they get short-lived credentials through <a class="term" href="glossary.html#oidc">OIDC</a>.</div>
+<div class="callout"><strong>Good to know: free credits.</strong> The presenter mentions AWS credits for new accounts and notes himself
+that the offer has changed. Check the current <a class="term" href="glossary.html#free-tier">free tier</a> terms on aws.amazon.com: EKS,
+the load balancers and RDS in this project are not free, credits or not, and this project costs real money every hour it runs.</div>
+<div class="callout ok"><strong>What you should see</strong> <code>aws --version</code> prints version 2; <code>aws sts get-caller-identity</code>
+prints your account id and <code>arn:aws:iam::&lt;account-id&gt;:user/&lt;your-user&gt;</code>; <code>terraform -version</code> prints
+<code>Terraform v1.x</code> on <code>windows_amd64</code> (or your platform).</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Closing the access-key page before copying the secret: you cannot see it again; create a new key and delete the old one.</li>
+<li>Pasting the folder path with a typo, or the path of the exe instead of its folder, into Path.</li>
+<li>Choosing a different region in <code>aws configure</code> but leaving <code>us-east-1</code> in the workflows and manifests: the pipeline
+then pushes images to a region where your cluster is not.</li>
+<li>Using the root user's own access keys. Always create an IAM user for the CLI.</li>
+</ul></div>
+
+<h3>Lecture 114 · Project Architecture Deep Dive</h3>
+<p>The presenter walks the architecture diagram he drew in Mermaid (it is the file <code>final-diagram.mmd</code> in the repository). He
+starts with the request path, then the learning loop, then the DevOps and monitoring boxes, and ends by retelling the whole path once
+more. This is the diagram source with the decorative emoji removed (you can paste it into any Mermaid viewer, for example the Mermaid
+Live Editor or a Markdown preview in VS Code with a Mermaid extension):</p>
+<pre data-file="final-diagram.mmd (emoji removed)" data-lang="text" data-tag="course repo"><code>flowchart TB
+
+%% USERS / ENTRY
+A[Developer Creates Pull Request on GitHub] --&gt; B[GitHub PR Event]
+B --&gt; C[Public Webhook URL]
+
+%% INFRA ENTRY
+C --&gt; D[AWS Application Load Balancer]
+
+%% GATEWAY
+D --&gt; E[Gateway Service : FastAPI]
+E --&gt; E1[Verify HMAC Signature]
+E --&gt; E2[Reject Fake Requests]
+E --&gt; F[Forward Verified Event]
+
+%% WEBHOOK
+F --&gt; G[Webhook Service : FastAPI]
+G --&gt; G1[Parse PR Number / Repo / SHA]
+G --&gt; G2[Deduplicate Existing SHA]
+G --&gt; G3[Store PR Metadata]
+
+%% DATABASE
+G3 --&gt; DB[(PostgreSQL RDS)]
+
+%% QUEUE
+G --&gt; H[Push Job to Redis Queue]
+H --&gt; R[(Redis / ElastiCache)]
+
+%% WORKER
+R --&gt; I[Celery Worker]
+
+%% ORCHESTRATOR
+I --&gt; J[Orchestrator Service]
+J --&gt; J1[Fetch Code Diff from GitHub API]
+J --&gt; J2[Load Past Repo Patterns]
+J --&gt; J3[Run LangGraph Multi-Agent Review]
+
+%% AI AGENTS
+J3 --&gt; K1[Static Analysis Agent]
+J3 --&gt; K2[Security Agent]
+J3 --&gt; K3[Style Agent]
+J3 --&gt; K4[Architecture Agent]
+
+K1 --&gt; L[Merge Findings]
+K2 --&gt; L
+K3 --&gt; L
+K4 --&gt; L
+
+L --&gt; M[Remove Duplicate Comments]
+M --&gt; N[Save Findings to DB]
+
+N --&gt; DB
+
+%% REVIEWER
+M --&gt; O[Reviewer Service]
+O --&gt; O1[Generate GitHub App JWT]
+O --&gt; O2[Create Installation Token]
+O --&gt; O3[Post Inline Comments]
+O --&gt; O4[Post Summary Review]
+
+O --&gt; P[GitHub Pull Request Updated]
+
+%% FEEDBACK LOOP
+P --&gt; Q[Developer Fixes Code &amp; Pushes Again]
+Q --&gt; B
+
+%% MERGE EVENT
+P --&gt; Z{PR Merged?}
+Z --&gt;|Yes| AA[Learner Worker]
+AA --&gt; AB[Learner Service]
+AB --&gt; AC[Extract Frequent Issues]
+AC --&gt; AD[Store Repo Patterns]
+AD --&gt; DB
+AD --&gt; AE[Future Reviews Become Smarter]
+
+%% MONITORING
+subgraph Monitoring &amp; Observability
+MO1[Prometheus]
+MO2[Grafana]
+MO3[LangFuse]
+end
+
+E --&gt; MO1
+G --&gt; MO1
+J --&gt; MO1
+O --&gt; MO1
+J --&gt; MO3
+MO1 --&gt; MO2
+
+%% DEPLOYMENT
+subgraph DevOps CI/CD
+CI1[GitHub Actions]
+CI2[Docker Build]
+CI3[AWS ECR]
+CI4[EKS Kubernetes Cluster]
+end
+
+CI1 --&gt; CI2 --&gt; CI3 --&gt; CI4
+CI4 --&gt; E
+CI4 --&gt; G
+CI4 --&gt; J
+CI4 --&gt; O
+CI4 --&gt; AB
+CI4 --&gt; I</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>1</td><td><code>flowchart TB</code></td><td>A Mermaid flowchart drawn top to bottom. <code>A[...]</code> is a box, <code>DB[(...)]</code> a database cylinder, <code>Z{...}</code> a decision, <code>--&gt;</code> an arrow, <code>%%</code> a comment.</td></tr>
+<tr><td>4-8</td><td>Developer, PR event, public webhook URL, load balancer</td><td>The entry: GitHub sends the event to a public address, which is an AWS load balancer in front of the cluster.</td></tr>
+<tr><td>11-14</td><td>Gateway: verify HMAC, reject fakes, forward</td><td>Service 1, the security check shown earlier on this page.</td></tr>
+<tr><td>17-23</td><td>Webhook: parse, deduplicate, store</td><td>Service 2 reads PR number, repository and head SHA, skips an event it has already seen and writes a row to PostgreSQL.</td></tr>
+<tr><td>26-30</td><td>Redis queue, Celery worker</td><td>The webhook service puts a job on a Redis queue and answers at once; a Celery worker picks the job up in the background.</td></tr>
+<tr><td>33-36</td><td>Orchestrator: fetch diff, load past patterns, run LangGraph</td><td>Service 3 gets only the changed lines from GitHub and the repository's learned patterns from the database.</td></tr>
+<tr><td>39-52</td><td>Four agents, merge, remove duplicates, save</td><td>The four agents run in parallel; their lists are merged, exact duplicates dropped, and the findings saved.</td></tr>
+<tr><td>55-61</td><td>Reviewer: JWT, installation token, inline comments, summary</td><td>Service 4 authenticates as the GitHub App and posts the review on the PR.</td></tr>
+<tr><td>64-65</td><td>Developer fixes and pushes again</td><td>A new push is a new event with a new head SHA, so the cycle starts again.</td></tr>
+<tr><td>68-74</td><td>PR merged? Learner worker, learner service, store patterns</td><td>Service 5 runs only on merge and records recurring problems for future reviews.</td></tr>
+<tr><td>77-88</td><td>Monitoring subgraph</td><td>Prometheus scrapes the services, Grafana draws them, Langfuse traces the orchestrator's LLM calls.</td></tr>
+<tr><td>91-103</td><td>DevOps subgraph</td><td>GitHub Actions builds Docker images, pushes them to ECR, and EKS runs them.</td></tr>
+</table></div>
+
+<p>Where all of that physically runs once Terraform and the pipelines have done their work:</p>
+<figure class="diagram">
+<svg viewBox="0 0 760 400" role="img" aria-label="AWS architecture: inside a VPC in us-east-1, an EKS cluster with two t3.medium nodes runs pods for gateway, webhook, orchestrator, reviewer, learner and two Celery workers; an ALB in front of the gateway; RDS PostgreSQL and ElastiCache Redis in the same VPC; ECR holds the images; GitHub and the LLM API are outside">
+  <text class="title" x="380" y="22" text-anchor="middle">Where it runs: one region, one VPC, one cluster</text>
+  <rect class="zone" x="15" y="36" width="560" height="350" rx="8"/>
+  <text class="label" x="28" y="54">AWS us-east-1 &#183; VPC 10.0.0.0/16</text>
+  <rect class="box-info" x="35" y="66" width="160" height="40" rx="8"/>
+  <text x="115" y="91" text-anchor="middle">ALB (ingress)</text>
+  <rect class="zone" x="35" y="118" width="520" height="168" rx="8"/>
+  <text class="label" x="48" y="136">EKS cluster &#183; 2 x t3.medium nodes (min 1, max 3)</text>
+  <rect class="box-warn" x="50" y="148" width="110" height="36" rx="8"/>
+  <text x="105" y="171" text-anchor="middle">gateway</text>
+  <rect class="box" x="170" y="148" width="110" height="36" rx="8"/>
+  <text x="225" y="171" text-anchor="middle">webhook</text>
+  <rect class="box-ok" x="290" y="148" width="120" height="36" rx="8"/>
+  <text x="350" y="171" text-anchor="middle">orchestrator</text>
+  <rect class="box-ok" x="420" y="148" width="120" height="36" rx="8"/>
+  <text x="480" y="171" text-anchor="middle">reviewer</text>
+  <rect class="box" x="50" y="196" width="110" height="36" rx="8"/>
+  <text x="105" y="219" text-anchor="middle">learner</text>
+  <rect class="box2" x="170" y="196" width="180" height="36" rx="8"/>
+  <text x="260" y="219" text-anchor="middle">webhook-worker (x2)</text>
+  <rect class="box2" x="360" y="196" width="180" height="36" rx="8"/>
+  <text x="450" y="219" text-anchor="middle">learner-worker</text>
+  <text class="small" x="295" y="262" text-anchor="middle">pods are placed by Kubernetes on any node with room; not one service per node</text>
+  <path class="arrow" d="M115,108 V146"/>
+  <rect class="box2" x="60" y="304" width="210" height="56" rx="8"/>
+  <text x="165" y="326" text-anchor="middle">RDS PostgreSQL 15</text>
+  <text class="small" x="165" y="344" text-anchor="middle">db.t3.micro &#183; codereviewer</text>
+  <rect class="box2" x="320" y="304" width="210" height="56" rx="8"/>
+  <text x="425" y="326" text-anchor="middle">ElastiCache Redis 7</text>
+  <text class="small" x="425" y="344" text-anchor="middle">cache.t3.micro &#183; Celery</text>
+  <path class="line dashed" d="M165,288 V302"/>
+  <path class="line dashed" d="M425,288 V302"/>
+  <rect class="box" x="600" y="50" width="145" height="44" rx="8"/>
+  <text x="672" y="77" text-anchor="middle">GitHub</text>
+  <rect class="box" x="600" y="120" width="145" height="44" rx="8"/>
+  <text x="672" y="140" text-anchor="middle">ECR</text>
+  <text class="small" x="672" y="156" text-anchor="middle">6 image repos</text>
+  <rect class="box-ok" x="600" y="190" width="145" height="44" rx="8"/>
+  <text x="672" y="210" text-anchor="middle">LLM API</text>
+  <text class="small" x="672" y="226" text-anchor="middle">OpenAI or Claude</text>
+  <rect class="box-info" x="600" y="260" width="145" height="44" rx="8"/>
+  <text x="672" y="287" text-anchor="middle">Langfuse cloud</text>
+  <path class="arrow" d="M598,72 L197,82"/>
+  <path class="line dashed" d="M598,142 H557"/>
+  <path class="line dashed" d="M598,212 H557"/>
+  <path class="line dashed" d="M598,282 H557"/>
+</svg>
+<figcaption>The application lives in seven Deployments on two worker nodes; the database and Redis are managed AWS services next to the
+cluster. <strong>Kubernetes decides which node runs which pod; the course's Terraform asks for two t3.medium nodes, not five.</strong>
+(ECR has six repositories: one per service plus one for the RAGAS evaluation image.)</figcaption>
+</figure>
+
+<p>This is the part of <code>infra/terraform/main.tf</code> (lines 92 to 100 of the file) that decides the number and size of the nodes:</p>
+<pre data-file="infra/terraform/main.tf, lines 92-100" data-lang="text" data-tag="course repo, terraform validate ok"><code>  eks_managed_node_groups = {
+    default = {
+      instance_types = ["t3.medium"]
+
+      min_size     = 1
+      max_size     = 3
+      desired_size = 2
+    }
+  }</code></pre>
+<div class="table-wrap"><table class="lines">
+<tr><th>Line(s)</th><th>Code</th><th>What it does &amp; why</th></tr>
+<tr><td>92-93</td><td><code>eks_managed_node_groups = { default = {</code></td><td>One group of worker machines that EKS manages (creates, replaces, upgrades) for you, named <code>default</code>.</td></tr>
+<tr><td>94</td><td><code>instance_types = ["t3.medium"]</code></td><td>Each node is an EC2 t3.medium: 2 vCPU, 4 GB memory.</td></tr>
+<tr><td>96-98</td><td><code>min_size = 1</code>, <code>max_size = 3</code>, <code>desired_size = 2</code></td><td>Start with two nodes; the group may shrink to one or grow to three (nothing in the project adds a node autoscaler, so it stays at two).</td></tr>
+</table></div>
+
+<div class="callout"><strong>Video vs repo: five nodes, one per service?</strong> The presenter says the cluster has five nodes with one
+service on each. The Terraform creates <strong>two</strong> t3.medium nodes, the README says the same, and Kubernetes spreads the seven
+Deployments (five services plus two Celery workers) over them as it sees fit.</div>
+
+<p>One more detail from this lecture deserves a picture, because the video describes it the other way round: what the webhook service
+does when the same pull request sends another event.</p>
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Decision: for opened, reopened or synchronize events, the webhook service looks for a row with the same repository, PR number and head SHA; if found it returns already_processing; if not, it inserts a new pending row and queues analyze_pr; older rows are kept">
+  <text class="title" x="380" y="22" text-anchor="middle">Deduplication in the webhook service</text>
+  <rect class="box-solid" x="270" y="38" width="220" height="44" rx="8"/>
+  <text class="on-solid" x="380" y="58" text-anchor="middle">PR event arrives</text>
+  <text class="on-solid small" x="380" y="74" text-anchor="middle">opened / reopened / synchronize</text>
+  <rect class="box-warn" x="230" y="108" width="300" height="50" rx="8"/>
+  <text x="380" y="128" text-anchor="middle">row with same repo + PR number</text>
+  <text x="380" y="146" text-anchor="middle">+ head SHA already exists?</text>
+  <path class="arrow" d="M380,84 V106"/>
+  <rect class="box-info" x="30" y="190" width="250" height="56" rx="8"/>
+  <text x="155" y="212" text-anchor="middle">yes: return</text>
+  <text class="mono small" x="155" y="230" text-anchor="middle">already_processing</text>
+  <rect class="box-ok" x="480" y="190" width="250" height="56" rx="8"/>
+  <text x="605" y="212" text-anchor="middle">no: INSERT a new row</text>
+  <text class="small" x="605" y="230" text-anchor="middle">status pending, queue analyze_pr</text>
+  <path class="arrow" d="M300,160 L200,188"/>
+  <path class="arrow" d="M460,160 L560,188"/>
+  <text class="small" x="225" y="176">same SHA</text>
+  <text class="small" x="510" y="176">new push, new SHA</text>
+  <text class="small" x="380" y="264" text-anchor="middle">older rows for the same PR stay in the table; nothing is overwritten</text>
+</svg>
+<figcaption>GitHub can deliver the same event twice; the SHA check makes the second delivery harmless. <strong>A new push creates a new row
+and a new review; the old row is kept, not updated.</strong> (Tested: same SHA gave <code>already_processing</code>, a new SHA a second row.)</figcaption>
+</figure>
+
+<div class="callout"><strong>Video vs repo: "the SHA is overwritten".</strong> The presenter says that when a new commit arrives, the
+service overwrites the stored SHA so nothing is duplicated. The code does the opposite: an event with a SHA it has already stored is
+ignored, and an event with a new SHA inserts a <em>new</em> row. That has a side effect our tests found: after two or more pushes, a PR
+has several rows, and the merge handler's lookup (which expects exactly one) fails with an HTTP 500, so learning never runs for that PR.
+The fix is one extra clause on that lookup, <code>.order_by(PullRequest.created_at.desc()).limit(1)</code>, so it takes the newest row.</div>
+
+<p>The pieces in numbers, from the repository's README and Terraform: gateway on port 8000, webhook 8001, orchestrator 8002, reviewer
+8003, learner 8004; PostgreSQL 15 on <code>db.t3.micro</code>; Redis 7.0 on <code>cache.t3.micro</code>; Kubernetes 1.32 on EKS. The README
+also estimates what running all of it costs:</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Bar chart of the README's monthly cost estimate: EKS control plane 72 dollars, two t3.medium nodes 60, load balancer 18, RDS 15, ElastiCache 12, ECR 1, S3 1, total about 179 dollars per month">
+  <text class="title" x="380" y="22" text-anchor="middle">Monthly AWS cost if left running 24/7 (course README estimate)</text>
+  <text class="label" x="200" y="56" text-anchor="end">EKS control plane</text>
+  <rect class="box-bad" x="210" y="42" width="360" height="20" rx="3"/>
+  <text class="small" x="578" y="57">$72</text>
+  <text class="label" x="200" y="88" text-anchor="end">2 x t3.medium nodes</text>
+  <rect class="box-bad" x="210" y="74" width="300" height="20" rx="3"/>
+  <text class="small" x="518" y="89">$60</text>
+  <text class="label" x="200" y="120" text-anchor="end">Load balancer</text>
+  <rect class="box-warn" x="210" y="106" width="90" height="20" rx="3"/>
+  <text class="small" x="308" y="121">$18</text>
+  <text class="label" x="200" y="152" text-anchor="end">RDS PostgreSQL</text>
+  <rect class="box-warn" x="210" y="138" width="75" height="20" rx="3"/>
+  <text class="small" x="293" y="153">$15</text>
+  <text class="label" x="200" y="184" text-anchor="end">ElastiCache Redis</text>
+  <rect class="box-warn" x="210" y="170" width="60" height="20" rx="3"/>
+  <text class="small" x="278" y="185">$12</text>
+  <text class="label" x="200" y="216" text-anchor="end">ECR + S3</text>
+  <rect class="box-ok" x="210" y="202" width="10" height="20" rx="3"/>
+  <text class="small" x="228" y="217">$2</text>
+  <path class="line" d="M210,236 H740"/>
+  <text class="title" x="210" y="262">Total: about $179 per month, roughly $6 per day</text>
+  <text class="small" x="210" y="284">plus LLM usage (README: about $0.15 per 100 PRs with gpt-4o-mini); Langfuse free tier</text>
+</svg>
+<figcaption>One bar unit is $1 at 5 px. The two biggest items, the EKS control plane and the nodes, are charged per hour whether or not any
+PR arrives. <strong>Destroy the infrastructure the same day you finish testing.</strong></figcaption>
+</figure>
+
+<div class="callout warn"><strong>Good to know: the real bill can be higher.</strong> The README's table is an estimate from the course
+author. The deployment also creates a second, network load balancer (the gateway's <code>LoadBalancer</code> Service) next to the ALB,
+Prometheus and Grafana add disks, and prices differ by region and over time. <code>terraform apply</code> takes about 15 to 25 minutes,
+and so does <code>terraform destroy</code>; check the AWS Billing console afterwards. Use the AWS Pricing Calculator for current prices.</div>
+
+<div class="callout ok"><strong>What you should see</strong> If you paste the diagram source into a Mermaid viewer, a tall flowchart from
+"Developer Creates Pull Request on GitHub" down to the learner, with the two subgraphs "Monitoring &amp; Observability" and "DevOps CI/CD"
+on the side.</div>
+<div class="callout warn"><strong>Common mistakes</strong><ul>
+<li>Thinking the gateway is the load balancer. The load balancer is AWS infrastructure; the gateway is your first Python service behind it.</li>
+<li>Believing the learner learns across all repositories. Patterns are stored and read per repository.</li>
+<li>Reading the diagram's "Remove Duplicate Comments" as smart deduplication: the merge step only drops findings that are identical in
+file, line, agent and message, so four agents reporting the same hard-coded password still give four comments.</li>
+</ul></div>
+
+<h2>What you built</h2>
+<p>No code yet, but everything the code needs: a clear picture of the five services and the order in which they handle a pull request,
+the tools in each layer, four accounts, five command-line tools on your PATH, an IAM user whose access key the AWS CLI and Terraform both
+use, and a realistic idea of what the finished system costs per day. You also know where the video's description and the repository
+differ, so the next pages can concentrate on the code: first the database and its migration, then the gateway and the webhook service.</p>
+<div class="recap"><strong>Recap</strong><ul>
+<li>Five FastAPI services: gateway (8000, HMAC check), webhook (8001, store + queue), orchestrator (8002, diff + four LangGraph agents),
+reviewer (8003, posts the GitHub review), learner (8004, patterns on merge); plus two Celery worker Deployments.</li>
+<li>Data: PostgreSQL 15 on RDS (pull requests, findings, patterns, created with Alembic) and Redis 7 on ElastiCache as Celery's broker.</li>
+<li>Infrastructure by Terraform: VPC, EKS 1.32 with two t3.medium nodes, RDS, ElastiCache, six ECR repositories, an S3 bucket. Deployed by
+GitHub Actions, five service workflows sharing one reusable workflow, plus a weekly RAGAS evaluation.</li>
+<li>Monitoring: Langfuse for LLM calls, Prometheus and Grafana for the services.</li>
+<li>Accounts: AWS, GitHub, OpenAI (or Anthropic for the Claude variant), Langfuse. Tools: aws (v2), terraform (AMD64 build), kubectl, helm, git.</li>
+<li>IAM user with <code>AdministratorAccess</code> and an access key, saved by <code>aws configure</code> for region <code>us-east-1</code>; check
+with <code>aws sts get-caller-identity</code>; delete the key when you are done.</li>
+<li>Corrections to the video: HMAC is authentication, not encryption; the model is gpt-4o-mini; two nodes, not five; a new SHA adds a row
+rather than overwriting; S3 is created but unused; the README asks for at least $10 of OpenAI credit.</li>
+<li>Cost: about $179 per month (README estimate) while it runs; <code>terraform apply</code> and <code>destroy</code> each take 15 to 25 minutes.</li>
+</ul></div>
+
+<nav class="pager">
+<a class="prev" href="28-p07-build.html"><small>← Previous · Step 28</small>Project 7 · Project Build: the governed multi-agent platform from an empty folder</a>
+<a class="next" href="30-p08-alembic-gateway-webhook.html"><small>Next · Step 30 →</small>Project 8 · Alembic migrations, the gateway and the webhook service</a>
+</nav>
+</main>
+</body>
+</html>
